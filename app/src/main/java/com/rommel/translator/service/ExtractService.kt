@@ -65,9 +65,11 @@ class ExtractService : Service() {
     private var overlayParams: WindowManager.LayoutParams? = null
     private var overlayEnabled = false
     private var overlayLevel = 1 // 0 小、1 中、2 大、3 全屏
-    private var overlayClosedByUser = false
     private var overlayX = -1
     private var overlayY = -1
+
+    @Volatile
+    private var paused = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -77,9 +79,26 @@ class ExtractService : Service() {
                 job?.cancel()
                 return START_NOT_STICKY
             }
+            ACTION_PAUSE -> {
+                if (job?.isActive != true) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                paused = !paused
+                val st = ExtractStatus.state.value
+                if (paused) {
+                    ExtractStatus.update { it.copy(paused = true, stage = "已暂停") }
+                    updateNotification("已暂停", st.percent)
+                    updateOverlay("已暂停", st.percent, st.currentFile)
+                } else {
+                    ExtractStatus.update { it.copy(paused = false, stage = "解压中") }
+                    updateNotification("解压中", st.percent)
+                    updateOverlay("解压中", st.percent, st.currentFile)
+                }
+                return START_NOT_STICKY
+            }
             ACTION_OVERLAY_ENABLE -> {
                 overlayEnabled = true
-                overlayClosedByUser = false
                 if (job?.isActive == true) showOverlayCompat() else stopSelf()
                 return START_NOT_STICKY
             }
@@ -109,7 +128,7 @@ class ExtractService : Service() {
                 val overlayPrefs = getSharedPreferences("extract_prefs", MODE_PRIVATE)
                 overlayEnabled = overlayPrefs.getBoolean("overlay_enabled", false)
                 overlayLevel = overlayPrefs.getInt("overlay_level", 1).coerceIn(0, 3)
-                overlayClosedByUser = false
+                paused = false
                 startForegroundCompat("准备解压", 0)
                 showOverlayCompat()
                 // 持久化任务：应用被系统杀掉后，重新打开可自动继续
@@ -140,7 +159,7 @@ class ExtractService : Service() {
         try {
             ExtractStatus.update {
                 it.copy(
-                    running = true, done = false, error = null, percent = 0,
+                    running = true, paused = false, done = false, error = null, percent = 0,
                     stage = "准备压缩包", currentFile = "",
                     outputFolderName = req.outputFolderName, outputTreeUri = req.outputTreeUri,
                     outputUri = null
@@ -153,6 +172,7 @@ class ExtractService : Service() {
                 this@ExtractService, req.volumeUris, req.format, workDir
             ) { p ->
                 if (job?.isActive != true) throw CancellationException("cancelled")
+                waitIfPaused()
                 val mapped = p * 10 / 100
                 val cur = if (req.volumeUris.size > 1) "合并分卷（共 ${req.volumeUris.size} 卷）" else req.archiveName
                 ExtractStatus.update { it.copy(percent = mapped, stage = "准备压缩包", currentFile = cur) }
@@ -160,16 +180,19 @@ class ExtractService : Service() {
                 updateOverlay("准备压缩包", mapped, cur)
             }
             ensureActive()
+            waitIfPaused()
 
             ExtractStatus.update { it.copy(percent = 10, stage = "解压中") }
             ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, req.password, outDir) { p, file ->
                 ensureActive()
+                waitIfPaused()
                 val mapped = 10 + (p * 70 / 100)
                 ExtractStatus.update { it.copy(percent = mapped, stage = "解压中", currentFile = file) }
                 updateNotification("解压中", mapped, file)
                 updateOverlay("解压中", mapped, file)
             }
             ensureActive()
+            waitIfPaused()
             if (outDir.walkTopDown().none { it.isFile }) {
                 throw IllegalStateException("压缩包内没有可解压的文件，可能已损坏、不完整或格式特殊")
             }
@@ -178,6 +201,7 @@ class ExtractService : Service() {
             updateOverlay("写入输出目录", 80)
             val outUri = SafOutput.publishToTree(this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName) { p ->
                 ensureActive()
+                waitIfPaused()
                 val mapped = 80 + (p * 20 / 100)
                 ExtractStatus.update { it.copy(percent = mapped, stage = "写入输出目录", currentFile = "") }
                 updateNotification("写入输出目录", mapped)
@@ -186,7 +210,7 @@ class ExtractService : Service() {
 
             ExtractStatus.update {
                 it.copy(
-                    running = false, done = true, percent = 100,
+                    running = false, paused = false, done = true, percent = 100,
                     stage = "解压完成", currentFile = "", outputUri = outUri
                 )
             }
@@ -195,14 +219,14 @@ class ExtractService : Service() {
             postFinalNotification("解压完成", "已解压到：${req.outputFolderName}")
         } catch (e: CancellationException) {
             ExtractStatus.update {
-                it.copy(running = false, done = false, error = null, stage = "已取消", currentFile = "")
+                it.copy(running = false, paused = false, done = false, error = null, stage = "已取消", currentFile = "")
             }
             PendingExtractStore.clear(this@ExtractService)
             postFinalNotification("已取消解压", req.archiveName)
             throw e
         } catch (e: Exception) {
             val msg = friendlyError(e, !req.password.isNullOrEmpty())
-            ExtractStatus.update { it.copy(running = false, done = false, error = msg, stage = "解压失败") }
+            ExtractStatus.update { it.copy(running = false, paused = false, done = false, error = msg, stage = "解压失败") }
             PendingExtractStore.clear(this@ExtractService)
             postFinalNotification("解压失败", msg)
         } finally {
@@ -237,8 +261,19 @@ class ExtractService : Service() {
         }
     }
 
+    private fun waitIfPaused() {
+        while (paused) {
+            if (job?.isActive != true) throw CancellationException("cancelled")
+            try {
+                Thread.sleep(200)
+            } catch (_: InterruptedException) {
+                throw CancellationException("cancelled")
+            }
+        }
+    }
+
     private fun showOverlayCompat() {
-        if (!overlayEnabled || overlayClosedByUser) return
+        if (!overlayEnabled) return
         if (!Settings.canDrawOverlays(this)) return
         mainHandler.post {
             if (overlayView != null) return@post
@@ -285,9 +320,8 @@ class ExtractService : Service() {
             }
             buttons.addView(makeButton("−", Color.WHITE) { changeOverlayLevel(-1) })
             buttons.addView(makeButton("＋", Color.WHITE) { changeOverlayLevel(1) })
-            buttons.addView(makeButton("取消", Color.parseColor("#FF8A8A")) { job?.cancel() })
+            // “×”只是临时收起；再次退到后台时会自动重新显示
             buttons.addView(makeButton("×", Color.parseColor("#FF8A8A")) {
-                overlayClosedByUser = true
                 hideOverlayCompat()
             })
             container.addView(title)
@@ -353,8 +387,7 @@ class ExtractService : Service() {
 
     private fun changeOverlayLevel(delta: Int) {
         if (delta < 0 && overlayLevel == 0) {
-            // 已经最小，再缩小就隐藏悬浮窗
-            overlayClosedByUser = true
+            // 已经最小，再缩小就临时隐藏悬浮窗（退到后台时会重新显示）
             hideOverlayCompat()
             return
         }
@@ -433,7 +466,7 @@ class ExtractService : Service() {
     private fun updateOverlay(stage: String, percent: Int, detail: String = "") {
         if (overlayView == null) return
         mainHandler.post {
-            overlayTitle?.text = "解压中 ${percent.coerceIn(0, 100)}%"
+            overlayTitle?.text = "$stage ${percent.coerceIn(0, 100)}%"
             overlayDetail?.text = if (detail.isBlank()) stage else "$stage · $detail"
         }
     }
@@ -478,7 +511,7 @@ class ExtractService : Service() {
         val text = if (detail.isNullOrBlank()) "$stage · $p%" else "$stage · $p% · $detail"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_extract)
-            .setContentTitle("压缩包解压 $p%")
+            .setContentTitle(if (paused) "已暂停 $p%" else "压缩包解压 $p%")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOnlyAlertOnce(true)
@@ -530,6 +563,7 @@ class ExtractService : Service() {
         private const val NOTIF_FINAL_ID = 1002
         private const val ACTION_START = "com.rommel.translator.action.START_EXTRACT"
         private const val ACTION_CANCEL = "com.rommel.translator.action.CANCEL_EXTRACT"
+        private const val ACTION_PAUSE = "com.rommel.translator.action.PAUSE_EXTRACT"
         private const val ACTION_OVERLAY_ENABLE = "com.rommel.translator.action.OVERLAY_ENABLE"
         private const val ACTION_OVERLAY_DISABLE = "com.rommel.translator.action.OVERLAY_DISABLE"
         private const val ACTION_OVERLAY_SHOW = "com.rommel.translator.action.OVERLAY_SHOW"
@@ -558,6 +592,15 @@ class ExtractService : Service() {
             context.startService(
                 Intent(context, ExtractService::class.java).setAction(ACTION_CANCEL)
             )
+        }
+
+        /** 暂停 / 继续解压 */
+        fun togglePause(context: Context) {
+            if (ExtractStatus.state.value.running) {
+                context.startService(
+                    Intent(context, ExtractService::class.java).setAction(ACTION_PAUSE)
+                )
+            }
         }
 
         /** 开启悬浮窗进度并立即作用于当前任务 */

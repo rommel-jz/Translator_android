@@ -47,6 +47,7 @@ data class ExtractRequest(
 /** 后台解压进度状态（界面与服务共享） */
 data class ExtractState(
     val running: Boolean = false,
+    val paused: Boolean = false,
     val done: Boolean = false,
     val error: String? = null,
     val percent: Int = 0,

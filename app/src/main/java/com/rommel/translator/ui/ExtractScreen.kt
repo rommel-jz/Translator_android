@@ -903,12 +903,24 @@ fun ExtractScreen() {
                             }
                         }
                         if (status.running) {
-                            OutlinedButton(
-                                onClick = { ExtractService.cancel(context) },
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth().height(46.dp)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("取消解压")
+                                OutlinedButton(
+                                    onClick = { ExtractService.togglePause(context) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.weight(1f).height(46.dp)
+                                ) {
+                                    Text(if (status.paused) "继续解压" else "暂停解压")
+                                }
+                                OutlinedButton(
+                                    onClick = { ExtractService.cancel(context) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.weight(1f).height(46.dp)
+                                ) {
+                                    Text("取消解压")
+                                }
                             }
                         }
                     }
