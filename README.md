@@ -327,6 +327,52 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 5. 修改 `update.json` 的 `versionCode`、`versionName`、`apkUrl`、`mirrors`、`notes` 并推送到 `main`
 6. 手机上的旧版本下次启动会自动检测并更新
 
-> **重要：只推送 `update.json` 是不够的。** `apkUrl` 指向的 GitHub Release 附件必须真实存在（GitHub 仓库页面的 Releases 里创建标签并上传 APK），否则下载会返回 404、无法更新。已确认 2026-12-17 时仓库里还没有任何 Release，因此当时只能检测到新版本、无法下载。
+> **重要：只推送 `update.json` 是不够的。** `apkUrl` 指向的 GitHub Release 附件必须真实存在，否则下载会返回 404、无法更新。
 >
 > 国内访问 GitHub 不稳定时，应用会自动尝试上面列出的镜像；如果直连和镜像都不可用，手动检查会显示失败原因。镜像（尤其 jsDelivr）可能有缓存延迟，应用已通过时间戳参数和“取最高版本”降低影响。
+
+### 自动发布（GitHub Actions）
+
+已内置 `.github/workflows/release.yml`：
+
+- 每次推送到 `main` 时，自动读取 `app/build.gradle.kts` 的 `versionCode` / `versionName`
+- 如果对应 `v<版本号>` 的 Release 还不存在：
+  - 校验 `update.json` 的版本号与 `build.gradle.kts` 一致
+  - 校验 `release/Translator_android-v<版本号>-debug.apk` 存在
+  - 校验通过后自动创建 Release、上传 APK，并设为 Latest
+- Release 已存在则直接跳过，普通的代码推送不会重复发版
+
+简化后的发布流程：
+
+1. 修改 `app/build.gradle.kts` 的 `versionCode` 和 `versionName`
+2. 编译 `assembleDebug`
+3. 在项目根目录运行：
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/prepare-release.ps1
+   ```
+
+   脚本会把 APK 复制到 `release/` 并同步更新 `update.json`
+4. 提交并推送：
+
+   ```bash
+   git add app/build.gradle.kts update.json release
+   git commit -m "release v<版本号>"
+   git push origin main
+   ```
+
+5. GitHub Actions 自动创建 Release
+
+> 自动发布使用你本地编译的 APK，保证 debug 签名不变；**不要在 CI 里重新编译**，否则签名不同会导致手机无法覆盖安装。
+
+### 在 VS Code / 命令行发布（可选）
+
+VS Code 没有内置的 Release 按钮，但可以在 VS Code 终端里用 GitHub CLI：
+
+```bash
+gh auth login
+gh release create v0.11.0 release/Translator_android-v0.11.0-debug.apk \
+  --title "译盒 v0.11.0" --notes "更新说明" --latest
+```
+
+也可以安装 VS Code 的 GitHub Actions 扩展查看工作流运行状态；或者继续用网页版 Releases 页面手动发布。

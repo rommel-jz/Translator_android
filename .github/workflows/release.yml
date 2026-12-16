@@ -1,0 +1,71 @@
+name: Auto Release
+
+on:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: v
+        run: |
+          VN=$(sed -n 's/.*versionName = "\(.*\)"/\1/p' app/build.gradle.kts | head -n1)
+          VC=$(sed -n 's/.*versionCode = \([0-9]*\)/\1/p' app/build.gradle.kts | head -n1)
+          echo "tag=v$VN" >> "$GITHUB_OUTPUT"
+          echo "apk=release/Translator_android-v$VN-debug.apk" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VN" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VC" >> "$GITHUB_OUTPUT"
+          echo "版本：v$VN (versionCode=$VC)"
+
+      - name: Check existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${{ steps.v.outputs.tag }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${{ steps.v.outputs.tag }} 已存在，跳过自动发布"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate version and APK
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          gradle = open('app/build.gradle.kts', encoding='utf-8').read()
+          vc = int(re.search(r'versionCode\s*=\s*(\d+)', gradle).group(1))
+          vn = re.search(r'versionName\s*=\s*"([^"]+)"', gradle).group(1)
+          u = json.load(open('update.json', encoding='utf-8'))
+          ok = True
+          if u.get('versionCode') != vc or u.get('versionName') != vn:
+              print(f"::error::update.json 版本 ({u.get('versionCode')}/{u.get('versionName')}) 与 build.gradle ({vc}/{vn}) 不一致")
+              ok = False
+          apk = f"release/Translator_android-v{vn}-debug.apk"
+          if not os.path.exists(apk):
+              print(f"::error::缺少 {apk}，请把编译好的 APK 放到 release/ 目录")
+              ok = False
+          if not ok:
+              sys.exit(1)
+          print(f"校验通过：{apk}")
+          PY
+
+      - name: Create release
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.v.outputs.tag }}" \
+            "${{ steps.v.outputs.apk }}" \
+            --title "译盒 ${{ steps.v.outputs.tag }}" \
+            --notes "自动发布：${{ steps.v.outputs.tag }}。更新说明见仓库 update.json。" \
+            --latest
