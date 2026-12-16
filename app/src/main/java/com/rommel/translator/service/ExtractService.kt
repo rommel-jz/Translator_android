@@ -59,6 +59,7 @@ class ExtractService : Service() {
                 startForegroundCompat("准备解压", 0)
                 if (job?.isActive == true) job?.cancel()
                 job = scope.launch { runExtract(request) }
+                return START_REDELIVER_INTENT
             }
         }
         return START_NOT_STICKY
@@ -75,7 +76,7 @@ class ExtractService : Service() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Translator:extract").apply {
             setReferenceCounted(false)
-            acquire(30 * 60 * 1000L)
+            acquire(120 * 60 * 1000L)
         }
         val workDir = File(cacheDir, "extract_work").apply { deleteRecursively(); mkdirs() }
         val outDir = File(cacheDir, "extract_out").apply { deleteRecursively(); mkdirs() }
@@ -96,7 +97,7 @@ class ExtractService : Service() {
                 val mapped = p * 10 / 100
                 val cur = if (req.volumeUris.size > 1) "合并分卷（共 ${req.volumeUris.size} 卷）" else req.archiveName
                 ExtractStatus.update { it.copy(percent = mapped, stage = "准备压缩包", currentFile = cur) }
-                updateNotification("准备压缩包", mapped)
+                updateNotification("准备压缩包", mapped, cur)
             }
             ensureActive()
 
@@ -105,7 +106,7 @@ class ExtractService : Service() {
                 ensureActive()
                 val mapped = 10 + (p * 70 / 100)
                 ExtractStatus.update { it.copy(percent = mapped, stage = "解压中", currentFile = file) }
-                updateNotification("解压中", mapped)
+                updateNotification("解压中", mapped, file)
             }
             ensureActive()
             if (outDir.walkTopDown().none { it.isFile }) {
@@ -183,20 +184,23 @@ class ExtractService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    private fun buildOngoingNotification(stage: String, percent: Int): Notification {
+    private fun buildOngoingNotification(stage: String, percent: Int, detail: String? = null): Notification {
         val cancelIntent = PendingIntent.getService(
             this, 1,
             Intent(this, ExtractService::class.java).setAction(ACTION_CANCEL),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val p = percent.coerceIn(0, 100)
+        val text = if (detail.isNullOrBlank()) "$stage · $p%" else "$stage · $p% · $detail"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_extract)
-            .setContentTitle("压缩包解压")
-            .setContentText(stage)
+            .setContentTitle("压缩包解压 $p%")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setContentIntent(openAppIntent())
-            .setProgress(100, percent.coerceIn(0, 100), false)
+            .setProgress(100, p, false)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "取消", cancelIntent)
             .build()
     }
@@ -209,10 +213,10 @@ class ExtractService : Service() {
         )
     }
 
-    private fun updateNotification(stage: String, percent: Int) {
+    private fun updateNotification(stage: String, percent: Int, detail: String? = null) {
         ensureChannel()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildOngoingNotification(stage, percent))
+        nm.notify(NOTIF_ID, buildOngoingNotification(stage, percent, detail))
     }
 
     private fun postFinalNotification(title: String, text: String) {

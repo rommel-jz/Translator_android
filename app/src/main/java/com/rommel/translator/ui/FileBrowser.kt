@@ -24,11 +24,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -99,6 +103,84 @@ object SafBrowser {
         DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
 
     fun treeRootId(treeUri: Uri): String = DocumentsContract.getTreeDocumentId(treeUri)
+}
+
+/** 剪贴板中的待复制项 */
+private data class ClipboardItem(val docId: String, val name: String, val isDir: Boolean)
+
+/** 文件管理基础操作：新建文件夹、删除、重命名、复制粘贴（均在 SAF 目录树内） */
+object SafOperations {
+
+    fun createFolder(context: Context, treeUri: Uri, parentDocId: String, name: String): Boolean {
+        val parentUri = SafBrowser.docUri(treeUri, parentDocId)
+        val created = DocumentsContract.createDocument(
+            context.contentResolver, parentUri,
+            DocumentsContract.Document.MIME_TYPE_DIR, name
+        ) ?: return false
+        return true
+    }
+
+    fun delete(context: Context, treeUri: Uri, docId: String): Boolean {
+        return DocumentsContract.deleteDocument(context.contentResolver, SafBrowser.docUri(treeUri, docId))
+    }
+
+    fun rename(context: Context, treeUri: Uri, docId: String, newName: String): Boolean {
+        return DocumentsContract.renameDocument(
+            context.contentResolver, SafBrowser.docUri(treeUri, docId), newName
+        ) != null
+    }
+
+    /** 把 srcDocId 复制到目标目录 destParentDocId 下；重名自动加 (1)(2)... */
+    fun copy(
+        context: Context,
+        treeUri: Uri,
+        srcDocId: String,
+        destParentDocId: String,
+        desiredName: String,
+        isDir: Boolean
+    ) {
+        val resolver = context.contentResolver
+        val existing = SafBrowser.listChildren(context, treeUri, destParentDocId)
+            .map { it.name }.toMutableSet()
+        val name = uniqueName(existing, desiredName, isDir)
+        val destParentUri = SafBrowser.docUri(treeUri, destParentDocId)
+        if (isDir) {
+            val created = DocumentsContract.createDocument(
+                resolver, destParentUri, DocumentsContract.Document.MIME_TYPE_DIR, name
+            ) ?: throw IllegalStateException("无法创建文件夹：$name")
+            val newDirId = DocumentsContract.getDocumentId(created)
+            for (child in SafBrowser.listChildren(context, treeUri, srcDocId)) {
+                copy(context, treeUri, child.docId, newDirId, child.name, child.isDir)
+            }
+        } else {
+            val srcUri = SafBrowser.docUri(treeUri, srcDocId)
+            val mime = resolver.getType(srcUri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+            val created = DocumentsContract.createDocument(resolver, destParentUri, mime, name)
+                ?: throw IllegalStateException("无法创建文件：$name")
+            val input = resolver.openInputStream(srcUri)
+                ?: throw IllegalStateException("无法读取源文件：$desiredName")
+            val output = resolver.openOutputStream(created, "wt")
+                ?: run {
+                    input.close()
+                    throw IllegalStateException("无法写入文件：$name")
+                }
+            input.use { ins -> output.use { out -> ins.copyTo(out) } }
+        }
+    }
+
+    private fun uniqueName(existing: Set<String>, name: String, isDir: Boolean): String {
+        if (name !in existing) return name
+        val dot = name.lastIndexOf('.')
+        val hasExt = !isDir && dot > 0
+        val base = if (hasExt) name.substring(0, dot) else name
+        val ext = if (hasExt) name.substring(dot) else ""
+        var i = 1
+        while (true) {
+            val candidate = "$base ($i)$ext"
+            if (candidate !in existing) return candidate
+            i++
+        }
+    }
 }
 
 /** 打开文件的动作：文本在应用内查看，APK 调起安装器，其他交给系统应用 */
@@ -262,10 +344,37 @@ fun FileBrowserScreen(
     var loading by remember { mutableStateOf(true) }
     var message by remember { mutableStateOf<String?>(null) }
     var textView by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
+    var refreshKey by remember { mutableStateOf(0) }
+    var clipboard by remember { mutableStateOf<ClipboardItem?>(null) }
+    var actionItem by remember { mutableStateOf<FileEntry?>(null) }
+    var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
+    var deleteTarget by remember { mutableStateOf<FileEntry?>(null) }
+    var showNewFolder by remember { mutableStateOf(false) }
+    var busyText by remember { mutableStateOf<String?>(null) }
 
     val current = stack.last()
 
-    LaunchedEffect(current) {
+    fun runOperation(failurePrefix: String, block: () -> Unit) {
+        scope.launch {
+            busyText = "正在处理…"
+            message = null
+            val err = withContext(Dispatchers.IO) { runCatching { block() }.exceptionOrNull() }
+            busyText = null
+            refreshKey++
+            if (err != null) {
+                message = "$failurePrefix：${err.message ?: err.javaClass.simpleName}"
+            }
+        }
+    }
+
+    fun pasteIntoCurrent() {
+        val clip = clipboard ?: return
+        runOperation("粘贴失败") {
+            SafOperations.copy(context, treeUri, clip.docId, current.first, clip.name, clip.isDir)
+        }
+    }
+
+    LaunchedEffect(current, refreshKey) {
         loading = true
         message = null
         val result = withContext(Dispatchers.IO) {
@@ -344,6 +453,49 @@ fun FileBrowserScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            clipboard?.let { clip ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "已复制：${clip.name}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { pasteIntoCurrent() }) { Text("粘贴到此处") }
+                        TextButton(onClick = { clipboard = null }) { Text("取消") }
+                    }
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedButton(
+                    onClick = { showNewFolder = true },
+                    shape = RoundedCornerShape(12.dp),
+                    enabled = busyText == null,
+                    modifier = Modifier.height(40.dp)
+                ) {
+                    Text("新建文件夹")
+                }
+                busyText?.let { bt ->
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Text(bt, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+
             if (loading) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -435,16 +587,158 @@ fun FileBrowserScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Text(
-                            "›",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.titleLarge
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (entry.isDir) {
+                                Text(
+                                    "›",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.titleLarge
+                                )
+                            }
+                            Text(
+                                "⋯",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { actionItem = entry }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
             }
             Spacer(Modifier.height(8.dp))
         }
+    }
+
+    // 操作菜单
+    actionItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { actionItem = null },
+            title = {
+                Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            clipboard = ClipboardItem(item.docId, item.name, item.isDir)
+                            actionItem = null
+                            message = "已复制「${item.name}」，进入目标文件夹后点“粘贴到此处”"
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("复制") }
+                    TextButton(
+                        onClick = {
+                            actionItem = null
+                            renameTarget = item
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("重命名") }
+                    TextButton(
+                        onClick = {
+                            actionItem = null
+                            deleteTarget = item
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { actionItem = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // 重命名对话框
+    renameTarget?.let { target ->
+        var newName by remember(target.docId) { mutableStateOf(target.name) }
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("重命名") },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    singleLine = true,
+                    label = { Text("新名称") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val n = newName.trim()
+                    renameTarget = null
+                    if (n.isEmpty() || n == target.name) return@TextButton
+                    runOperation("重命名失败") {
+                        SafOperations.rename(context, treeUri, target.docId, n)
+                    }
+                    if (clipboard?.docId == target.docId) clipboard = clipboard?.copy(name = n)
+                }) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // 删除确认对话框
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("删除") },
+            text = {
+                Text(
+                    "确定删除「${target.name}」吗？" +
+                        if (target.isDir) "文件夹内的所有内容也会一并删除。" else ""
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteTarget = null
+                    if (clipboard?.docId == target.docId) clipboard = null
+                    runOperation("删除失败") {
+                        SafOperations.delete(context, treeUri, target.docId)
+                    }
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // 新建文件夹对话框
+    if (showNewFolder) {
+        var folderName by remember { mutableStateOf("新建文件夹") }
+        AlertDialog(
+            onDismissRequest = { showNewFolder = false },
+            title = { Text("新建文件夹") },
+            text = {
+                OutlinedTextField(
+                    value = folderName,
+                    onValueChange = { folderName = it },
+                    singleLine = true,
+                    label = { Text("文件夹名称") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val n = folderName.trim()
+                    showNewFolder = false
+                    if (n.isNotEmpty()) {
+                        runOperation("新建失败") {
+                            SafOperations.createFolder(context, treeUri, current.first, n)
+                        }
+                    }
+                }) { Text("创建") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewFolder = false }) { Text("取消") }
+            }
+        )
     }
 }
 
