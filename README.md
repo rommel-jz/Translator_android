@@ -144,7 +144,8 @@
 
 - [ ] **M1 可行性验证**：拿到 MTool 导出样例，完成读取并原样导出，确认字段结构与编码；同时验证 7-Zip 原生二进制在手机上的解压（zip/rar/7z/分卷/加密）
 - [ ] **M2 最小可用**：选择文件 → DeepSeek 翻译 → 导出 MTool 可导入的中文文件
-- [x] **M3 解压功能（已实现并在真机验证解压成功，当前 v0.7）**：多格式解压、分卷识别、密码输入、后台解压通知与进度、内置文件浏览器与基础文件管理
+- [x] **M3 解压功能（已实现并在真机验证解压成功，当前 v0.8）**：多格式解压、分卷识别、密码输入、后台解压通知与进度、内置文件浏览器与基础文件管理
+- [x] **M3.6 自动更新（v0.8）**：启动时自动检查 `update.json`，发现新版本自动下载（GitHub 直连 + 国内镜像回退）并调起系统安装器
 - [ ] **M3.5 解压增强（持续）**：RAR5/特殊压缩包适配、文件名编码（GBK）处理、弱口令字典（可选）
 - [ ] **M4 体验完善**：翻译分批并发、失败重试、断点续译、缓存、术语表、占位符保护；解压弱口令字典/编码处理
 - [ ] **M5 扩展**：支持更多输入格式、免费翻译接口回退
@@ -166,7 +167,7 @@
 - 密码尝试仅限自有/授权文件，不得用于未授权访问
 - 汉化仅限个人自用，涉及版权的内容不得分发、传播
 
-## 七、当前实现进度（v0.7 第一阶段：解压与文件管理）
+## 七、当前实现进度（v0.8 第一阶段：解压、文件管理与自动更新）
 
 ### 已实现功能
 
@@ -194,6 +195,11 @@
   - 五种解压引擎依次回退，前一种失败或“解出 0 个文件”自动换下一种
   - 空结果不再假成功：解压结果为 0 个文件时明确报错，并输出文件头/中央目录诊断信息
   - **前置数据伪装包支持**：可解压“MP4 视频等数据 + 末尾拼接 ZIP”的文件（自动计算偏移并切出 ZIP 段），已用实际 616 MB 样本验证偏移与 7 个条目
+- **自动更新**（v0.8 起）：
+  - 启动时自动检查（有网络才检查，失败静默），界面「关于与更新」卡片也可手动检查
+  - 更新信息来自仓库根目录 `update.json`，依次尝试 GitHub raw、jsDelivr、ghproxy 镜像获取
+  - 发现新版本后自动下载 APK（依次尝试直连、清单 mirrors、自动拼接的 ghproxy 前缀镜像），下载完成调起系统安装器
+  - 下载进度显示在「关于与更新」卡片中
 - **解压安全**：校验条目路径，防止 Zip Slip 目录穿越；跳过 tar 符号链接
 
 ### 真机验证情况
@@ -213,6 +219,8 @@
 | `.../ui/ExtractScreen.kt` | 主界面 |
 | `.../ui/FileBrowser.kt` | 文件浏览器、文本查看、APK 安装、外部打开 |
 | `.../ui/Theme.kt` | 自定义配色与主题 |
+| `.../update/UpdateManager.kt` | 检查更新、镜像下载、调起安装 |
+| `update.json`（仓库根目录） | 更新清单（版本号、APK 地址、国内镜像、更新说明） |
 | `res/drawable/ic_launcher_*.xml`、`res/mipmap-anydpi-v26/` | 应用图标 |
 | `res/drawable-*dpi/ic_stat_extract.png` | 通知栏小图标（各分辨率 PNG） |
 
@@ -225,6 +233,9 @@
 - 前置数据偏移修正暂不支持 zip64 格式的特殊包
 - 文件管理操作（复制/粘贴/删除/重命名）仅限当前授权文件夹目录树内；复制超大文件或文件夹耗时较长
 - 部分国产 ROM 的省电策略可能限制后台运行，需手动关闭电池优化/允许自启动
+- 自动更新依赖仓库里的 `update.json` 与发布到 GitHub Releases 的 APK；仓库尚未推送内容前检查会失败（自动检查静默，手动检查会提示）
+- 更新安装必须使用与当前安装包相同的签名，否则系统会拒绝覆盖安装（本项目使用本机 debug 签名，换电脑编译需要使用同一签名或正式 keystore）
+- 国内镜像（ghproxy/jsDelivr 等）属于第三方服务，可用性不保证
 - 仅输出 debug 签名 APK，未配置正式签名
 
 ## 八、构建与安装
@@ -259,3 +270,40 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 也可以直接把 APK 传到手机点击安装，覆盖安装需保持同一签名（同一台电脑编译的 debug 包签名一致）。
 
 本机开发环境说明：JDK 17、Gradle 8.7、Android SDK 34 安装在独立目录 `C:\Users\jzy\dev-env\`，未修改系统环境变量；项目通过 `local.properties` 指向该 SDK（该文件已被 `.gitignore` 忽略，换机器时需要自行配置）。
+
+## 九、自动更新机制
+
+### 工作原理
+
+1. 应用启动时（或点「检查更新」）请求 `update.json`，地址依次为：
+   - `https://raw.githubusercontent.com/rommel-jz/Translator_android/main/update.json`
+   - `https://cdn.jsdelivr.net/gh/rommel-jz/Translator_android@main/update.json`
+   - `https://ghproxy.net/...`、`https://gh-proxy.com/...` 代理地址
+2. 比较清单中的 `versionCode` 与本地安装版本，大于本地则视为有新版本
+3. 自动下载 APK，下载地址依次尝试：清单 `apkUrl` → 清单 `mirrors` → 自动拼接 `ghproxy.net` / `gh-proxy.com` / `github.moeyy.xyz` 前缀的镜像
+4. 下载完成后经 FileProvider 调起系统安装器（Android 不允许普通应用静默安装，需要用户在系统界面确认）
+
+### 更新清单格式（仓库根目录 `update.json`）
+
+```json
+{
+  "versionCode": 9,
+  "versionName": "0.9.0",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.9.0/Translator_android-v0.9.0-debug.apk",
+  "mirrors": [
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.9.0/Translator_android-v0.9.0-debug.apk"
+  ],
+  "notes": "本次更新内容说明"
+}
+```
+
+### 发布新版本流程
+
+1. 修改 `app/build.gradle.kts` 的 `versionCode`（递增）和 `versionName`
+2. 编译 `assembleDebug`，得到 APK
+3. 把代码（含新的 `update.json`）推送到 GitHub 仓库 `main` 分支
+4. 在 GitHub 创建 Release（如标签 `v0.9.0`），上传 APK，文件建议使用 `Translator_android-v0.9.0-debug.apk` 这样的名字
+5. 修改 `update.json` 的 `versionCode`、`versionName`、`apkUrl`、`mirrors`、`notes` 并推送到 `main`
+6. 手机上的旧版本下次启动会自动检测并更新
+
+> 目前 GitHub 仓库还没有推送任何内容，需要先推送代码和 `update.json`、上传 Release APK，自动更新才能真正生效。国内访问 GitHub 不稳定时，应用会自动尝试上面列出的镜像；如果直连和镜像都不可用，手动检查会显示失败原因。

@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -63,9 +65,12 @@ import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.SafFileRepository
 import com.rommel.translator.archive.VolumeResolver
 import com.rommel.translator.service.ExtractService
+import com.rommel.translator.update.UpdateInfo
+import com.rommel.translator.update.UpdateManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 
 private val HeaderStart = Color(0xFF6A5CFF)
@@ -88,6 +93,74 @@ fun ExtractScreen() {
     var password by remember { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
     var browserTarget by remember { mutableStateOf<BrowserTarget?>(null) }
+
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    var updateChecking by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var updateError by remember { mutableStateOf<String?>(null) }
+    var updateMessage by remember { mutableStateOf<String?>(null) }
+    var downloading by remember { mutableStateOf(false) }
+    var downloadPercent by remember { mutableStateOf(0) }
+    var downloadedApk by remember { mutableStateOf<File?>(null) }
+
+    fun startDownload(info: UpdateInfo) {
+        if (downloading) return
+        if (!UpdateManager.isNetworkAvailable(context)) {
+            updateError = "当前没有网络连接"
+            return
+        }
+        downloading = true
+        downloadPercent = 0
+        updateError = null
+        updateMessage = "正在下载 v${info.versionName}…"
+        scope.launch {
+            val res = runCatching {
+                UpdateManager.downloadApk(context, info) { pct ->
+                    if (pct >= 0) {
+                        mainHandler.post { downloadPercent = pct }
+                    }
+                }
+            }
+            downloading = false
+            res.onSuccess { file ->
+                downloadedApk = file
+                updateMessage = "v${info.versionName} 下载完成，正在调起安装…"
+                if (!UpdateManager.installApk(context, file)) {
+                    updateError = "无法调起系统安装器"
+                }
+            }.onFailure { e ->
+                updateMessage = null
+                updateError = "更新下载失败：${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+    }
+
+    fun checkUpdate(manual: Boolean) {
+        if (updateChecking || downloading) return
+        if (!UpdateManager.isNetworkAvailable(context)) {
+            if (manual) updateError = "当前没有网络连接"
+            return
+        }
+        updateChecking = true
+        updateError = null
+        updateMessage = null
+        scope.launch {
+            val res = runCatching { UpdateManager.checkForUpdate(context) }
+            updateChecking = false
+            res.onSuccess { info ->
+                if (info == null) {
+                    if (manual) updateMessage = "当前已是最新版本"
+                } else {
+                    updateInfo = info
+                    updateError = null
+                    // 发现新版本后自动下载并调起安装
+                    startDownload(info)
+                }
+            }.onFailure { e ->
+                if (manual) updateError = "检查更新失败：${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+    }
 
     val treeLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -124,6 +197,13 @@ fun ExtractScreen() {
         selected = null
         loading = false
         message = if (list.isEmpty()) "该文件夹里没有找到可解压的文件" else null
+    }
+
+    // 启动时自动检查更新（有网络才检查，失败静默）
+    LaunchedEffect(Unit) {
+        if (UpdateManager.isNetworkAvailable(context)) {
+            checkUpdate(manual = false)
+        }
     }
 
     val target = browserTarget
@@ -510,6 +590,113 @@ fun ExtractScreen() {
                     }
                 }
             }
+            // 关于与更新
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "关于与更新",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "当前版本 v${UpdateManager.currentVersionName(context)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { checkUpdate(true) },
+                            enabled = !updateChecking && !downloading,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.height(40.dp)
+                        ) {
+                            Text(if (updateChecking) "检查中…" else "检查更新")
+                        }
+                    }
+                    updateInfo?.let { info ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "发现新版本 v${info.versionName}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            if (info.notes.isNotBlank()) {
+                                Text(
+                                    info.notes,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                            if (downloading) {
+                                LinearProgressIndicator(
+                                    progress = { downloadPercent / 100f },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(8.dp)
+                                        .clip(RoundedCornerShape(4.dp)),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                Text(
+                                    "下载中 ${downloadPercent}%",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            } else {
+                                Button(
+                                    onClick = {
+                                        val file = downloadedApk
+                                        if (file != null && file.exists()) {
+                                            if (!UpdateManager.installApk(context, file)) {
+                                                updateError = "无法调起系统安装器"
+                                            }
+                                        } else {
+                                            startDownload(info)
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().height(42.dp)
+                                ) {
+                                    Text(if (downloadedApk?.exists() == true) "重新安装更新" else "下载并安装更新")
+                                }
+                            }
+                        }
+                    }
+                    updateMessage?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    updateError?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+
             // 后台保活提示
             Card(
                 modifier = Modifier.fillMaxWidth(),
