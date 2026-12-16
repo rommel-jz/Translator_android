@@ -41,15 +41,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        // 回到应用前台时隐藏悬浮窗，避免遮挡自己的界面
+        // 回到应用前台：隐藏悬浮窗，并触发主界面重新扫描当前文件夹
+        AppForegroundState.isForeground = true
         ExtractService.hideOverlay(this)
-        // 触发主界面重新扫描当前文件夹
         AppEvents.onResume()
     }
 
     override fun onStop() {
         super.onStop()
-        // 退到后台时按开关重新挂载悬浮窗（仅解压进行中时生效）
+        // 退到后台：按开关重新显示悬浮窗
+        AppForegroundState.isForeground = false
         ExtractService.showOverlay(this)
     }
 

@@ -1,10 +1,10 @@
 {
-  "versionCode": 18,
-  "versionName": "0.12.6",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.12.6/Translator_android-v0.12.6-debug.apk",
+  "versionCode": 19,
+  "versionName": "0.12.7",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.12.7/Translator_android-v0.12.7-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.12.6/Translator_android-v0.12.6-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.12.6/Translator_android-v0.12.6-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.12.7/Translator_android-v0.12.7-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.12.7/Translator_android-v0.12.7-debug.apk"
   ],
-  "notes": "通知增加大图标兜底；新增“发送测试通知”入口；悬浮窗去掉取消按钮并可再次显示；新增暂停/继续解压"
+  "notes": "悬浮窗改为服务内定时同步显隐：关闭后回应用再退出会重新出现；通知增加大图标与测试通知；新增暂停/继续解压"
 }

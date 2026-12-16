@@ -30,6 +30,7 @@ import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.rommel.translator.AppForegroundState
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.MainActivity
 import com.rommel.translator.R
@@ -68,9 +69,24 @@ class ExtractService : Service() {
     private var overlayLevel = 1 // 0 小、1 中、2 大、3 全屏
     private var overlayX = -1
     private var overlayY = -1
+    private var overlayDismissedInBackground = false
 
     @Volatile
     private var paused = false
+
+    /** 定时同步悬浮窗显隐：应用前台隐藏、后台显示；用户点 × 后本次后台不再显示 */
+    private val overlaySyncRunnable = object : Runnable {
+        override fun run() {
+            if (job?.isActive != true) return
+            if (AppForegroundState.isForeground) {
+                overlayDismissedInBackground = false
+                if (overlayView != null) hideOverlayCompat()
+            } else if (overlayEnabled && !overlayDismissedInBackground && overlayView == null) {
+                showOverlayCompat()
+            }
+            mainHandler.postDelayed(this, 800)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -100,6 +116,7 @@ class ExtractService : Service() {
             }
             ACTION_OVERLAY_ENABLE -> {
                 overlayEnabled = true
+                overlayDismissedInBackground = false
                 if (job?.isActive == true) showOverlayCompat() else stopSelf()
                 return START_NOT_STICKY
             }
@@ -144,9 +161,11 @@ class ExtractService : Service() {
                 val overlayPrefs = getSharedPreferences("extract_prefs", MODE_PRIVATE)
                 overlayEnabled = overlayPrefs.getBoolean("overlay_enabled", false)
                 overlayLevel = overlayPrefs.getInt("overlay_level", 1).coerceIn(0, 3)
+                overlayDismissedInBackground = false
                 paused = false
                 startForegroundCompat("准备解压", 0)
-                showOverlayCompat()
+                mainHandler.removeCallbacks(overlaySyncRunnable)
+                mainHandler.post(overlaySyncRunnable)
                 // 持久化任务：应用被系统杀掉后，重新打开可自动继续
                 PendingExtractStore.save(this, request)
                 if (job?.isActive == true) job?.cancel()
@@ -246,6 +265,7 @@ class ExtractService : Service() {
             PendingExtractStore.clear(this@ExtractService)
             postFinalNotification("解压失败", msg)
         } finally {
+            mainHandler.removeCallbacks(overlaySyncRunnable)
             releaseWakeLock()
             hideOverlayCompat()
             workDir.deleteRecursively()
@@ -336,8 +356,9 @@ class ExtractService : Service() {
             }
             buttons.addView(makeButton("−", Color.WHITE) { changeOverlayLevel(-1) })
             buttons.addView(makeButton("＋", Color.WHITE) { changeOverlayLevel(1) })
-            // “×”只是临时收起；再次退到后台时会自动重新显示
+            // “×”只是临时收起；回到应用后再退到后台会重新显示
             buttons.addView(makeButton("×", Color.parseColor("#FF8A8A")) {
+                overlayDismissedInBackground = true
                 hideOverlayCompat()
             })
             container.addView(title)
@@ -395,6 +416,10 @@ class ExtractService : Service() {
                 overlayTitle = title
                 overlayDetail = detail
                 overlayParams = lp
+                val st = ExtractStatus.state.value
+                title.text = "${st.stage.ifBlank { "解压中" }} ${st.percent}%"
+                detail.text = if (st.currentFile.isBlank()) st.stage
+                else "${st.stage} · ${st.currentFile}"
                 applyOverlayStyle()
             } catch (_: Exception) {
             }
@@ -403,7 +428,8 @@ class ExtractService : Service() {
 
     private fun changeOverlayLevel(delta: Int) {
         if (delta < 0 && overlayLevel == 0) {
-            // 已经最小，再缩小就临时隐藏悬浮窗（退到后台时会重新显示）
+            // 已经最小，再缩小就临时隐藏悬浮窗（回应用后再退到后台会重新显示）
+            overlayDismissedInBackground = true
             hideOverlayCompat()
             return
         }
