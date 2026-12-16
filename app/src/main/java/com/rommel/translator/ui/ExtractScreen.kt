@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -85,6 +86,7 @@ fun ExtractScreen() {
     var selected by remember { mutableStateOf<ArchiveFile?>(null) }
     var password by remember { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
+    var browserTarget by remember { mutableStateOf<BrowserTarget?>(null) }
 
     val treeLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -121,6 +123,17 @@ fun ExtractScreen() {
         selected = null
         loading = false
         message = if (list.isEmpty()) "该文件夹里没有找到可解压的文件" else null
+    }
+
+    val target = browserTarget
+    if (target != null) {
+        FileBrowserScreen(
+            treeUri = target.treeUri,
+            startDocId = target.docId,
+            startTitle = target.title,
+            onExit = { browserTarget = null }
+        )
+        return
     }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -187,6 +200,24 @@ fun ExtractScreen() {
                             if (treeUriString == null) "选择文件夹" else "更换文件夹",
                             fontWeight = FontWeight.SemiBold
                         )
+                    }
+                    if (treeUriString != null) {
+                        OutlinedButton(
+                            onClick = {
+                                val s = treeUriString ?: return@OutlinedButton
+                                val uri = Uri.parse(s)
+                                browserTarget = BrowserTarget(
+                                    treeUri = uri,
+                                    docId = DocumentsContract.getTreeDocumentId(uri),
+                                    title = folderName.ifBlank { "当前文件夹" }
+                                )
+                            },
+                            enabled = !status.running,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().height(46.dp)
+                        ) {
+                            Text("浏览当前文件夹的内容")
+                        }
                     }
                 }
             }
@@ -445,6 +476,26 @@ fun ExtractScreen() {
                                     .background(MaterialTheme.colorScheme.secondaryContainer)
                                     .padding(12.dp)
                             )
+                            val parentTree = status.outputTreeUri
+                                ?: treeUriString?.let { Uri.parse(it) }
+                            val outDocId = status.outputUri?.let { outUri ->
+                                runCatching { DocumentsContract.getDocumentId(outUri) }.getOrNull()
+                            }
+                            if (parentTree != null && outDocId != null) {
+                                Button(
+                                    onClick = {
+                                        browserTarget = BrowserTarget(
+                                            treeUri = parentTree,
+                                            docId = outDocId,
+                                            title = status.outputFolderName.ifBlank { "解压结果" }
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth().height(46.dp)
+                                ) {
+                                    Text("查看解压结果", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         }
                         if (status.running) {
                             OutlinedButton(
@@ -464,6 +515,8 @@ fun ExtractScreen() {
 }
 
 private const val KEY_LAST_FOLDER = "last_tree_uri"
+
+private data class BrowserTarget(val treeUri: Uri, val docId: String, val title: String)
 
 private fun formatColor(format: ArchiveFormat): Color = when (format) {
     ArchiveFormat.ZIP -> Color(0xFFFF8A3D)

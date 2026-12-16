@@ -53,5 +53,6 @@ data class ExtractState(
     val stage: String = "",
     val currentFile: String = "",
     val outputFolderName: String = "",
-    val outputTreeUri: Uri? = null
+    val outputTreeUri: Uri? = null,
+    val outputUri: Uri? = null
 )

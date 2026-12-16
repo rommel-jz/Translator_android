@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 用于把缓存目录里的 APK 通过 FileProvider 交给系统安装器 -->
+    <cache-path name="open_cache" path="open_tmp/" />
+</paths>

@@ -16,6 +16,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.MainActivity
+import com.rommel.translator.R
 import com.rommel.translator.archive.ArchiveExtractor
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ArchivePreparer
@@ -83,7 +84,8 @@ class ExtractService : Service() {
                 it.copy(
                     running = true, done = false, error = null, percent = 0,
                     stage = "准备压缩包", currentFile = "",
-                    outputFolderName = req.outputFolderName, outputTreeUri = req.outputTreeUri
+                    outputFolderName = req.outputFolderName, outputTreeUri = req.outputTreeUri,
+                    outputUri = null
                 )
             }
             updateNotification("准备压缩包", 0)
@@ -108,7 +110,7 @@ class ExtractService : Service() {
             ensureActive()
 
             ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "") }
-            SafOutput.publishToTree(this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName) { p ->
+            val outUri = SafOutput.publishToTree(this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName) { p ->
                 ensureActive()
                 val mapped = 80 + (p * 20 / 100)
                 ExtractStatus.update { it.copy(percent = mapped, stage = "写入输出目录", currentFile = "") }
@@ -116,7 +118,10 @@ class ExtractService : Service() {
             }
 
             ExtractStatus.update {
-                it.copy(running = false, done = true, percent = 100, stage = "解压完成", currentFile = "")
+                it.copy(
+                    running = false, done = true, percent = 100,
+                    stage = "解压完成", currentFile = "", outputUri = outUri
+                )
             }
             postFinalNotification("解压完成", "已解压到：${req.outputFolderName}")
         } catch (e: CancellationException) {
@@ -182,7 +187,7 @@ class ExtractService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSmallIcon(R.drawable.ic_stat_extract)
             .setContentTitle("压缩包解压")
             .setContentText(stage)
             .setOnlyAlertOnce(true)
@@ -211,7 +216,7 @@ class ExtractService : Service() {
         ensureChannel()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setSmallIcon(R.drawable.ic_stat_extract)
             .setContentTitle(title)
             .setContentText(text)
             .setAutoCancel(true)
