@@ -103,6 +103,7 @@ fun ExtractScreen() {
     var loading by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<ArchiveFile?>(null) }
     var password by remember { mutableStateOf("") }
+    var useDefaultFolderForOutput by rememberSaveable { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var browserTarget by remember { mutableStateOf<BrowserTarget?>(null) }
 
@@ -702,6 +703,12 @@ fun ExtractScreen() {
             // 解压设置
             selected?.let { archive ->
                 val outFolder = VolumeResolver.baseName(archive.name) + "_extracted"
+                // 默认解压到当前文件夹；可手动选择“我的文件夹”
+                val outputTree = if (useDefaultFolderForOutput) {
+                    defaultFolderUri ?: treeUriString
+                } else {
+                    treeUriString ?: defaultFolderUri
+                }
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(20.dp),
@@ -717,10 +724,36 @@ fun ExtractScreen() {
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
-                        val targetName = if (defaultFolderUri != null) {
-                            FolderPrefs.defaultFolderName(context).ifBlank { "我的文件夹" }
-                        } else {
-                            folderName.ifBlank { "当前文件夹" }
+                        val targetName = when {
+                            outputTree == null -> "未选择"
+                            outputTree == defaultFolderUri ->
+                                FolderPrefs.defaultFolderName(context).ifBlank { "我的文件夹" }
+                            else -> folderName.ifBlank { "当前文件夹" }
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedButton(
+                                onClick = { useDefaultFolderForOutput = false },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f).height(40.dp)
+                            ) {
+                                Text(
+                                    if (!useDefaultFolderForOutput) "● 当前文件夹" else "当前文件夹"
+                                )
+                            }
+                            if (defaultFolderUri != null) {
+                                OutlinedButton(
+                                    onClick = { useDefaultFolderForOutput = true },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f).height(40.dp)
+                                ) {
+                                    Text(
+                                        if (useDefaultFolderForOutput) "● 我的文件夹" else "我的文件夹"
+                                    )
+                                }
+                            }
                         }
                         Column(
                             modifier = Modifier
@@ -748,7 +781,7 @@ fun ExtractScreen() {
                         )
                         Button(
                             onClick = {
-                                val s = defaultFolderUri ?: treeUriString ?: return@Button
+                                val s = outputTree ?: return@Button
                                 ensureNotifPermission()
                                 ExtractStatus.reset()
                                 val request = ExtractRequest(
@@ -761,7 +794,7 @@ fun ExtractScreen() {
                                 )
                                 ExtractService.start(context, request)
                             },
-                            enabled = !status.running && (defaultFolderUri ?: treeUriString) != null,
+                            enabled = !status.running && outputTree != null,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth().height(50.dp)
                         ) {
