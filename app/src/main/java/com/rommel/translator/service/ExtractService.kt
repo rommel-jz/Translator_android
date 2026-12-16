@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -117,6 +118,21 @@ class ExtractService : Service() {
             ACTION_OVERLAY_HIDE -> {
                 hideOverlayCompat()
                 if (job?.isActive != true) stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TEST_NOTIFICATION -> {
+                ensureChannel()
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_stat_extract)
+                    .setLargeIcon(BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher_round))
+                    .setContentTitle("译盒通知测试")
+                    .setContentText("看到紫色译盒图标就说明通知图标正常")
+                    .setAutoCancel(true)
+                    .setContentIntent(openAppIntent())
+                    .build()
+                nm.notify(NOTIF_FINAL_ID, notif)
+                stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -511,6 +527,7 @@ class ExtractService : Service() {
         val text = if (detail.isNullOrBlank()) "$stage · $p%" else "$stage · $p% · $detail"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_extract)
+            .setLargeIcon(BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher_round))
             .setContentTitle(if (paused) "已暂停 $p%" else "压缩包解压 $p%")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
@@ -541,6 +558,7 @@ class ExtractService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_extract)
+            .setLargeIcon(BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher_round))
             .setContentTitle(title)
             .setContentText(text)
             .setAutoCancel(true)
@@ -568,6 +586,7 @@ class ExtractService : Service() {
         private const val ACTION_OVERLAY_DISABLE = "com.rommel.translator.action.OVERLAY_DISABLE"
         private const val ACTION_OVERLAY_SHOW = "com.rommel.translator.action.OVERLAY_SHOW"
         private const val ACTION_OVERLAY_HIDE = "com.rommel.translator.action.OVERLAY_HIDE"
+        private const val ACTION_TEST_NOTIFICATION = "com.rommel.translator.action.TEST_NOTIFICATION"
         private const val EXTRA_NAME = "archive_name"
         private const val EXTRA_FORMAT = "format"
         private const val EXTRA_VOLUMES = "volume_uris"
@@ -591,6 +610,13 @@ class ExtractService : Service() {
         fun cancel(context: Context) {
             context.startService(
                 Intent(context, ExtractService::class.java).setAction(ACTION_CANCEL)
+            )
+        }
+
+        /** 发送一条测试通知，用于检查通知栏图标是否正常 */
+        fun testNotification(context: Context) {
+            context.startService(
+                Intent(context, ExtractService::class.java).setAction(ACTION_TEST_NOTIFICATION)
             )
         }
 

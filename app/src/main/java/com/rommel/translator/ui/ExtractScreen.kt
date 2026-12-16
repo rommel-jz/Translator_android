@@ -959,6 +959,12 @@ fun ExtractScreen() {
                             Text(if (updateChecking) "检查中…" else "检查更新")
                         }
                     }
+                    TextButton(onClick = { ExtractService.testNotification(context) }) {
+                        Text(
+                            "发送测试通知（检查通知栏图标）",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                     updateInfo?.let { info ->
                         Column(
                             modifier = Modifier
