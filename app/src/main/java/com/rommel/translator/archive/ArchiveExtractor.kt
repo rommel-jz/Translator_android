@@ -8,6 +8,7 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
 import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZipFile
 import org.apache.commons.compress.compressors.CompressorStreamFactory
+import kotlinx.coroutines.CancellationException
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -28,6 +29,21 @@ object ArchiveExtractor {
         onProgress: (percent: Int, currentFile: String) -> Unit
     ) {
         destDir.mkdirs()
+
+        // 非 ZIP 扩展名（如 .mp4 视频）但末尾拼接了 ZIP 的伪装包：
+        // 先做偏移修正，切成真正的 ZIP 再按 ZIP 解压
+        if (format != ArchiveFormat.ZIP) {
+            val normalized = normalizeZipWithPrefix(archive)
+            if (normalized != null) {
+                try {
+                    extractZip(normalized, password, destDir, onProgress)
+                    return
+                } finally {
+                    normalized.delete()
+                }
+            }
+        }
+
         when (format) {
             ArchiveFormat.ZIP -> extractZip(archive, password, destDir, onProgress)
             ArchiveFormat.SEVEN_Z -> extract7z(archive, password, destDir, onProgress)
@@ -65,6 +81,9 @@ object ArchiveExtractor {
                     // “成功但 0 个文件”视为失败，继续尝试下一种方式
                     if (countFiles(destDir) > 0) return
                     lastError = IllegalStateException("压缩包内没有可解压的文件")
+                } catch (e: CancellationException) {
+                    // 用户取消：立即停止后续引擎尝试
+                    throw e
                 } catch (e: Exception) {
                     val lower = (e.message ?: "").lowercase()
                     // 密码问题不重试，直接报错

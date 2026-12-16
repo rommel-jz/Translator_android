@@ -65,7 +65,7 @@ class ExtractService : Service() {
     private var overlayParams: WindowManager.LayoutParams? = null
     private var overlayEnabled = false
     private var overlayLevel = 1 // 0 小、1 中、2 大、3 全屏
-    private var overlayHidden = false
+    private var overlayClosedByUser = false
     private var overlayX = -1
     private var overlayY = -1
 
@@ -77,6 +77,29 @@ class ExtractService : Service() {
                 job?.cancel()
                 return START_NOT_STICKY
             }
+            ACTION_OVERLAY_ENABLE -> {
+                overlayEnabled = true
+                overlayClosedByUser = false
+                if (job?.isActive == true) showOverlayCompat() else stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_OVERLAY_DISABLE -> {
+                overlayEnabled = false
+                hideOverlayCompat()
+                if (job?.isActive != true) stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_OVERLAY_SHOW -> {
+                overlayEnabled = getSharedPreferences("extract_prefs", MODE_PRIVATE)
+                    .getBoolean("overlay_enabled", false)
+                if (job?.isActive == true) showOverlayCompat() else stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_OVERLAY_HIDE -> {
+                hideOverlayCompat()
+                if (job?.isActive != true) stopSelf()
+                return START_NOT_STICKY
+            }
             ACTION_START -> {
                 val request = parseRequest(intent)
                 if (request == null) {
@@ -86,7 +109,7 @@ class ExtractService : Service() {
                 val overlayPrefs = getSharedPreferences("extract_prefs", MODE_PRIVATE)
                 overlayEnabled = overlayPrefs.getBoolean("overlay_enabled", false)
                 overlayLevel = overlayPrefs.getInt("overlay_level", 1).coerceIn(0, 3)
-                overlayHidden = false
+                overlayClosedByUser = false
                 startForegroundCompat("准备解压", 0)
                 showOverlayCompat()
                 // 持久化任务：应用被系统杀掉后，重新打开可自动继续
@@ -129,6 +152,7 @@ class ExtractService : Service() {
             val prepared = ArchivePreparer.prepare(
                 this@ExtractService, req.volumeUris, req.format, workDir
             ) { p ->
+                if (job?.isActive != true) throw CancellationException("cancelled")
                 val mapped = p * 10 / 100
                 val cur = if (req.volumeUris.size > 1) "合并分卷（共 ${req.volumeUris.size} 卷）" else req.archiveName
                 ExtractStatus.update { it.copy(percent = mapped, stage = "准备压缩包", currentFile = cur) }
@@ -214,7 +238,7 @@ class ExtractService : Service() {
     }
 
     private fun showOverlayCompat() {
-        if (!overlayEnabled || overlayHidden) return
+        if (!overlayEnabled || overlayClosedByUser) return
         if (!Settings.canDrawOverlays(this)) return
         mainHandler.post {
             if (overlayView != null) return@post
@@ -263,7 +287,7 @@ class ExtractService : Service() {
             buttons.addView(makeButton("＋", Color.WHITE) { changeOverlayLevel(1) })
             buttons.addView(makeButton("取消", Color.parseColor("#FF8A8A")) { job?.cancel() })
             buttons.addView(makeButton("×", Color.parseColor("#FF8A8A")) {
-                overlayHidden = true
+                overlayClosedByUser = true
                 hideOverlayCompat()
             })
             container.addView(title)
@@ -330,7 +354,7 @@ class ExtractService : Service() {
     private fun changeOverlayLevel(delta: Int) {
         if (delta < 0 && overlayLevel == 0) {
             // 已经最小，再缩小就隐藏悬浮窗
-            overlayHidden = true
+            overlayClosedByUser = true
             hideOverlayCompat()
             return
         }
@@ -506,6 +530,10 @@ class ExtractService : Service() {
         private const val NOTIF_FINAL_ID = 1002
         private const val ACTION_START = "com.rommel.translator.action.START_EXTRACT"
         private const val ACTION_CANCEL = "com.rommel.translator.action.CANCEL_EXTRACT"
+        private const val ACTION_OVERLAY_ENABLE = "com.rommel.translator.action.OVERLAY_ENABLE"
+        private const val ACTION_OVERLAY_DISABLE = "com.rommel.translator.action.OVERLAY_DISABLE"
+        private const val ACTION_OVERLAY_SHOW = "com.rommel.translator.action.OVERLAY_SHOW"
+        private const val ACTION_OVERLAY_HIDE = "com.rommel.translator.action.OVERLAY_HIDE"
         private const val EXTRA_NAME = "archive_name"
         private const val EXTRA_FORMAT = "format"
         private const val EXTRA_VOLUMES = "volume_uris"
@@ -530,6 +558,46 @@ class ExtractService : Service() {
             context.startService(
                 Intent(context, ExtractService::class.java).setAction(ACTION_CANCEL)
             )
+        }
+
+        /** 开启悬浮窗进度并立即作用于当前任务 */
+        fun enableOverlay(context: Context) {
+            context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE)
+                .edit().putBoolean("overlay_enabled", true).apply()
+            if (ExtractStatus.state.value.running) {
+                context.startService(
+                    Intent(context, ExtractService::class.java).setAction(ACTION_OVERLAY_ENABLE)
+                )
+            }
+        }
+
+        /** 关闭悬浮窗进度并立即生效 */
+        fun disableOverlay(context: Context) {
+            context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE)
+                .edit().putBoolean("overlay_enabled", false).apply()
+            if (ExtractStatus.state.value.running) {
+                context.startService(
+                    Intent(context, ExtractService::class.java).setAction(ACTION_OVERLAY_DISABLE)
+                )
+            }
+        }
+
+        /** 应用退到后台时调用：按开关重新显示悬浮窗 */
+        fun showOverlay(context: Context) {
+            if (ExtractStatus.state.value.running) {
+                context.startService(
+                    Intent(context, ExtractService::class.java).setAction(ACTION_OVERLAY_SHOW)
+                )
+            }
+        }
+
+        /** 应用回到前台时调用：隐藏悬浮窗，避免遮挡自己的界面 */
+        fun hideOverlay(context: Context) {
+            if (ExtractStatus.state.value.running) {
+                context.startService(
+                    Intent(context, ExtractService::class.java).setAction(ACTION_OVERLAY_HIDE)
+                )
+            }
         }
 
         @Suppress("DEPRECATION")

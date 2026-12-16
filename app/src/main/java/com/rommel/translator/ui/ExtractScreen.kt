@@ -59,6 +59,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.rommel.translator.AppEvents
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.IncomingFileBus
 import com.rommel.translator.archive.ArchiveFile
@@ -86,6 +87,7 @@ fun ExtractScreen() {
     val scope = rememberCoroutineScope()
     val status by ExtractStatus.state.collectAsState()
     val incomingFile by IncomingFileBus.incoming.collectAsState()
+    val resumeTick by AppEvents.resumeTick.collectAsState()
 
     var treeUriString by rememberSaveable {
         mutableStateOf(FolderPrefs.defaultFolder(context) ?: FolderPrefs.lastFolder(context))
@@ -101,6 +103,7 @@ fun ExtractScreen() {
     var folderName by remember { mutableStateOf("") }
     var archives by remember { mutableStateOf<List<ArchiveFile>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
+    var refreshKey by remember { mutableStateOf(0) }
     var selected by remember { mutableStateOf<ArchiveFile?>(null) }
     var password by remember { mutableStateOf("") }
     var useDefaultFolderForOutput by rememberSaveable { mutableStateOf(false) }
@@ -215,7 +218,7 @@ fun ExtractScreen() {
         }
     }
 
-    LaunchedEffect(treeUriString) {
+    LaunchedEffect(treeUriString, refreshKey, resumeTick) {
         val s = treeUriString ?: return@LaunchedEffect
         loading = true
         val uri = Uri.parse(s)
@@ -227,7 +230,11 @@ fun ExtractScreen() {
         }
         archives = list
         folderName = name
-        selected = null
+        // 当前选中的压缩包如果已被删除/重命名，清空选择
+        val sel = selected
+        if (sel != null && list.none { it.name == sel.name && it.uri == sel.uri }) {
+            selected = null
+        }
         loading = false
         message = if (list.isEmpty()) "该文件夹里没有找到可解压的文件" else null
     }
@@ -261,7 +268,10 @@ fun ExtractScreen() {
             treeUri = target.treeUri,
             startDocId = target.docId,
             startTitle = target.title,
-            onExit = { browserTarget = null }
+            onExit = {
+                browserTarget = null
+                refreshKey++
+            }
         )
         return
     }
@@ -805,7 +815,7 @@ fun ExtractScreen() {
             }
 
             // 进度卡片
-            if (status.running || status.done || status.error != null) {
+            if (status.running || status.done || status.error != null || status.stage == "已取消") {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(20.dp),
@@ -1059,21 +1069,25 @@ fun ExtractScreen() {
                     OutlinedButton(
                         onClick = {
                             val next = !overlayEnabled
-                            context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE)
-                                .edit().putBoolean("overlay_enabled", next).apply()
                             overlayEnabled = next
-                            if (next && !Settings.canDrawOverlays(context)) {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(
-                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                            Uri.parse("package:${context.packageName}")
-                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    )
+                            if (next) {
+                                ExtractService.enableOverlay(context)
+                                if (!Settings.canDrawOverlays(context)) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                Uri.parse("package:${context.packageName}")
+                                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    }
+                                    message = "请授予悬浮窗权限，授权后解压时会显示悬浮进度"
+                                } else {
+                                    message = "已开启悬浮窗进度，立即生效"
                                 }
-                                message = "请授予悬浮窗权限，授权后解压时会显示悬浮进度"
                             } else {
-                                message = if (next) "已开启悬浮窗进度，下次解压时显示" else "已关闭悬浮窗进度"
+                                ExtractService.disableOverlay(context)
+                                message = "已关闭悬浮窗进度"
                             }
                         },
                         shape = RoundedCornerShape(14.dp),

@@ -18,8 +18,17 @@ object VolumeResolver {
 
     private val ARCHIVE_SUFFIXES = listOf(
         ".tar.gz", ".tar.bz2", ".tar.xz",
-        ".zip", ".rar", ".7z", ".tar", ".tgz", ".gz", ".bz2", ".tbz2", ".xz", ".txz"
+        ".zip", ".rar", ".7z", ".tar", ".tgz", ".gz", ".bz2", ".tbz2", ".xz", ".txz",
+        ".mp4", ".mkv", ".avi", ".mov", ".webm"
     )
+
+    private val VIDEO_SUFFIXES = listOf(".mp4", ".mkv", ".avi", ".mov", ".webm")
+
+    /** 视频类文件：可能被用来伪装“视频 + 末尾拼接 ZIP”的压缩包 */
+    fun isVideoLikeName(name: String): Boolean {
+        val lower = name.lowercase()
+        return VIDEO_SUFFIXES.any { lower.endsWith(it) }
+    }
 
     private data class Key(val group: String, val display: String, val order: Int)
 

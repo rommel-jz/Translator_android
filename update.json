@@ -1,10 +1,10 @@
 {
-  "versionCode": 13,
-  "versionName": "0.12.1",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.12.1/Translator_android-v0.12.1-debug.apk",
+  "versionCode": 16,
+  "versionName": "0.12.4",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.12.4/Translator_android-v0.12.4-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.12.1/Translator_android-v0.12.1-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.12.1/Translator_android-v0.12.1-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.12.4/Translator_android-v0.12.4-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.12.4/Translator_android-v0.12.4-debug.apk"
   ],
-  "notes": "解压默认输出到当前文件夹，可在「当前文件夹 / 我的文件夹」之间切换"
+  "notes": "支持 MP4 等视频后缀的“视频+ZIP”伪装压缩包（自动识别并解压）；主界面返回/回前台自动刷新；悬浮窗开关立即生效并随前后台显隐"
 }

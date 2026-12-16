@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
+import java.io.FileInputStream
 
 /** 用 SAF 目录树列举其中的压缩包（分卷自动聚合） */
 object SafFileRepository {
@@ -12,15 +13,78 @@ object SafFileRepository {
         val tree = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
         val raw = tree.listFiles().mapNotNull { doc ->
             val name = doc.name ?: return@mapNotNull null
-            if (!doc.isFile || !VolumeResolver.isArchiveName(name)) return@mapNotNull null
+            if (!doc.isFile) return@mapNotNull null
+            val size = doc.length()
+            val isArchive = VolumeResolver.isArchiveName(name)
+            val isDisguised = !isArchive &&
+                VolumeResolver.isVideoLikeName(name) &&
+                hasAppendedZip(context, doc.uri, size)
+            if (!isArchive && !isDisguised) return@mapNotNull null
             ArchiveFile(
                 name = name,
                 uri = doc.uri,
-                size = doc.length(),
+                size = size,
                 format = ArchiveFormat.UNKNOWN
             )
         }
         return VolumeResolver.groupFiles(raw)
+    }
+
+    /** 检测视频等文件末尾是否拼接了 ZIP（MP4 + ZIP 伪装包） */
+    private fun hasAppendedZip(context: Context, uri: Uri, size: Long): Boolean {
+        if (size < 22) return false
+        return try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                FileInputStream(pfd.fileDescriptor).use { fis ->
+                    val tailLen = minOf(size, 65557L).toInt()
+                    val tail = ByteArray(tailLen)
+                    fis.channel.position(size - tailLen)
+                    var off = 0
+                    while (off < tailLen) {
+                        val n = fis.read(tail, off, tailLen - off)
+                        if (n < 0) break
+                        off += n
+                    }
+                    if (off < 22) return false
+                    var eocd = -1
+                    for (i in off - 22 downTo 0) {
+                        if (tail[i] == 0x50.toByte() && tail[i + 1] == 0x4B.toByte() &&
+                            tail[i + 2] == 0x05.toByte() && tail[i + 3] == 0x06.toByte()
+                        ) {
+                            eocd = i
+                            break
+                        }
+                    }
+                    if (eocd < 0) return false
+                    fun u32(o: Int): Long =
+                        (tail[o].toLong() and 0xFF) or
+                            ((tail[o + 1].toLong() and 0xFF) shl 8) or
+                            ((tail[o + 2].toLong() and 0xFF) shl 16) or
+                            ((tail[o + 3].toLong() and 0xFF) shl 24)
+                    val cdSize = u32(eocd + 12)
+                    val cdOffset = u32(eocd + 16)
+                    if (cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL) return false
+                    val eocdAbs = size - tailLen + eocd
+                    val cdActual = eocdAbs - cdSize
+                    if (cdActual <= 0) return false
+                    val shift = cdActual - cdOffset
+                    if (shift <= 0) return false
+                    fis.channel.position(shift)
+                    val sig = ByteArray(4)
+                    var s = 0
+                    while (s < 4) {
+                        val n = fis.read(sig, s, 4 - s)
+                        if (n < 0) break
+                        s += n
+                    }
+                    s == 4 &&
+                        sig[0] == 0x50.toByte() && sig[1] == 0x4B.toByte() &&
+                        sig[2] == 0x03.toByte() && sig[3] == 0x04.toByte()
+                }
+            } ?: false
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun folderName(context: Context, treeUri: Uri): String =
