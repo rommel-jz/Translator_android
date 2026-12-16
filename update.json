@@ -1,10 +1,10 @@
 {
-  "versionCode": 10,
-  "versionName": "0.10.0",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.10.0/Translator_android-v0.10.0-debug.apk",
+  "versionCode": 11,
+  "versionName": "0.11.0",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.11.0/Translator_android-v0.11.0-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.10.0/Translator_android-v0.10.0-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.10.0/Translator_android-v0.10.0-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.11.0/Translator_android-v0.11.0-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.11.0/Translator_android-v0.11.0-debug.apk"
   ],
-  "notes": "新增：首次引导创建「我的文件夹」并默认保存到此、外部打开/分享压缩包、后台断点恢复、悬浮窗进度"
+  "notes": "修复更新检查被旧镜像缓存误判、下载进度不显示、下载后校验 APK 版本；新增首次引导「我的文件夹」、悬浮窗进度、外部打开、断点恢复"
 }

@@ -6,6 +6,9 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -33,16 +36,25 @@ object UpdateManager {
     private const val BRANCH = "main"
     private const val USER_AGENT = "Translator_android-Updater"
 
-    private val MANIFEST_URLS = listOf(
-        "https://raw.githubusercontent.com/$REPO/$BRANCH/update.json",
-        "https://cdn.jsdelivr.net/gh/$REPO@$BRANCH/update.json",
-        "https://ghproxy.net/https://raw.githubusercontent.com/$REPO/$BRANCH/update.json",
-        "https://gh-proxy.com/https://raw.githubusercontent.com/$REPO/$BRANCH/update.json"
-    )
+    /** 每次检查附加时间戳，绕过 jsDelivr 等 CDN 的旧缓存 */
+    private fun manifestUrls(): List<String> {
+        val t = System.currentTimeMillis()
+        val raw = "https://raw.githubusercontent.com/$REPO/$BRANCH/update.json"
+        return listOf(
+            "$raw?t=$t",
+            "https://ghproxy.net/$raw?t=$t",
+            "https://gh-proxy.com/$raw?t=$t",
+            "https://raw.gitmirror.com/$REPO/$BRANCH/update.json?t=$t",
+            "https://cdn.jsdelivr.net/gh/$REPO@$BRANCH/update.json?t=$t",
+            "https://fastly.jsdelivr.net/gh/$REPO@$BRANCH/update.json?t=$t",
+            "https://gcore.jsdelivr.net/gh/$REPO@$BRANCH/update.json?t=$t"
+        )
+    }
 
     private val GH_PROXY_PREFIXES = listOf(
         "https://ghproxy.net/",
         "https://gh-proxy.com/",
+        "https://ghfast.top/",
         "https://github.moeyy.xyz/"
     )
 
@@ -82,19 +94,27 @@ object UpdateManager {
         }
     }
 
-    /** 检查更新：返回 null 表示已是最新；抛异常表示检查失败 */
+    /**
+     * 检查更新：并行请求所有清单源，取版本号最高的一个。
+     * 这样即使某个镜像返回缓存里的旧版本，只要另一个源拿到新版就不会误报“已是最新”。
+     * 返回 null 表示已是最新；抛异常表示所有源都失败。
+     */
     suspend fun checkForUpdate(context: Context): UpdateInfo? = withContext(Dispatchers.IO) {
-        var lastErr: Throwable? = null
-        for (url in MANIFEST_URLS) {
-            try {
-                val text = httpGetText(url)
-                val info = parseManifest(text)
-                return@withContext if (info.versionCode > currentVersionCode(context)) info else null
-            } catch (e: Exception) {
-                lastErr = e
-            }
+        val infos = coroutineScope {
+            manifestUrls().map { url ->
+                async {
+                    runCatching {
+                        parseManifest(httpGetText(url))
+                    }.getOrNull()
+                }
+            }.awaitAll()
+        }.filterNotNull()
+
+        if (infos.isEmpty()) {
+            throw IllegalStateException("无法获取更新信息（GitHub 与镜像均不可用）")
         }
-        throw lastErr ?: IllegalStateException("无法获取更新信息")
+        val best = infos.maxByOrNull { it.versionCode } ?: return@withContext null
+        if (best.versionCode > currentVersionCode(context)) best else null
     }
 
     private fun parseManifest(text: String): UpdateInfo {
@@ -145,11 +165,15 @@ object UpdateManager {
         throw IllegalStateException("重定向次数过多")
     }
 
-    /** 按顺序尝试直连、清单镜像、自动拼接的 ghproxy 镜像下载 APK；返回下载好的文件 */
+    /**
+     * 按顺序尝试直连、清单镜像、自动拼接的 ghproxy 镜像下载 APK。
+     * onProgress(percent, bytes)：服务器不返回文件大小时 percent 为 -1，可显示已下载字节数。
+     * 下载完成后校验包名与版本号，防止下到旧附件/错误页面。
+     */
     suspend fun downloadApk(
         context: Context,
         info: UpdateInfo,
-        onProgress: (Int) -> Unit
+        onProgress: (percent: Int, bytes: Long) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val candidates = LinkedHashSet<String>()
         candidates.add(info.apkUrl)
@@ -165,27 +189,32 @@ object UpdateManager {
         for (url in candidates) {
             partFile.delete()
             try {
-                val conn = openConnection(url, timeoutMs = 12000)
+                val conn = openConnection(url, timeoutMs = 9000)
                 val total = conn.contentLengthLong
                 conn.inputStream.use { ins ->
                     partFile.outputStream().buffered(128 * 1024).use { out ->
                         val buf = ByteArray(64 * 1024)
                         var done = 0L
                         var lastPct = -1
+                        var lastReportBytes = 0L
                         while (true) {
                             val n = ins.read(buf)
                             if (n < 0) break
                             out.write(buf, 0, n)
                             done += n
                             val pct = if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else -1
-                            if (pct != lastPct) {
+                            if (pct != lastPct || done - lastReportBytes >= 512 * 1024) {
                                 lastPct = pct
-                                onProgress(pct)
+                                lastReportBytes = done
+                                onProgress(pct, done)
                             }
                         }
                     }
                 }
                 if (partFile.length() <= 0) throw IllegalStateException("下载内容为空")
+                if (total > 0 && partFile.length() != total) {
+                    throw IllegalStateException("下载不完整（${partFile.length()}/$total 字节）")
+                }
                 // 校验 APK/ZIP 文件头（PK）
                 val head = ByteArray(4)
                 partFile.inputStream().use { it.read(head) }
@@ -197,7 +226,8 @@ object UpdateManager {
                     partFile.copyTo(outFile, overwrite = true)
                     partFile.delete()
                 }
-                onProgress(100)
+                verifyApk(context, outFile, info)
+                onProgress(100, outFile.length())
                 return@withContext outFile
             } catch (e: Exception) {
                 lastError = e
@@ -205,6 +235,23 @@ object UpdateManager {
         }
         partFile.delete()
         throw lastError ?: IllegalStateException("没有可用的下载地址")
+    }
+
+    private fun verifyApk(context: Context, file: File, info: UpdateInfo) {
+        val apkInfo = context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+            ?: throw IllegalStateException("下载的文件不是有效 APK")
+        if (apkInfo.packageName != context.packageName) {
+            throw IllegalStateException("下载的 APK 包名不匹配")
+        }
+        val code = if (android.os.Build.VERSION.SDK_INT >= 28) {
+            apkInfo.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            apkInfo.versionCode.toLong()
+        }
+        if (code < info.versionCode) {
+            throw IllegalStateException("下载的 APK 版本过低（可能是旧附件，或 Release 未上传新包）")
+        }
     }
 
     /** 调起系统安装器安装下载好的更新包 */

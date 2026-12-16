@@ -113,6 +113,7 @@ fun ExtractScreen() {
     var updateMessage by remember { mutableStateOf<String?>(null) }
     var downloading by remember { mutableStateOf(false) }
     var downloadPercent by remember { mutableStateOf(0) }
+    var downloadBytes by remember { mutableStateOf(0L) }
     var downloadedApk by remember { mutableStateOf<File?>(null) }
 
     fun startDownload(info: UpdateInfo) {
@@ -123,13 +124,15 @@ fun ExtractScreen() {
         }
         downloading = true
         downloadPercent = 0
+        downloadBytes = 0
         updateError = null
         updateMessage = "正在下载 v${info.versionName}…"
         scope.launch {
             val res = runCatching {
-                UpdateManager.downloadApk(context, info) { pct ->
-                    if (pct >= 0) {
-                        mainHandler.post { downloadPercent = pct }
+                UpdateManager.downloadApk(context, info) { pct, bytes ->
+                    mainHandler.post {
+                        if (pct >= 0) downloadPercent = pct
+                        downloadBytes = bytes
                     }
                 }
             }
@@ -924,20 +927,36 @@ fun ExtractScreen() {
                                 )
                             }
                             if (downloading) {
-                                LinearProgressIndicator(
-                                    progress = { downloadPercent / 100f },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(8.dp)
-                                        .clip(RoundedCornerShape(4.dp)),
-                                    color = MaterialTheme.colorScheme.primary,
-                                    trackColor = MaterialTheme.colorScheme.surfaceVariant
-                                )
-                                Text(
-                                    "下载中 ${downloadPercent}%",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
+                                if (downloadPercent > 0) {
+                                    LinearProgressIndicator(
+                                        progress = { downloadPercent / 100f },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(8.dp)
+                                            .clip(RoundedCornerShape(4.dp)),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        trackColor = MaterialTheme.colorScheme.surfaceVariant
+                                    )
+                                    Text(
+                                        "下载中 ${downloadPercent}%",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(8.dp)
+                                            .clip(RoundedCornerShape(4.dp)),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        trackColor = MaterialTheme.colorScheme.surfaceVariant
+                                    )
+                                    Text(
+                                        "下载中，已获取 ${formatSize(downloadBytes)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
                             } else {
                                 Button(
                                     onClick = {
