@@ -228,8 +228,18 @@ fun ExtractScreen() {
         message = if (list.isEmpty()) "该文件夹里没有找到可解压的文件" else null
     }
 
-    // 启动时：恢复上次被系统杀掉时未完成的任务 + 自动检查更新
+    // 启动时：初始化默认文件夹、恢复未完成任务、自动检查更新
     LaunchedEffect(Unit) {
+        // 兼容旧版本：已有上次使用的文件夹但还没有默认文件夹时，自动设为默认
+        if (FolderPrefs.defaultFolder(context) == null) {
+            FolderPrefs.lastFolder(context)?.let { last ->
+                val name = runCatching {
+                    SafFileRepository.folderDisplayName(context, Uri.parse(last))
+                }.getOrDefault("我的文件夹")
+                FolderPrefs.setDefaultFolder(context, last, name)
+                defaultFolderUri = last
+            }
+        }
         val pending = PendingExtractStore.load(context)
         if (pending != null && !ExtractStatus.state.value.running) {
             ExtractStatus.reset()
@@ -284,6 +294,43 @@ fun ExtractScreen() {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // 首次使用：引导创建“我的文件夹”
+            if (defaultFolderUri == null) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "设置我的文件夹",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            "译盒需要一个默认保存位置。点下面的按钮，在系统文件选择器里进入 Download，" +
+                                "新建「译盒」文件夹并选择它。之后打开应用默认进入这里，解压结果也会保存到这里。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Button(
+                            onClick = { treeLauncher.launch(null) },
+                            enabled = !status.running,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().height(46.dp)
+                        ) {
+                            Text("选择 / 创建我的文件夹", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
             // 选择文件夹
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -667,6 +714,11 @@ fun ExtractScreen() {
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
+                        val targetName = if (defaultFolderUri != null) {
+                            FolderPrefs.defaultFolderName(context).ifBlank { "我的文件夹" }
+                        } else {
+                            folderName.ifBlank { "当前文件夹" }
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -677,7 +729,7 @@ fun ExtractScreen() {
                         ) {
                             Text("压缩包：${archive.name}", style = MaterialTheme.typography.bodySmall)
                             Text(
-                                "输出文件夹：$outFolder",
+                                "输出到：$targetName / $outFolder",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -693,7 +745,7 @@ fun ExtractScreen() {
                         )
                         Button(
                             onClick = {
-                                val s = treeUriString ?: return@Button
+                                val s = defaultFolderUri ?: treeUriString ?: return@Button
                                 ensureNotifPermission()
                                 ExtractStatus.reset()
                                 val request = ExtractRequest(
@@ -706,7 +758,7 @@ fun ExtractScreen() {
                                 )
                                 ExtractService.start(context, request)
                             },
-                            enabled = !status.running && treeUriString != null,
+                            enabled = !status.running && (defaultFolderUri ?: treeUriString) != null,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth().height(50.dp)
                         ) {

@@ -1,10 +1,10 @@
 {
-  "versionCode": 9,
-  "versionName": "0.9.0",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.9.0/Translator_android-v0.9.0-debug.apk",
+  "versionCode": 10,
+  "versionName": "0.10.0",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.10.0/Translator_android-v0.10.0-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.9.0/Translator_android-v0.9.0-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.9.0/Translator_android-v0.9.0-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.10.0/Translator_android-v0.10.0-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.10.0/Translator_android-v0.10.0-debug.apk"
   ],
-  "notes": "新增：外部打开/分享压缩包、默认文件夹与收藏文件夹、后台任务断点恢复、文件管理操作"
+  "notes": "新增：首次引导创建「我的文件夹」并默认保存到此、外部打开/分享压缩包、后台断点恢复、悬浮窗进度"
 }
