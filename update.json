@@ -1,10 +1,10 @@
 {
-  "versionCode": 11,
-  "versionName": "0.11.0",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.11.0/Translator_android-v0.11.0-debug.apk",
+  "versionCode": 12,
+  "versionName": "0.12.0",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.12.0/Translator_android-v0.12.0-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.11.0/Translator_android-v0.11.0-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.11.0/Translator_android-v0.11.0-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.12.0/Translator_android-v0.12.0-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.12.0/Translator_android-v0.12.0-debug.apk"
   ],
-  "notes": "修复更新检查被旧镜像缓存误判、下载进度不显示、下载后校验 APK 版本；新增首次引导「我的文件夹」、悬浮窗进度、外部打开、断点恢复"
+  "notes": "修复通知栏/桌面图标显示系统默认图标的问题；悬浮窗支持缩小/放大/全屏/隐藏/关闭"
 }

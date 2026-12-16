@@ -59,10 +59,15 @@ class ExtractService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var overlayView: View? = null
+    private var overlayView: LinearLayout? = null
     private var overlayTitle: TextView? = null
     private var overlayDetail: TextView? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
     private var overlayEnabled = false
+    private var overlayLevel = 1 // 0 小、1 中、2 大、3 全屏
+    private var overlayHidden = false
+    private var overlayX = -1
+    private var overlayY = -1
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -78,8 +83,10 @@ class ExtractService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                overlayEnabled = getSharedPreferences("extract_prefs", MODE_PRIVATE)
-                    .getBoolean("overlay_enabled", false)
+                val overlayPrefs = getSharedPreferences("extract_prefs", MODE_PRIVATE)
+                overlayEnabled = overlayPrefs.getBoolean("overlay_enabled", false)
+                overlayLevel = overlayPrefs.getInt("overlay_level", 1).coerceIn(0, 3)
+                overlayHidden = false
                 startForegroundCompat("准备解压", 0)
                 showOverlayCompat()
                 // 持久化任务：应用被系统杀掉后，重新打开可自动继续
@@ -207,11 +214,23 @@ class ExtractService : Service() {
     }
 
     private fun showOverlayCompat() {
-        if (!overlayEnabled || !Settings.canDrawOverlays(this)) return
+        if (!overlayEnabled || overlayHidden) return
+        if (!Settings.canDrawOverlays(this)) return
         mainHandler.post {
             if (overlayView != null) return@post
             val density = resources.displayMetrics.density
             fun dp(v: Int): Int = (v * density).toInt()
+
+            fun makeButton(label: String, color: Int, onClick: () -> Unit): TextView {
+                return TextView(this).apply {
+                    text = label
+                    textSize = 13f
+                    setTextColor(color)
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                    isClickable = true
+                    setOnClickListener { onClick() }
+                }
+            }
 
             val container = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -236,17 +255,20 @@ class ExtractService : Service() {
                 maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
             }
-            val cancel = Button(this).apply {
-                text = "取消"
-                textSize = 12f
-                setBackgroundColor(Color.TRANSPARENT)
-                setTextColor(Color.parseColor("#FF8A8A"))
-                setPadding(0, dp(2), 0, dp(2))
-                setOnClickListener { job?.cancel() }
+            val buttons = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_HORIZONTAL
             }
+            buttons.addView(makeButton("−", Color.WHITE) { changeOverlayLevel(-1) })
+            buttons.addView(makeButton("＋", Color.WHITE) { changeOverlayLevel(1) })
+            buttons.addView(makeButton("取消", Color.parseColor("#FF8A8A")) { job?.cancel() })
+            buttons.addView(makeButton("×", Color.parseColor("#FF8A8A")) {
+                overlayHidden = true
+                hideOverlayCompat()
+            })
             container.addView(title)
             container.addView(detail)
-            container.addView(cancel)
+            container.addView(buttons)
 
             val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val type = if (Build.VERSION.SDK_INT >= 26) {
@@ -281,9 +303,13 @@ class ExtractService : Service() {
                         false
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        lp.x = startX + (event.rawX - touchX).toInt()
-                        lp.y = startY + (event.rawY - touchY).toInt()
-                        wm.updateViewLayout(container, lp)
+                        if (overlayLevel < 3) {
+                            lp.x = startX + (event.rawX - touchX).toInt()
+                            lp.y = startY + (event.rawY - touchY).toInt()
+                            overlayX = lp.x
+                            overlayY = lp.y
+                            wm.updateViewLayout(container, lp)
+                        }
                         true
                     }
                     else -> false
@@ -294,8 +320,89 @@ class ExtractService : Service() {
                 overlayView = container
                 overlayTitle = title
                 overlayDetail = detail
+                overlayParams = lp
+                applyOverlayStyle()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun changeOverlayLevel(delta: Int) {
+        if (delta < 0 && overlayLevel == 0) {
+            // 已经最小，再缩小就隐藏悬浮窗
+            overlayHidden = true
+            hideOverlayCompat()
+            return
+        }
+        if (delta > 0 && overlayLevel >= 3) return
+        overlayLevel = (overlayLevel + delta).coerceIn(0, 3)
+        getSharedPreferences("extract_prefs", MODE_PRIVATE)
+            .edit().putInt("overlay_level", overlayLevel).apply()
+        applyOverlayStyle()
+    }
+
+    private fun applyOverlayStyle() {
+        val container = overlayView ?: return
+        val lp = overlayParams ?: return
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        if (overlayLevel == 3) {
+            if (lp.width != WindowManager.LayoutParams.MATCH_PARENT) {
+                overlayX = lp.x
+                overlayY = lp.y
+            }
+            lp.width = WindowManager.LayoutParams.MATCH_PARENT
+            lp.height = WindowManager.LayoutParams.MATCH_PARENT
+            lp.x = 0
+            lp.y = 0
+            container.gravity = Gravity.CENTER
+            container.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#D9000000"))
+            }
+            container.setPadding(dp(24), dp(24), dp(24), dp(24))
+            overlayTitle?.textSize = 26f
+            overlayDetail?.textSize = 16f
+            overlayTitle?.gravity = Gravity.CENTER
+            overlayDetail?.gravity = Gravity.CENTER
+        } else {
+            val titleSize = when (overlayLevel) {
+                0 -> 12f
+                2 -> 18f
+                else -> 14f
+            }
+            val detailSize = when (overlayLevel) {
+                0 -> 10f
+                2 -> 13f
+                else -> 11f
+            }
+            val pad = when (overlayLevel) {
+                0 -> 10
+                2 -> 14
+                else -> 12
+            }
+            lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+            lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+            if (overlayX >= 0 && overlayY >= 0) {
+                lp.x = overlayX
+                lp.y = overlayY
+            }
+            container.gravity = Gravity.START
+            container.background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#E61B1B24"))
+                setStroke(dp(1), Color.parseColor("#665B5BFF"))
+            }
+            container.setPadding(dp(pad), dp(10), dp(pad), dp(8))
+            overlayTitle?.textSize = titleSize
+            overlayDetail?.textSize = detailSize
+            overlayTitle?.gravity = Gravity.START
+            overlayDetail?.gravity = Gravity.START
+        }
+        try {
+            wm.updateViewLayout(container, lp)
+        } catch (_: Exception) {
         }
     }
 
@@ -318,6 +425,7 @@ class ExtractService : Service() {
             overlayView = null
             overlayTitle = null
             overlayDetail = null
+            overlayParams = null
         }
     }
 
