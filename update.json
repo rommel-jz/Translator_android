@@ -1,10 +1,10 @@
 {
-  "versionCode": 8,
-  "versionName": "0.8.0",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.8.0/Translator_android-v0.8.0-debug.apk",
+  "versionCode": 9,
+  "versionName": "0.9.0",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.9.0/Translator_android-v0.9.0-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.8.0/Translator_android-v0.8.0-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.8.0/Translator_android-v0.8.0-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.9.0/Translator_android-v0.9.0-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.9.0/Translator_android-v0.9.0-debug.apk"
   ],
-  "notes": "新增自动检查更新：启动时自动检测新版本，支持 GitHub 直连与国内镜像下载"
+  "notes": "新增：外部打开/分享压缩包、默认文件夹与收藏文件夹、后台任务断点恢复、文件管理操作"
 }

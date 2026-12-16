@@ -8,9 +8,24 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -22,6 +37,7 @@ import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ArchivePreparer
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.SafOutput
+import com.rommel.translator.prefs.PendingExtractStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +58,12 @@ class ExtractService : Service() {
     private var job: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var overlayView: View? = null
+    private var overlayTitle: TextView? = null
+    private var overlayDetail: TextView? = null
+    private var overlayEnabled = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -56,7 +78,12 @@ class ExtractService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                overlayEnabled = getSharedPreferences("extract_prefs", MODE_PRIVATE)
+                    .getBoolean("overlay_enabled", false)
                 startForegroundCompat("准备解压", 0)
+                showOverlayCompat()
+                // 持久化任务：应用被系统杀掉后，重新打开可自动继续
+                PendingExtractStore.save(this, request)
                 if (job?.isActive == true) job?.cancel()
                 job = scope.launch { runExtract(request) }
                 return START_REDELIVER_INTENT
@@ -90,6 +117,7 @@ class ExtractService : Service() {
                 )
             }
             updateNotification("准备压缩包", 0)
+            updateOverlay("准备压缩包", 0, req.archiveName)
 
             val prepared = ArchivePreparer.prepare(
                 this@ExtractService, req.volumeUris, req.format, workDir
@@ -98,6 +126,7 @@ class ExtractService : Service() {
                 val cur = if (req.volumeUris.size > 1) "合并分卷（共 ${req.volumeUris.size} 卷）" else req.archiveName
                 ExtractStatus.update { it.copy(percent = mapped, stage = "准备压缩包", currentFile = cur) }
                 updateNotification("准备压缩包", mapped, cur)
+                updateOverlay("准备压缩包", mapped, cur)
             }
             ensureActive()
 
@@ -107,6 +136,7 @@ class ExtractService : Service() {
                 val mapped = 10 + (p * 70 / 100)
                 ExtractStatus.update { it.copy(percent = mapped, stage = "解压中", currentFile = file) }
                 updateNotification("解压中", mapped, file)
+                updateOverlay("解压中", mapped, file)
             }
             ensureActive()
             if (outDir.walkTopDown().none { it.isFile }) {
@@ -114,11 +144,13 @@ class ExtractService : Service() {
             }
 
             ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "") }
+            updateOverlay("写入输出目录", 80)
             val outUri = SafOutput.publishToTree(this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName) { p ->
                 ensureActive()
                 val mapped = 80 + (p * 20 / 100)
                 ExtractStatus.update { it.copy(percent = mapped, stage = "写入输出目录", currentFile = "") }
                 updateNotification("写入输出目录", mapped)
+                updateOverlay("写入输出目录", mapped)
             }
 
             ExtractStatus.update {
@@ -127,19 +159,24 @@ class ExtractService : Service() {
                     stage = "解压完成", currentFile = "", outputUri = outUri
                 )
             }
+            PendingExtractStore.clear(this@ExtractService)
+            updateOverlay("解压完成", 100, req.outputFolderName)
             postFinalNotification("解压完成", "已解压到：${req.outputFolderName}")
         } catch (e: CancellationException) {
             ExtractStatus.update {
                 it.copy(running = false, done = false, error = null, stage = "已取消", currentFile = "")
             }
+            PendingExtractStore.clear(this@ExtractService)
             postFinalNotification("已取消解压", req.archiveName)
             throw e
         } catch (e: Exception) {
             val msg = friendlyError(e, !req.password.isNullOrEmpty())
             ExtractStatus.update { it.copy(running = false, done = false, error = msg, stage = "解压失败") }
+            PendingExtractStore.clear(this@ExtractService)
             postFinalNotification("解压失败", msg)
         } finally {
             releaseWakeLock()
+            hideOverlayCompat()
             workDir.deleteRecursively()
             outDir.deleteRecursively()
             withContext(NonCancellable) {
@@ -166,6 +203,121 @@ class ExtractService : Service() {
                 "暂不支持该压缩包类型或版本：$raw"
             raw.isNotEmpty() -> "解压失败：$raw"
             else -> "解压失败：${e.javaClass.simpleName}"
+        }
+    }
+
+    private fun showOverlayCompat() {
+        if (!overlayEnabled || !Settings.canDrawOverlays(this)) return
+        mainHandler.post {
+            if (overlayView != null) return@post
+            val density = resources.displayMetrics.density
+            fun dp(v: Int): Int = (v * density).toInt()
+
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.parseColor("#E61B1B24"))
+                    setStroke(dp(1), Color.parseColor("#665B5BFF"))
+                }
+                setPadding(dp(14), dp(10), dp(14), dp(8))
+                elevation = dp(6).toFloat()
+            }
+            val title = TextView(this).apply {
+                text = "解压中 0%"
+                setTextColor(Color.WHITE)
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            val detail = TextView(this).apply {
+                text = "准备中…"
+                setTextColor(Color.parseColor("#CCFFFFFF"))
+                textSize = 11f
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            val cancel = Button(this).apply {
+                text = "取消"
+                textSize = 12f
+                setBackgroundColor(Color.TRANSPARENT)
+                setTextColor(Color.parseColor("#FF8A8A"))
+                setPadding(0, dp(2), 0, dp(2))
+                setOnClickListener { job?.cancel() }
+            }
+            container.addView(title)
+            container.addView(detail)
+            container.addView(cancel)
+
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val type = if (Build.VERSION.SDK_INT >= 26) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = dp(12)
+                y = dp(180)
+            }
+            var startX = 0
+            var startY = 0
+            var touchX = 0f
+            var touchY = 0f
+            container.setOnTouchListener { _, event ->
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        startX = lp.x
+                        startY = lp.y
+                        touchX = event.rawX
+                        touchY = event.rawY
+                        false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        lp.x = startX + (event.rawX - touchX).toInt()
+                        lp.y = startY + (event.rawY - touchY).toInt()
+                        wm.updateViewLayout(container, lp)
+                        true
+                    }
+                    else -> false
+                }
+            }
+            try {
+                wm.addView(container, lp)
+                overlayView = container
+                overlayTitle = title
+                overlayDetail = detail
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun updateOverlay(stage: String, percent: Int, detail: String = "") {
+        if (overlayView == null) return
+        mainHandler.post {
+            overlayTitle?.text = "解压中 ${percent.coerceIn(0, 100)}%"
+            overlayDetail?.text = if (detail.isBlank()) stage else "$stage · $detail"
+        }
+    }
+
+    private fun hideOverlayCompat() {
+        mainHandler.post {
+            overlayView?.let { view ->
+                try {
+                    (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(view)
+                } catch (_: Exception) {
+                }
+            }
+            overlayView = null
+            overlayTitle = null
+            overlayDetail = null
         }
     }
 

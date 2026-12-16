@@ -38,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -59,11 +60,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.rommel.translator.ExtractStatus
+import com.rommel.translator.IncomingFileBus
 import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.SafFileRepository
 import com.rommel.translator.archive.VolumeResolver
+import com.rommel.translator.prefs.FolderPrefs
+import com.rommel.translator.prefs.PendingExtractStore
 import com.rommel.translator.service.ExtractService
 import com.rommel.translator.update.UpdateInfo
 import com.rommel.translator.update.UpdateManager
@@ -81,10 +85,18 @@ fun ExtractScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val status by ExtractStatus.state.collectAsState()
+    val incomingFile by IncomingFileBus.incoming.collectAsState()
 
-    val prefs = remember { context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE) }
     var treeUriString by rememberSaveable {
-        mutableStateOf(prefs.getString(KEY_LAST_FOLDER, null))
+        mutableStateOf(FolderPrefs.defaultFolder(context) ?: FolderPrefs.lastFolder(context))
+    }
+    var defaultFolderUri by remember { mutableStateOf(FolderPrefs.defaultFolder(context)) }
+    var bookmarks by remember { mutableStateOf(FolderPrefs.bookmarks(context)) }
+    var overlayEnabled by remember {
+        mutableStateOf(
+            context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE)
+                .getBoolean("overlay_enabled", false)
+        )
     }
     var folderName by remember { mutableStateOf("") }
     var archives by remember { mutableStateOf<List<ArchiveFile>>(emptyList()) }
@@ -173,7 +185,14 @@ fun ExtractScreen() {
                 )
             } catch (_: Exception) {
             }
-            prefs.edit().putString(KEY_LAST_FOLDER, uri.toString()).apply()
+            FolderPrefs.setLastFolder(context, uri.toString())
+            if (FolderPrefs.defaultFolder(context) == null) {
+                val dn = runCatching {
+                    SafFileRepository.folderDisplayName(context, uri)
+                }.getOrDefault("我的文件夹")
+                FolderPrefs.setDefaultFolder(context, uri.toString(), dn)
+                defaultFolderUri = uri.toString()
+            }
             treeUriString = uri.toString()
         }
     }
@@ -181,6 +200,16 @@ fun ExtractScreen() {
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
+
+    fun ensureNotifPermission() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     LaunchedEffect(treeUriString) {
         val s = treeUriString ?: return@LaunchedEffect
@@ -199,8 +228,14 @@ fun ExtractScreen() {
         message = if (list.isEmpty()) "该文件夹里没有找到可解压的文件" else null
     }
 
-    // 启动时自动检查更新（有网络才检查，失败静默）
+    // 启动时：恢复上次被系统杀掉时未完成的任务 + 自动检查更新
     LaunchedEffect(Unit) {
+        val pending = PendingExtractStore.load(context)
+        if (pending != null && !ExtractStatus.state.value.running) {
+            ExtractStatus.reset()
+            ExtractService.start(context, pending)
+            message = "检测到上次未完成的任务，已自动继续解压"
+        }
         if (UpdateManager.isNetworkAvailable(context)) {
             checkUpdate(manual = false)
         }
@@ -266,8 +301,12 @@ fun ExtractScreen() {
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        if (folderName.isNotEmpty()) "当前：$folderName"
-                        else "选择存放压缩包的文件夹，会自动记住上次的选择",
+                        if (folderName.isNotEmpty()) {
+                            "当前：$folderName" +
+                                if (treeUriString != null && treeUriString == defaultFolderUri) "（默认文件夹）" else ""
+                        } else {
+                            "选择存放压缩包的文件夹，会自动记住上次的选择"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -298,6 +337,199 @@ fun ExtractScreen() {
                             modifier = Modifier.fillMaxWidth().height(46.dp)
                         ) {
                             Text("浏览当前文件夹的内容")
+                        }
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val s = treeUriString ?: return@OutlinedButton
+                                if (FolderPrefs.isBookmarked(context, s)) {
+                                    FolderPrefs.removeBookmark(context, s)
+                                    message = "已取消收藏"
+                                } else {
+                                    FolderPrefs.addBookmark(
+                                        context, s,
+                                        folderName.ifBlank { "收藏文件夹" }
+                                    )
+                                    message = "已收藏当前文件夹"
+                                }
+                                bookmarks = FolderPrefs.bookmarks(context)
+                            },
+                            enabled = treeUriString != null && !status.running,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).height(44.dp)
+                        ) {
+                            Text(
+                                if (treeUriString?.let { FolderPrefs.isBookmarked(context, it) } == true)
+                                    "取消收藏" else "收藏文件夹"
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val s = treeUriString ?: return@OutlinedButton
+                                FolderPrefs.setDefaultFolder(
+                                    context, s,
+                                    folderName.ifBlank { "我的文件夹" }
+                                )
+                                defaultFolderUri = s
+                                message = "已设为默认文件夹"
+                            },
+                            enabled = treeUriString != null &&
+                                treeUriString != defaultFolderUri && !status.running,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).height(44.dp)
+                        ) {
+                            Text(
+                                if (treeUriString != null && treeUriString == defaultFolderUri)
+                                    "已是默认" else "设为默认"
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 收藏的文件夹
+            if (bookmarks.isNotEmpty()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            "收藏文件夹",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        bookmarks.forEach { bm ->
+                            val isDefault = bm.uri == defaultFolderUri
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        treeUriString = bm.uri
+                                        FolderPrefs.setLastFolder(context, bm.uri)
+                                    }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        bm.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (bm.uri == treeUriString) FontWeight.SemiBold
+                                        else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        if (isDefault) "默认文件夹 · 点击进入" else "点击进入",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(onClick = {
+                                    FolderPrefs.setDefaultFolder(context, bm.uri, bm.name)
+                                    defaultFolderUri = bm.uri
+                                    treeUriString = bm.uri
+                                    FolderPrefs.setLastFolder(context, bm.uri)
+                                    message = "已设为默认文件夹：${bm.name}"
+                                }) {
+                                    Text(if (isDefault) "默认" else "设为默认")
+                                }
+                                TextButton(onClick = {
+                                    FolderPrefs.removeBookmark(context, bm.uri)
+                                    bookmarks = FolderPrefs.bookmarks(context)
+                                    message = "已移除收藏：${bm.name}"
+                                }) {
+                                    Text("移除")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 从其他应用打开/分享进来的文件
+            incomingFile?.let { incoming ->
+                val targetFolder = FolderPrefs.defaultFolder(context) ?: treeUriString
+                val targetName = FolderPrefs.defaultFolderName(context).ifBlank {
+                    folderName.ifBlank { "默认文件夹" }
+                }
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "收到文件",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            incoming.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            if (targetFolder == null) "请先在上方选择一个文件夹"
+                            else "将解压到：$targetName",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    val target = FolderPrefs.defaultFolder(context) ?: treeUriString
+                                    if (target == null) {
+                                        message = "请先选择文件夹作为默认保存位置"
+                                    } else {
+                                        ensureNotifPermission()
+                                        ExtractStatus.reset()
+                                        ExtractService.start(
+                                            context,
+                                            ExtractRequest(
+                                                archiveName = incoming.name,
+                                                format = VolumeResolver.formatFromName(incoming.name),
+                                                volumeUris = listOf(incoming.uri),
+                                                password = null,
+                                                outputTreeUri = Uri.parse(target),
+                                                outputFolderName = VolumeResolver.baseName(incoming.name) + "_extracted"
+                                            )
+                                        )
+                                        IncomingFileBus.clear()
+                                    }
+                                },
+                                enabled = !status.running,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f).height(44.dp)
+                            ) {
+                                Text("解压到文件夹")
+                            }
+                            OutlinedButton(
+                                onClick = { IncomingFileBus.clear() },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f).height(44.dp)
+                            ) {
+                                Text("取消")
+                            }
                         }
                     }
                 }
@@ -462,13 +694,7 @@ fun ExtractScreen() {
                         Button(
                             onClick = {
                                 val s = treeUriString ?: return@Button
-                                if (Build.VERSION.SDK_INT >= 33 &&
-                                    ContextCompat.checkSelfPermission(
-                                        context, Manifest.permission.POST_NOTIFICATIONS
-                                    ) != PackageManager.PERMISSION_GRANTED
-                                ) {
-                                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                }
+                                ensureNotifPermission()
                                 ExtractStatus.reset()
                                 val request = ExtractRequest(
                                     archiveName = archive.name,
@@ -714,7 +940,8 @@ fun ExtractScreen() {
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        "切到后台或锁屏后会通过前台服务继续解压。小米/澎湃系统建议把本应用的省电策略设为“无限制”，避免系统清理后台导致中断。",
+                        "切到后台或锁屏后会通过前台服务继续解压；如果系统仍然杀掉了进程，重新打开应用会自动继续上次任务（需保持所选文件夹可访问）。" +
+                            "小米/澎湃建议：应用信息 → 省电策略 → 无限制，允许自启动，并在最近任务中下拉锁定本应用。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -724,6 +951,31 @@ fun ExtractScreen() {
                         modifier = Modifier.fillMaxWidth().height(44.dp)
                     ) {
                         Text("后台运行设置（关闭电池优化）")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val next = !overlayEnabled
+                            context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE)
+                                .edit().putBoolean("overlay_enabled", next).apply()
+                            overlayEnabled = next
+                            if (next && !Settings.canDrawOverlays(context)) {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            Uri.parse("package:${context.packageName}")
+                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                                message = "请授予悬浮窗权限，授权后解压时会显示悬浮进度"
+                            } else {
+                                message = if (next) "已开启悬浮窗进度，下次解压时显示" else "已关闭悬浮窗进度"
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(44.dp)
+                    ) {
+                        Text(if (overlayEnabled) "关闭悬浮窗进度" else "开启悬浮窗进度（边看视频边解压）")
                     }
                 }
             }
@@ -746,8 +998,6 @@ private fun openBatterySettings(context: Context) {
         }
     }
 }
-
-private const val KEY_LAST_FOLDER = "last_tree_uri"
 
 private data class BrowserTarget(val treeUri: Uri, val docId: String, val title: String)
 
