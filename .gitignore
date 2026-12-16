@@ -4,6 +4,7 @@
 local.properties
 build/
 */build/
+apk/
 *.iml
 captures/
 .externalNativeBuild/

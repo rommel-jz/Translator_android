@@ -5,10 +5,13 @@ import net.lingala.zip4j.ZipFile
 import net.lingala.zip4j.io.inputstream.ZipInputStream as Zip4jInputStream
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
+import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZipFile
 import org.apache.commons.compress.compressors.CompressorStreamFactory
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.RandomAccessFile
 
 /**
  * 解压分发器：按嗅探出的格式调用对应引擎，把内容解到本地目录。
@@ -42,17 +45,289 @@ object ArchiveExtractor {
         destDir: File,
         onProgress: (Int, String) -> Unit
     ) {
+        // 处理“ZIP 前面拼接了其他数据（如视频/图片/自解压程序）”的情况：切出真正的 ZIP 段
+        val normalized = normalizeZipWithPrefix(archive)
+        val zipSource = normalized ?: archive
         try {
-            extractZipByCentralDirectory(archive, password, destDir, onProgress)
-        } catch (e: Exception) {
-            val lower = (e.message ?: "").lowercase()
-            // 密码问题不重试，直接报错
-            if (lower.contains("password") || lower.contains("密码")) throw e
-            // 中央目录损坏/偏移异常时，回退到流式解压（按本地文件头顺序读取）
+            val strategies: List<() -> Unit> = listOf(
+                { extractZipByCentralDirectory(zipSource, password, destDir, onProgress) },
+                { extractZipByCommonsZipFile(zipSource, destDir, onProgress) },
+                { extractZipStreaming(zipSource, password, destDir, onProgress) },
+                { extractZipByCommonsStream(zipSource, destDir, onProgress) },
+                { extractZipByJdkStream(zipSource, destDir, onProgress) }
+            )
+            var lastError: Exception? = null
+            for (strategy in strategies) {
+                destDir.deleteRecursively()
+                destDir.mkdirs()
+                try {
+                    strategy()
+                    // “成功但 0 个文件”视为失败，继续尝试下一种方式
+                    if (countFiles(destDir) > 0) return
+                    lastError = IllegalStateException("压缩包内没有可解压的文件")
+                } catch (e: Exception) {
+                    val lower = (e.message ?: "").lowercase()
+                    // 密码问题不重试，直接报错
+                    if (lower.contains("wrong password") || lower.contains("incorrect password") ||
+                        lower.contains("密码")
+                    ) {
+                        throw e
+                    }
+                    lastError = e
+                }
+            }
             destDir.deleteRecursively()
             destDir.mkdirs()
-            extractZipStreaming(archive, password, destDir, onProgress)
+            val raw = lastError?.message?.takeIf { it.isNotBlank() }
+                ?: lastError?.javaClass?.simpleName
+                ?: "未知错误"
+            val diag = diagnoseZip(archive)
+            throw IllegalStateException(if (diag.isEmpty()) raw else "$raw（$diag）")
+        } finally {
+            if (normalized != null && normalized != archive) normalized.delete()
         }
+    }
+
+    /**
+     * 检测 ZIP 前面拼接了其他数据的情况（如 MP4 视频/自解压程序后面附带的 ZIP）：
+     * 根据 EOCD 里的中央目录大小与偏移量算出前置数据长度，
+     * 若校验通过则把 ZIP 段复制到临时文件，返回该临时文件；否则返回 null。
+     */
+    private fun normalizeZipWithPrefix(archive: File): File? {
+        val length = archive.length()
+        if (length < 22) return null
+        val tailLen = minOf(length, 65557L).toInt()
+        val tail = ByteArray(tailLen)
+        try {
+            RandomAccessFile(archive, "r").use { raf ->
+                raf.seek(length - tailLen)
+                raf.readFully(tail)
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        var eocdRel = -1
+        for (i in tailLen - 22 downTo 0) {
+            if (tail[i] == 0x50.toByte() && tail[i + 1] == 0x4B.toByte() &&
+                tail[i + 2] == 0x05.toByte() && tail[i + 3] == 0x06.toByte()
+            ) {
+                eocdRel = i
+                break
+            }
+        }
+        if (eocdRel < 0) return null
+        fun u16(off: Int): Int =
+            (tail[off].toInt() and 0xFF) or ((tail[off + 1].toInt() and 0xFF) shl 8)
+        fun u32(off: Int): Long =
+            (tail[off].toLong() and 0xFF) or
+                ((tail[off + 1].toLong() and 0xFF) shl 8) or
+                ((tail[off + 2].toLong() and 0xFF) shl 16) or
+                ((tail[off + 3].toLong() and 0xFF) shl 24)
+
+        val cdSize = u32(eocdRel + 12)
+        val cdOffset = u32(eocdRel + 16)
+        if (cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL) return null // zip64 暂不处理
+        val eocdAbs = length - tailLen + eocdRel
+        val cdActual = eocdAbs - cdSize
+        if (cdActual < 0) return null
+        val shift = cdActual - cdOffset
+        if (shift <= 0 || shift >= length) return null
+
+        // 校验：真实位置确实是中央目录头，移位后的 ZIP 起点确实是本地文件头
+        try {
+            val check = ByteArray(4)
+            RandomAccessFile(archive, "r").use { raf ->
+                raf.seek(cdActual)
+                raf.readFully(check)
+                val cdOk = check[0] == 0x50.toByte() && check[1] == 0x4B.toByte() &&
+                    check[2] == 0x01.toByte() && check[3] == 0x02.toByte()
+                if (!cdOk) return null
+                raf.seek(shift)
+                raf.readFully(check)
+                val localOk = check[0] == 0x50.toByte() && check[1] == 0x4B.toByte() &&
+                    check[2] == 0x03.toByte() && check[3] == 0x04.toByte()
+                if (!localOk) return null
+            }
+        } catch (_: Exception) {
+            return null
+        }
+
+        val commentLen = u16(eocdRel + 20)
+        val zipEnd = minOf(length, eocdAbs + 22 + commentLen)
+        val parent = archive.parentFile ?: return null
+        val out = File(parent, "zip_slice_${System.nanoTime()}.tmp")
+        return try {
+            RandomAccessFile(archive, "r").use { src ->
+                src.seek(shift)
+                out.outputStream().buffered(256 * 1024).use { os ->
+                    val buf = ByteArray(256 * 1024)
+                    var remaining = zipEnd - shift
+                    while (remaining > 0) {
+                        val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                        val n = src.read(buf, 0, toRead)
+                        if (n < 0) break
+                        os.write(buf, 0, n)
+                        remaining -= n
+                    }
+                }
+            }
+            out
+        } catch (_: Exception) {
+            out.delete()
+            null
+        }
+    }
+
+    private fun countFiles(dir: File): Int = dir.walkTopDown().count { it.isFile }
+
+    /** 检查 ZIP 文件结构，用于在失败时给出可读的诊断信息 */
+    private fun diagnoseZip(archive: File): String {
+        val parts = ArrayList<String>()
+        val length = archive.length()
+        val head = ByteArray(16)
+        val n = runCatching { archive.inputStream().use { it.read(head) } }.getOrDefault(0)
+        if (n >= 8 && head[4] == 0x66.toByte() && head[5] == 0x74.toByte() &&
+            head[6] == 0x79.toByte() && head[7] == 0x70.toByte()
+        ) {
+            parts.add("文件开头是 MP4 视频数据")
+        }
+        if (n >= 4) {
+            val sig = when {
+                head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() &&
+                    head[2] == 0x03.toByte() && head[3] == 0x04.toByte() ->
+                    "正常本地文件头"
+                head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() &&
+                    head[2] == 0x05.toByte() && head[3] == 0x06.toByte() ->
+                    "只有中央目录结束标记"
+                head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() &&
+                    head[2] == 0x01.toByte() && head[3] == 0x02.toByte() ->
+                    "从中央目录开始（可能缺少前面的分卷）"
+                head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() &&
+                    head[2] == 0x07.toByte() && head[3] == 0x08.toByte() ->
+                    "从数据描述符开始（可能缺少前面的分卷）"
+                else -> "非标准 ZIP 文件头"
+            }
+            parts.add("文件头=$sig")
+        }
+        if (length >= 22) {
+            val tailLen = minOf(length, 65557L).toInt()
+            val tail = ByteArray(tailLen)
+            val ok = runCatching {
+                RandomAccessFile(archive, "r").use { raf ->
+                    raf.seek(length - tailLen)
+                    raf.readFully(tail)
+                }
+            }.isSuccess
+            if (ok) {
+                var found = false
+                for (i in tailLen - 22 downTo 0) {
+                    if (tail[i] == 0x50.toByte() && tail[i + 1] == 0x4B.toByte() &&
+                        tail[i + 2] == 0x05.toByte() && tail[i + 3] == 0x06.toByte()
+                    ) {
+                        found = true
+                        break
+                    }
+                }
+                parts.add(if (found) "末尾有中央目录结束标记" else "末尾缺少中央目录结束标记（文件可能不完整）")
+            }
+        }
+        return parts.joinToString("，")
+    }
+
+    /** 用 Commons Compress 按中央目录随机读取（对 zip64 / 偏移异常兼容性更好，不支持加密） */
+    private fun extractZipByCommonsZipFile(
+        archive: File,
+        destDir: File,
+        onProgress: (Int, String) -> Unit
+    ) {
+        CommonsZipFile(archive).use { zf ->
+            val entries = zf.entries.toList()
+            val total = entries.size.coerceAtLeast(1)
+            entries.forEachIndexed { i, entry ->
+                val target = safeResolve(destDir, entry.name)
+                if (target != null) {
+                    if (entry.isDirectory) {
+                        target.mkdirs()
+                    } else {
+                        target.parentFile?.mkdirs()
+                        zf.getInputStream(entry).use { ins ->
+                            target.outputStream().buffered().use { out -> ins.copyTo(out) }
+                        }
+                    }
+                }
+                onProgress((i + 1) * 100 / total, entry.name)
+            }
+        }
+    }
+
+    /** 用 Commons Compress 流式读取本地文件头 */
+    private fun extractZipByCommonsStream(
+        archive: File,
+        destDir: File,
+        onProgress: (Int, String) -> Unit
+    ) {
+        val length = archive.length().coerceAtLeast(1L)
+        val counting = CountingFileInputStream(archive)
+        ZipArchiveInputStream(counting).use { zis ->
+            while (true) {
+                val entry = zis.nextZipEntry ?: break
+                val name = entry.name
+                val target = safeResolve(destDir, name)
+                if (target != null) {
+                    if (entry.isDirectory) {
+                        target.mkdirs()
+                    } else {
+                        target.parentFile?.mkdirs()
+                        target.outputStream().buffered().use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = zis.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+                val p = (counting.bytesRead * 100 / length).toInt().coerceIn(0, 99)
+                onProgress(p, name)
+            }
+        }
+        onProgress(100, "")
+    }
+
+    /** 最后的兜底：JDK 自带 ZipInputStream（纯 deflate/store，无加密） */
+    private fun extractZipByJdkStream(
+        archive: File,
+        destDir: File,
+        onProgress: (Int, String) -> Unit
+    ) {
+        val length = archive.length().coerceAtLeast(1L)
+        val counting = CountingFileInputStream(archive)
+        java.util.zip.ZipInputStream(counting).use { zis ->
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                val name = entry.name
+                val target = safeResolve(destDir, name)
+                if (target != null) {
+                    if (entry.isDirectory) {
+                        target.mkdirs()
+                    } else {
+                        target.parentFile?.mkdirs()
+                        target.outputStream().buffered().use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = zis.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+                val p = (counting.bytesRead * 100 / length).toInt().coerceIn(0, 99)
+                onProgress(p, name)
+            }
+        }
+        onProgress(100, "")
     }
 
     private fun extractZipByCentralDirectory(

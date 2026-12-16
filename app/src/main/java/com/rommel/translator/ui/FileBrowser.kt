@@ -268,9 +268,12 @@ fun FileBrowserScreen(
     LaunchedEffect(current) {
         loading = true
         message = null
-        entries = withContext(Dispatchers.IO) {
+        val result = withContext(Dispatchers.IO) {
             runCatching { SafBrowser.listChildren(context, treeUri, current.first) }
-                .getOrDefault(emptyList())
+        }
+        entries = result.getOrDefault(emptyList())
+        message = result.exceptionOrNull()?.let {
+            "读取目录失败：${it.message ?: it.javaClass.simpleName}"
         }
         loading = false
     }

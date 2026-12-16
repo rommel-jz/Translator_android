@@ -108,6 +108,9 @@ class ExtractService : Service() {
                 updateNotification("解压中", mapped)
             }
             ensureActive()
+            if (outDir.walkTopDown().none { it.isFile }) {
+                throw IllegalStateException("压缩包内没有可解压的文件，可能已损坏、不完整或格式特殊")
+            }
 
             ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "") }
             val outUri = SafOutput.publishToTree(this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName) { p ->
