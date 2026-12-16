@@ -1,0 +1,492 @@
+package com.rommel.translator.ui
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.rommel.translator.ExtractStatus
+import com.rommel.translator.archive.ArchiveFile
+import com.rommel.translator.archive.ArchiveFormat
+import com.rommel.translator.archive.ExtractRequest
+import com.rommel.translator.archive.SafFileRepository
+import com.rommel.translator.archive.VolumeResolver
+import com.rommel.translator.service.ExtractService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+
+private val HeaderStart = Color(0xFF6A5CFF)
+private val HeaderEnd = Color(0xFF4E8CFF)
+
+@Composable
+fun ExtractScreen() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val status by ExtractStatus.state.collectAsState()
+
+    val prefs = remember { context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE) }
+    var treeUriString by rememberSaveable {
+        mutableStateOf(prefs.getString(KEY_LAST_FOLDER, null))
+    }
+    var folderName by remember { mutableStateOf("") }
+    var archives by remember { mutableStateOf<List<ArchiveFile>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<ArchiveFile?>(null) }
+    var password by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf<String?>(null) }
+
+    val treeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            prefs.edit().putString(KEY_LAST_FOLDER, uri.toString()).apply()
+            treeUriString = uri.toString()
+        }
+    }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
+    LaunchedEffect(treeUriString) {
+        val s = treeUriString ?: return@LaunchedEffect
+        loading = true
+        val uri = Uri.parse(s)
+        val list = withContext(Dispatchers.IO) {
+            runCatching { SafFileRepository.listArchiveFiles(context, uri) }.getOrDefault(emptyList())
+        }
+        val name = withContext(Dispatchers.IO) {
+            runCatching { SafFileRepository.folderDisplayName(context, uri) }.getOrDefault("")
+        }
+        archives = list
+        folderName = name
+        selected = null
+        loading = false
+        message = if (list.isEmpty()) "该文件夹里没有找到可解压的文件" else null
+    }
+
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        // 渐变头部
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Brush.linearGradient(listOf(HeaderStart, HeaderEnd)))
+                .padding(horizontal = 20.dp, vertical = 20.dp)
+        ) {
+            Column {
+                Text(
+                    "译盒",
+                    color = Color.White,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "解压 · 翻译工具箱",
+                    color = Color.White.copy(alpha = 0.86f),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // 选择文件夹
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "压缩包文件夹",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        if (folderName.isNotEmpty()) "当前：$folderName"
+                        else "选择存放压缩包的文件夹，会自动记住上次的选择",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = { treeLauncher.launch(null) },
+                        enabled = !status.running,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) {
+                        Text(
+                            if (treeUriString == null) "选择文件夹" else "更换文件夹",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            if (loading) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "正在扫描压缩包…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            message?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            }
+
+            if (archives.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                ) {
+                    Text(
+                        "压缩包",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "共 ${archives.size} 个",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // 压缩包列表
+            archives.forEach { archive ->
+                val isSelected = selected?.name == archive.name
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !status.running) {
+                            selected = archive
+                            password = ""
+                        },
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surface
+                    ),
+                    border = BorderStroke(
+                        1.5.dp,
+                        if (isSelected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                    ),
+                    elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 0.dp else 1.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(formatColor(archive.format)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                badgeLabel(archive.format),
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                archive.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                buildString {
+                                    append(formatSize(archive.size))
+                                    if (archive.isMultiVolume) append(" · 分卷 ${archive.volumeCount} 个")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (isSelected) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "✓",
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 解压设置
+            selected?.let { archive ->
+                val outFolder = VolumeResolver.baseName(archive.name) + "_extracted"
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            "解压设置",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("压缩包：${archive.name}", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "输出文件夹：$outFolder",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = { Text("密码（没有则留空）") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            onClick = {
+                                val s = treeUriString ?: return@Button
+                                if (Build.VERSION.SDK_INT >= 33 &&
+                                    ContextCompat.checkSelfPermission(
+                                        context, Manifest.permission.POST_NOTIFICATIONS
+                                    ) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                                ExtractStatus.reset()
+                                val request = ExtractRequest(
+                                    archiveName = archive.name,
+                                    format = archive.format,
+                                    volumeUris = archive.volumes.map { it.uri },
+                                    password = password.takeIf { it.isNotEmpty() },
+                                    outputTreeUri = Uri.parse(s),
+                                    outputFolderName = outFolder
+                                )
+                                ExtractService.start(context, request)
+                            },
+                            enabled = !status.running && treeUriString != null,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().height(50.dp)
+                        ) {
+                            Text("开始解压", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            // 进度卡片
+            if (status.running || status.done || status.error != null) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                status.stage,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "${status.percent}%",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { status.percent / 100f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.primaryContainer
+                        )
+                        if (status.currentFile.isNotEmpty()) {
+                            Text(
+                                status.currentFile,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        status.error?.let {
+                            Text(
+                                it,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.errorContainer)
+                                    .padding(12.dp)
+                            )
+                        }
+                        if (status.done) {
+                            Text(
+                                "已输出到：${status.outputFolderName}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.secondaryContainer)
+                                    .padding(12.dp)
+                            )
+                        }
+                        if (status.running) {
+                            OutlinedButton(
+                                onClick = { ExtractService.cancel(context) },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth().height(46.dp)
+                            ) {
+                                Text("取消解压")
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+private const val KEY_LAST_FOLDER = "last_tree_uri"
+
+private fun formatColor(format: ArchiveFormat): Color = when (format) {
+    ArchiveFormat.ZIP -> Color(0xFFFF8A3D)
+    ArchiveFormat.SEVEN_Z -> Color(0xFF0EA5A5)
+    ArchiveFormat.RAR -> Color(0xFF8B5CF6)
+    ArchiveFormat.TAR -> Color(0xFF3B82F6)
+    ArchiveFormat.GZIP -> Color(0xFF22A06B)
+    ArchiveFormat.BZIP2 -> Color(0xFFB45309)
+    ArchiveFormat.XZ -> Color(0xFFDB2777)
+    ArchiveFormat.UNKNOWN -> Color(0xFF6B7280)
+}
+
+private fun badgeLabel(format: ArchiveFormat): String =
+    if (format == ArchiveFormat.UNKNOWN) "包" else format.label
+
+private fun formatSize(bytes: Long): String {
+    if (bytes <= 0) return "未知大小"
+    val units = arrayOf("B", "KB", "MB", "GB", "TB")
+    var v = bytes.toDouble()
+    var i = 0
+    while (v >= 1024 && i < units.size - 1) {
+        v /= 1024
+        i++
+    }
+    return String.format(Locale.US, "%.2f %s", v, units[i])
+}

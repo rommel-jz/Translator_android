@@ -1,0 +1,57 @@
+package com.rommel.translator.archive
+
+import android.net.Uri
+
+/** 解压引擎实际识别的压缩格式（最终以文件头嗅探为准） */
+enum class ArchiveFormat(val label: String) {
+    ZIP("ZIP"),
+    SEVEN_Z("7Z"),
+    RAR("RAR"),
+    TAR("TAR"),
+    GZIP("GZ"),
+    BZIP2("BZ2"),
+    XZ("XZ"),
+    UNKNOWN("未知格式")
+}
+
+/** 单个分卷 */
+data class VolumePart(
+    val name: String,
+    val uri: Uri,
+    val index: Int
+)
+
+/** 目录中的一个压缩包（分卷已合并为一项） */
+data class ArchiveFile(
+    val name: String,
+    val uri: Uri,
+    val size: Long,
+    val format: ArchiveFormat,
+    val volumes: List<VolumePart> = emptyList()
+) {
+    val isMultiVolume: Boolean get() = volumes.size > 1
+    /** 分卷 zip（.z01+.zip）需要按顺序拼接：第一分卷是显示名的来源 */
+    val volumeCount: Int get() = volumes.size.coerceAtLeast(1)
+}
+
+/** 解压任务参数 */
+data class ExtractRequest(
+    val archiveName: String,
+    val format: ArchiveFormat,
+    val volumeUris: List<Uri>,   // 按顺序排列的全部卷（非分卷只有一项）
+    val password: String?,
+    val outputTreeUri: Uri,
+    val outputFolderName: String
+)
+
+/** 后台解压进度状态（界面与服务共享） */
+data class ExtractState(
+    val running: Boolean = false,
+    val done: Boolean = false,
+    val error: String? = null,
+    val percent: Int = 0,
+    val stage: String = "",
+    val currentFile: String = "",
+    val outputFolderName: String = "",
+    val outputTreeUri: Uri? = null
+)

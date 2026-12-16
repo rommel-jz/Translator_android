@@ -1,6 +1,6 @@
-# Translator_android
+# Translator_android（应用名：译盒）
 
-一个**个人自用**的 Android 游戏翻译与工具应用：在手机上把游戏原文翻译为中文，输出可导入 MTool 的翻译文件；同时内置**压缩包解压**辅助功能，方便处理游戏压缩包；远期探索“直接生成中文版应用/游戏”。
+一个**个人自用**的 Android 游戏翻译与工具应用（应用显示名「译盒」）：在手机上把游戏原文翻译为中文，输出可导入 MTool 的翻译文件；同时内置**压缩包解压**辅助功能，方便处理游戏压缩包；远期探索“直接生成中文版应用/游戏”。
 
 > 仅个人自用，不对外发布、不分发汉化包。
 
@@ -122,7 +122,7 @@
 - 文件访问：SAF（文件选择 + 目录授权）
 - 网络：OkHttp；DeepSeek OpenAI 兼容 Chat Completions 接口
 - 本地保存：DataStore / EncryptedSharedPreferences 存 API Key；译文缓存用于断点续译
-- 解压引擎：优先原生 7-Zip（arm64 二进制）方案；备选 Zip4j + Commons Compress + junrar
+- 解压引擎（v0.1 实际采用纯 Java 方案）：Zip4j（ZIP，支持加密）、Apache Commons Compress（7Z/TAR/GZ/BZ2/XZ）、junrar（RAR）；分卷统一按文件名识别并拼接成临时文件后解压
 - 后台任务：前台服务（通知显示进度/取消），大文件解压加 WakeLock
 - 处理流程：
 
@@ -143,7 +143,7 @@
 
 - [ ] **M1 可行性验证**：拿到 MTool 导出样例，完成读取并原样导出，确认字段结构与编码；同时验证 7-Zip 原生二进制在手机上的解压（zip/rar/7z/分卷/加密）
 - [ ] **M2 最小可用**：选择文件 → DeepSeek 翻译 → 导出 MTool 可导入的中文文件
-- [ ] **M3 解压功能**：多格式解压、分卷识别、密码输入、后台解压通知与进度
+- [x] **M3 解压功能（v0.1 已实现，编译通过，待真机验证）**：多格式解压、分卷识别、密码输入、后台解压通知与进度
 - [ ] **M4 体验完善**：翻译分批并发、失败重试、断点续译、缓存、术语表、占位符保护；解压弱口令字典/编码处理
 - [ ] **M5 扩展**：支持更多输入格式、免费翻译接口回退
 - [ ] **M6（可选）**：特定引擎/应用的直接汉化探索
@@ -163,3 +163,57 @@
 - 压缩格式与加密算法持续演进，原生库需保持更新；RAR 解压库需遵守其许可条款
 - 密码尝试仅限自有/授权文件，不得用于未授权访问
 - 汉化仅限个人自用，涉及版权的内容不得分发、传播
+
+## 七、当前实现进度（v0.1 第一阶段：解压）
+
+已实现的功能与代码位置：
+
+- **格式支持**：ZIP、7Z、RAR、TAR、GZ、BZ2、XZ（通过文件头嗅探真实格式，不只看扩展名）
+- **分卷识别与合并**：`.part1.rar`、`.rar/.r00/.r01`、`.zip/.z01/.z02`、`.7z.001/.zip.001` 等，选中任意一卷即可自动找到同组全部卷并按顺序拼接
+- **加密压缩包**：界面输入密码，密码错误给出提示
+- **后台解压**：前台服务 + 通知栏进度和取消按钮，切到后台继续运行
+- **输出位置**：解压到所选文件夹下的 `<压缩包名>_extracted/`
+- **解压安全**：校验条目路径，防止 Zip Slip 目录穿越；跳过 tar 符号链接
+
+主要代码：
+
+| 文件 | 作用 |
+|---|---|
+| `app/src/main/java/com/rommel/translator/archive/VolumeResolver.kt` | 分卷分组与排序 |
+| `.../archive/ArchivePreparer.kt` | 分卷合并到临时文件、格式嗅探 |
+| `.../archive/ArchiveExtractor.kt` | 各格式解压引擎与进度回调 |
+| `.../archive/SafRepository.kt` | SAF 目录扫描、输出回写 |
+| `.../service/ExtractService.kt` | 前台服务后台解压 |
+| `.../ui/ExtractScreen.kt` | Compose 界面 |
+
+已知限制（后续迭代处理）：
+
+- RAR5 加密/分卷支持取决于 junrar 7.5.5，个别压缩包可能失败，必要时改用原生 unrar
+- 分卷会先复制合并到应用缓存目录，需要额外的临时磁盘空间
+- 非 UTF-8 文件名编码（如老 zip 的 GBK）暂未特殊处理，可能乱码
+- 输出文件夹若已存在，旧文件不会被清理
+- 目前已完成编译验证，**尚未在真机上测试**
+
+## 八、构建与安装
+
+环境要求：JDK 17、Android SDK（Platform 34、Build-Tools 34.0.0）。
+
+```bash
+# 方式一：Android Studio 打开项目目录，等待 Gradle 同步后运行
+# 方式二：命令行（需要本地 Gradle 8.7 或生成的 gradlew）
+./gradlew assembleDebug
+```
+
+生成的调试包位于：
+
+```text
+app/build/outputs/apk/debug/app-debug.apk
+```
+
+安装到手机：
+
+```bash
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+本机开发环境说明：JDK 17、Gradle 8.7、Android SDK 34 安装在独立目录 `C:\Users\jzy\dev-env\`，未修改系统环境变量；项目通过 `local.properties` 指向该 SDK（该文件已被 `.gitignore` 忽略，换机器时需要自行配置）。

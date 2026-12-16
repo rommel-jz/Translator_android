@@ -1,0 +1,283 @@
+package com.rommel.translator.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.rommel.translator.ExtractStatus
+import com.rommel.translator.MainActivity
+import com.rommel.translator.archive.ArchiveExtractor
+import com.rommel.translator.archive.ArchiveFormat
+import com.rommel.translator.archive.ArchivePreparer
+import com.rommel.translator.archive.ExtractRequest
+import com.rommel.translator.archive.SafOutput
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/** 前台服务：在后台完成“合并分卷 → 解压到临时目录 → 写入 SAF 输出目录” */
+class ExtractService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var job: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_CANCEL -> {
+                job?.cancel()
+                return START_NOT_STICKY
+            }
+            ACTION_START -> {
+                val request = parseRequest(intent)
+                if (request == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                startForegroundCompat("准备解压", 0)
+                if (job?.isActive == true) job?.cancel()
+                job = scope.launch { runExtract(request) }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        job?.cancel()
+        scope.cancel()
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
+    private suspend fun runExtract(req: ExtractRequest) = withContext(Dispatchers.IO) {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Translator:extract").apply {
+            setReferenceCounted(false)
+            acquire(30 * 60 * 1000L)
+        }
+        val workDir = File(cacheDir, "extract_work").apply { deleteRecursively(); mkdirs() }
+        val outDir = File(cacheDir, "extract_out").apply { deleteRecursively(); mkdirs() }
+        try {
+            ExtractStatus.update {
+                it.copy(
+                    running = true, done = false, error = null, percent = 0,
+                    stage = "准备压缩包", currentFile = "",
+                    outputFolderName = req.outputFolderName, outputTreeUri = req.outputTreeUri
+                )
+            }
+            updateNotification("准备压缩包", 0)
+
+            val prepared = ArchivePreparer.prepare(
+                this@ExtractService, req.volumeUris, req.format, workDir
+            ) { p ->
+                val mapped = p * 10 / 100
+                val cur = if (req.volumeUris.size > 1) "合并分卷（共 ${req.volumeUris.size} 卷）" else req.archiveName
+                ExtractStatus.update { it.copy(percent = mapped, stage = "准备压缩包", currentFile = cur) }
+                updateNotification("准备压缩包", mapped)
+            }
+            ensureActive()
+
+            ExtractStatus.update { it.copy(percent = 10, stage = "解压中") }
+            ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, req.password, outDir) { p, file ->
+                ensureActive()
+                val mapped = 10 + (p * 70 / 100)
+                ExtractStatus.update { it.copy(percent = mapped, stage = "解压中", currentFile = file) }
+                updateNotification("解压中", mapped)
+            }
+            ensureActive()
+
+            ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "") }
+            SafOutput.publishToTree(this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName) { p ->
+                ensureActive()
+                val mapped = 80 + (p * 20 / 100)
+                ExtractStatus.update { it.copy(percent = mapped, stage = "写入输出目录", currentFile = "") }
+                updateNotification("写入输出目录", mapped)
+            }
+
+            ExtractStatus.update {
+                it.copy(running = false, done = true, percent = 100, stage = "解压完成", currentFile = "")
+            }
+            postFinalNotification("解压完成", "已解压到：${req.outputFolderName}")
+        } catch (e: CancellationException) {
+            ExtractStatus.update {
+                it.copy(running = false, done = false, error = null, stage = "已取消", currentFile = "")
+            }
+            postFinalNotification("已取消解压", req.archiveName)
+            throw e
+        } catch (e: Exception) {
+            val msg = friendlyError(e, !req.password.isNullOrEmpty())
+            ExtractStatus.update { it.copy(running = false, done = false, error = msg, stage = "解压失败") }
+            postFinalNotification("解压失败", msg)
+        } finally {
+            releaseWakeLock()
+            workDir.deleteRecursively()
+            outDir.deleteRecursively()
+            withContext(NonCancellable) {
+                delay(200)
+                ServiceCompat.stopForeground(this@ExtractService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
+
+    private fun friendlyError(e: Throwable, hadPassword: Boolean): String {
+        val raw = (e.message ?: "").trim()
+        val lower = raw.lowercase()
+        return when {
+            lower.contains("password") || lower.contains("密码") || lower.contains("encrypted") ->
+                if (hadPassword) "密码错误，请重试" else "压缩包已加密，请输入密码"
+            lower.contains("checksum") || lower.contains("crc") || lower.contains("wrong") ->
+                "密码错误或压缩包已损坏（校验失败）"
+            lower.contains("central directory") || lower.contains("unexpected end") || lower.contains("end of central") ->
+                "压缩包已损坏或不完整（无法读取中央目录）"
+            lower.contains("no space") || lower.contains("enospc") || lower.contains("disk full") ->
+                "存储空间不足，请清理空间后重试"
+            lower.contains("unsupported") || lower.contains("not supported") ->
+                "暂不支持该压缩包类型或版本：$raw"
+            raw.isNotEmpty() -> "解压失败：$raw"
+            else -> "解压失败：${e.javaClass.simpleName}"
+        }
+    }
+
+    private fun ensureChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val channel = NotificationChannel(CHANNEL_ID, "解压进度", NotificationManager.IMPORTANCE_LOW)
+            channel.description = "显示后台解压任务的进度"
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
+        this, 0,
+        Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
+    private fun buildOngoingNotification(stage: String, percent: Int): Notification {
+        val cancelIntent = PendingIntent.getService(
+            this, 1,
+            Intent(this, ExtractService::class.java).setAction(ACTION_CANCEL),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("压缩包解压")
+            .setContentText(stage)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .setContentIntent(openAppIntent())
+            .setProgress(100, percent.coerceIn(0, 100), false)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "取消", cancelIntent)
+            .build()
+    }
+
+    private fun startForegroundCompat(stage: String, percent: Int) {
+        ensureChannel()
+        ServiceCompat.startForeground(
+            this, NOTIF_ID, buildOngoingNotification(stage, percent),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        )
+    }
+
+    private fun updateNotification(stage: String, percent: Int) {
+        ensureChannel()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, buildOngoingNotification(stage, percent))
+    }
+
+    private fun postFinalNotification(title: String, text: String) {
+        ensureChannel()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent())
+            .build()
+        nm.notify(NOTIF_FINAL_ID, notif)
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "extract_progress"
+        private const val NOTIF_ID = 1001
+        private const val NOTIF_FINAL_ID = 1002
+        private const val ACTION_START = "com.rommel.translator.action.START_EXTRACT"
+        private const val ACTION_CANCEL = "com.rommel.translator.action.CANCEL_EXTRACT"
+        private const val EXTRA_NAME = "archive_name"
+        private const val EXTRA_FORMAT = "format"
+        private const val EXTRA_VOLUMES = "volume_uris"
+        private const val EXTRA_PASSWORD = "password"
+        private const val EXTRA_TREE = "output_tree"
+        private const val EXTRA_FOLDER = "output_folder"
+
+        fun start(context: Context, request: ExtractRequest) {
+            val intent = Intent(context, ExtractService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_NAME, request.archiveName)
+                putExtra(EXTRA_FORMAT, request.format.name)
+                putParcelableArrayListExtra(EXTRA_VOLUMES, ArrayList(request.volumeUris))
+                putExtra(EXTRA_PASSWORD, request.password)
+                putExtra(EXTRA_TREE, request.outputTreeUri)
+                putExtra(EXTRA_FOLDER, request.outputFolderName)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun cancel(context: Context) {
+            context.startService(
+                Intent(context, ExtractService::class.java).setAction(ACTION_CANCEL)
+            )
+        }
+
+        @Suppress("DEPRECATION")
+        private fun parseRequest(intent: Intent): ExtractRequest? {
+            val name = intent.getStringExtra(EXTRA_NAME) ?: return null
+            val format = intent.getStringExtra(EXTRA_FORMAT)
+                ?.let { runCatching { ArchiveFormat.valueOf(it) }.getOrNull() }
+                ?: ArchiveFormat.UNKNOWN
+            val volumes = intent.getParcelableArrayListExtra<Uri>(EXTRA_VOLUMES) ?: emptyList()
+            if (volumes.isEmpty()) return null
+            val tree = intent.getParcelableExtra<Uri>(EXTRA_TREE) ?: return null
+            val folder = intent.getStringExtra(EXTRA_FOLDER) ?: return null
+            return ExtractRequest(
+                archiveName = name,
+                format = format,
+                volumeUris = volumes,
+                password = intent.getStringExtra(EXTRA_PASSWORD),
+                outputTreeUri = tree,
+                outputFolderName = folder
+            )
+        }
+    }
+}
