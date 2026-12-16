@@ -122,7 +122,8 @@
 - 文件访问：SAF（文件选择 + 目录授权）
 - 网络：OkHttp；DeepSeek OpenAI 兼容 Chat Completions 接口
 - 本地保存：DataStore / EncryptedSharedPreferences 存 API Key；译文缓存用于断点续译
-- 解压引擎（v0.1 实际采用纯 Java 方案）：Zip4j（ZIP，支持加密）、Apache Commons Compress（7Z/TAR/GZ/BZ2/XZ）、junrar（RAR）；分卷统一按文件名识别并拼接成临时文件后解压
+- 解压引擎（实际采用纯 Java 方案）：Zip4j（ZIP，支持加密）、Apache Commons Compress（7Z/TAR/GZ/BZ2/XZ）、junrar（RAR）；分卷统一按文件名识别并拼接成临时文件后解压
+- ZIP 增强：五种引擎依次回退（zip4j 中央目录 → Commons Compress 随机读取 → zip4j 流式 → Commons Compress 流式 → 系统 ZipInputStream）；支持“ZIP 前面拼接了其他数据”的伪装包（如 MP4 视频后拼接 ZIP），自动修正偏移后切出 ZIP 段解压
 - 后台任务：前台服务（通知显示进度/取消），大文件解压加 WakeLock
 - 处理流程：
 
@@ -143,7 +144,8 @@
 
 - [ ] **M1 可行性验证**：拿到 MTool 导出样例，完成读取并原样导出，确认字段结构与编码；同时验证 7-Zip 原生二进制在手机上的解压（zip/rar/7z/分卷/加密）
 - [ ] **M2 最小可用**：选择文件 → DeepSeek 翻译 → 导出 MTool 可导入的中文文件
-- [x] **M3 解压功能（v0.1 已实现，编译通过，待真机验证）**：多格式解压、分卷识别、密码输入、后台解压通知与进度
+- [x] **M3 解压功能（已实现并在真机验证解压成功，当前 v0.6）**：多格式解压、分卷识别、密码输入、后台解压通知与进度、内置文件浏览器
+- [ ] **M3.5 解压增强（持续）**：RAR5/特殊压缩包适配、文件名编码（GBK）处理、弱口令字典（可选）
 - [ ] **M4 体验完善**：翻译分批并发、失败重试、断点续译、缓存、术语表、占位符保护；解压弱口令字典/编码处理
 - [ ] **M5 扩展**：支持更多输入格式、免费翻译接口回退
 - [ ] **M6（可选）**：特定引擎/应用的直接汉化探索
@@ -164,35 +166,56 @@
 - 密码尝试仅限自有/授权文件，不得用于未授权访问
 - 汉化仅限个人自用，涉及版权的内容不得分发、传播
 
-## 七、当前实现进度（v0.1 第一阶段：解压）
+## 七、当前实现进度（v0.6 第一阶段：解压与文件管理）
 
-已实现的功能与代码位置：
+### 已实现功能
 
+- **应用名称与外观**：显示名「译盒」；紫蓝渐变自适应矢量图标（含 monochrome 主题图标）；渐变标题栏 + 卡片式 Compose 界面，支持浅色/深色模式
 - **格式支持**：ZIP、7Z、RAR、TAR、GZ、BZ2、XZ（通过文件头嗅探真实格式，不只看扩展名）
 - **分卷识别与合并**：`.part1.rar`、`.rar/.r00/.r01`、`.zip/.z01/.z02`、`.7z.001/.zip.001` 等，选中任意一卷即可自动找到同组全部卷并按顺序拼接
 - **加密压缩包**：界面输入密码，密码错误给出提示
-- **后台解压**：前台服务 + 通知栏进度和取消按钮，切到后台继续运行
-- **输出位置**：解压到所选文件夹下的 `<压缩包名>_extracted/`
+- **后台解压**：前台服务 + 通知栏进度和取消按钮，切到后台继续运行；通知使用自定义单色小图标（`ic_stat_extract.xml`）
+- **输出位置**：解压到所选文件夹下的 `<压缩包名>_extracted/`，完成后可点「查看解压结果」进入
+- **记住文件夹**：自动保存上次选择的文件夹（SAF 持久授权），下次打开直接加载
+- **内置文件浏览器**（v0.4 起）：
+  - 可「浏览当前文件夹的内容」，也可进入子文件夹逐级查看、返回上级
+  - **APK**：点击后复制到应用缓存，经 FileProvider 调用系统安装器安装
+  - **文本文件**（txt/log/json/xml/csv/md/srt/ini/cfg/lua/rpy 等）：应用内查看，支持滚动、长按选择复制，自动识别 UTF-8 / UTF-16 / GBK 编码，超过 2 MB 只显示前 2 MB
+  - **其他文件**（图片/视频/音频等）：交给系统其他应用打开
+- **ZIP 增强**（v0.5/v0.6）：
+  - 五种解压引擎依次回退，前一种失败或“解出 0 个文件”自动换下一种
+  - 空结果不再假成功：解压结果为 0 个文件时明确报错，并输出文件头/中央目录诊断信息
+  - **前置数据伪装包支持**：可解压“MP4 视频等数据 + 末尾拼接 ZIP”的文件（自动计算偏移并切出 ZIP 段），已用实际 616 MB 样本验证偏移与 7 个条目
 - **解压安全**：校验条目路径，防止 Zip Slip 目录穿越；跳过 tar 符号链接
 
-主要代码：
+### 真机验证情况
+
+- 已在真机安装测试：压缩包解压成功；针对伪装包（MP4 后拼接 ZIP）已定位原因并在 v0.6 修复（待真机复测）
+- 其余格式（RAR / 7Z / 分卷 / 加密包）已在代码中支持，尚未逐一真机实测
+
+### 主要代码
 
 | 文件 | 作用 |
 |---|---|
-| `app/src/main/java/com/rommel/translator/archive/VolumeResolver.kt` | 分卷分组与排序 |
+| `app/src/main/java/com/rommel/translator/archive/VolumeResolver.kt` | 分卷分组与排序、格式/后缀识别 |
 | `.../archive/ArchivePreparer.kt` | 分卷合并到临时文件、格式嗅探 |
-| `.../archive/ArchiveExtractor.kt` | 各格式解压引擎与进度回调 |
+| `.../archive/ArchiveExtractor.kt` | 各格式解压引擎、ZIP 多引擎回退与偏移修正、进度回调 |
 | `.../archive/SafRepository.kt` | SAF 目录扫描、输出回写 |
-| `.../service/ExtractService.kt` | 前台服务后台解压 |
-| `.../ui/ExtractScreen.kt` | Compose 界面 |
+| `.../service/ExtractService.kt` | 前台服务后台解压、通知 |
+| `.../ui/ExtractScreen.kt` | 主界面 |
+| `.../ui/FileBrowser.kt` | 文件浏览器、文本查看、APK 安装、外部打开 |
+| `.../ui/Theme.kt` | 自定义配色与主题 |
+| `res/drawable/ic_launcher_*.xml`、`res/mipmap-anydpi-v26/` | 应用图标 |
+| `res/drawable/ic_stat_extract.xml` | 通知栏小图标 |
 
-已知限制（后续迭代处理）：
+### 已知限制（后续迭代处理）
 
 - RAR5 加密/分卷支持取决于 junrar 7.5.5，个别压缩包可能失败，必要时改用原生 unrar
-- 分卷会先复制合并到应用缓存目录，需要额外的临时磁盘空间
+- 分卷与伪装包会先复制/切片到应用缓存目录，大文件需要较多临时空间（如 616 MB 伪装包解压约需 3 GB 以上空闲空间，完成后自动清理）
 - 非 UTF-8 文件名编码（如老 zip 的 GBK）暂未特殊处理，可能乱码
 - 输出文件夹若已存在，旧文件不会被清理
-- 目前已完成编译验证，**尚未在真机上测试**
+- 前置数据偏移修正暂不支持 zip64 格式的特殊包
+- 仅输出 debug 签名 APK，未配置正式签名
 
 ## 八、构建与安装
 
@@ -210,10 +233,19 @@
 app/build/outputs/apk/debug/app-debug.apk
 ```
 
+同时会复制到独立 APK 文件夹，方便传到手机：
+
+```text
+apk/Translator_android-v<版本号>-debug.apk                     # 工程内（已加入 .gitignore）
+C:\Users\jzy\Desktop\Translator_android_apks\...               # 本机桌面独立文件夹
+```
+
 安装到手机：
 
 ```bash
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+也可以直接把 APK 传到手机点击安装，覆盖安装需保持同一签名（同一台电脑编译的 debug 包签名一致）。
 
 本机开发环境说明：JDK 17、Gradle 8.7、Android SDK 34 安装在独立目录 `C:\Users\jzy\dev-env\`，未修改系统环境变量；项目通过 `local.properties` 指向该 SDK（该文件已被 `.gitignore` 忽略，换机器时需要自行配置）。
