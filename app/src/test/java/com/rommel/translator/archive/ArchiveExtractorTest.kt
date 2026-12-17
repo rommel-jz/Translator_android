@@ -1,0 +1,447 @@
+package com.rommel.translator.archive
+
+import org.apache.commons.compress.compressors.CompressorStreamFactory
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class ArchiveExtractorTest {
+
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    private fun extract(
+        archive: File,
+        format: ArchiveFormat,
+        dest: File,
+        displayName: String = archive.name,
+        password: String? = null,
+        volumeFiles: List<File> = emptyList()
+    ) {
+        val progress = ArrayList<Int>()
+        ArchiveExtractor.extract(archive, format, displayName, password, dest, volumeFiles) { p, _ ->
+            progress.add(p)
+        }
+        assertTrue("解压过程应回调进度", progress.isNotEmpty())
+    }
+
+    /** 用一组文件模拟 ArchivePreparer.prepareStreams 的输入 */
+    private fun prepareFiles(
+        files: List<File>,
+        format: ArchiveFormat,
+        archiveName: String,
+        workDir: File
+    ): ArchivePreparer.Prepared {
+        val openers = files.map { f -> { f.inputStream() as java.io.InputStream } }
+        val sizes = files.map { it.length() }
+        return ArchivePreparer.prepareStreams(openers, sizes, format, archiveName, workDir) {}
+    }
+
+    // ---------- ZIP ----------
+
+    @Test
+    fun `普通 ZIP 解压出文件与子目录`() {
+        val dir = temp.newFolder("zip")
+        val archive = File(dir, "a.zip")
+        val data = mapOf(
+            "hello.txt" to "你好，世界".toByteArray(),
+            "sub/inner.bin" to ByteArray(1024) { (it % 251).toByte() }
+        )
+        ArchiveFixtures.writeZip(archive, data)
+        val dest = File(dir, "out")
+
+        extract(archive, ArchiveFormat.ZIP, dest)
+
+        assertEquals("你好，世界", File(dest, "hello.txt").readText())
+        assertArrayEquals(data["sub/inner.bin"], File(dest, "sub/inner.bin").readBytes())
+    }
+
+    @Test
+    fun `AES 加密 ZIP 密码正确可解压 密码错误或无密码报错`() {
+        val dir = temp.newFolder("zip-aes")
+        val archive = File(dir, "secret.zip")
+        ArchiveFixtures.writeEncryptedZip(
+            archive, "secret.txt", "top-secret".toByteArray(), password = "s3cret", aes = true
+        )
+
+        val okDest = File(dir, "out-ok")
+        extract(archive, ArchiveFormat.ZIP, okDest, password = "s3cret")
+        assertEquals("top-secret", File(okDest, "secret.txt").readText())
+
+        val wrongDest = File(dir, "out-wrong")
+        try {
+            extract(archive, ArchiveFormat.ZIP, wrongDest, password = "wrong")
+            fail("错误密码应该抛异常")
+        } catch (_: Exception) {
+            // 预期失败
+        }
+
+        val noPwdDest = File(dir, "out-nopwd")
+        try {
+            extract(archive, ArchiveFormat.ZIP, noPwdDest, password = null)
+            fail("无密码应该抛异常")
+        } catch (e: Exception) {
+            assertTrue("报错信息应提示输入密码：${e.message}", e.message?.contains("密码") == true)
+        }
+    }
+
+    @Test
+    fun `传统 ZipCrypto 加密 ZIP 密码正确可解压 密码错误报错`() {
+        val dir = temp.newFolder("zip-zipcrypto")
+        val archive = File(dir, "legacy.zip")
+        ArchiveFixtures.writeEncryptedZip(
+            archive, "legacy.txt", "legacy-data".toByteArray(), password = "abc123", aes = false
+        )
+
+        val okDest = File(dir, "out-ok")
+        extract(archive, ArchiveFormat.ZIP, okDest, password = "abc123")
+        assertEquals("legacy-data", File(okDest, "legacy.txt").readText())
+
+        val wrongDest = File(dir, "out-wrong")
+        try {
+            extract(archive, ArchiveFormat.ZIP, wrongDest, password = "bad")
+            fail("错误密码应该抛异常")
+        } catch (_: Exception) {
+            // 预期失败
+        }
+    }
+
+    @Test
+    fun `分卷 ZIP 按 VolumResolver 顺序整理后可解压`() {
+        val dir = temp.newFolder("zip-split")
+        val splitZip = File(dir, "split.zip")
+        val payload = ByteArray(200_000) { (it % 251).toByte() }
+        ArchiveFixtures.writeSplitZip(splitZip, mapOf("big.bin" to payload), splitLength = 65536)
+        val volFiles = dir.listFiles()!!.filter { it.name.startsWith("split.") }
+        assertTrue("应生成多个分卷", volFiles.size >= 3)
+
+        val groups = VolumeResolver.groupNames(volFiles.map { it.name })
+        assertEquals(1, groups.size)
+        assertEquals("split.zip", groups[0].displayName)
+        assertEquals("split.zip", groups[0].names.last())
+        assertEquals(volFiles.size, groups[0].names.size)
+
+        val prepared = prepareFiles(
+            groups[0].names.map { File(dir, it) },
+            ArchiveFormat.ZIP,
+            "split.zip",
+            File(dir, "work")
+        )
+        assertEquals(ArchiveFormat.ZIP, prepared.format)
+        assertEquals(volFiles.size, prepared.volumeFiles.size)
+        assertEquals("split.zip", prepared.file.name)
+
+        val dest = File(dir, "out")
+        extract(prepared.file, ArchiveFormat.ZIP, dest, displayName = "split.zip", volumeFiles = prepared.volumeFiles)
+        assertArrayEquals(payload, File(dest, "big.bin").readBytes())
+    }
+
+    @Test
+    fun `MP4 前缀加 ZIP 伪装包可按 ZIP 解压`() {
+        val dir = temp.newFolder("zip-prefixed")
+        val prefix = ByteArray(4096) { (it % 199).toByte() }
+        prefix[4] = 'f'.code.toByte()
+        prefix[5] = 't'.code.toByte()
+        prefix[6] = 'y'.code.toByte()
+        prefix[7] = 'p'.code.toByte()
+        val archive = File(dir, "video.mp4")
+        ArchiveFixtures.writePrefixedZip(archive, prefix, mapOf("data.txt" to "inside".toByteArray()))
+
+        val destZip = File(dir, "out-zip")
+        extract(archive, ArchiveFormat.ZIP, destZip, displayName = "video.mp4")
+        assertEquals("inside", File(destZip, "data.txt").readText())
+
+        // 扩展名是视频，VolumeResolver 兜底格式为 UNKNOWN，解压器也应自动识别出 ZIP 段
+        val destUnknown = File(dir, "out-unknown")
+        extract(archive, ArchiveFormat.UNKNOWN, destUnknown, displayName = "video.mp4")
+        assertEquals("inside", File(destUnknown, "data.txt").readText())
+    }
+
+    @Test
+    fun `Zip Slip 路径穿越条目被跳过 正常文件仍可解出`() {
+        val dir = temp.newFolder("zip-slip")
+        val archive = File(dir, "evil.zip")
+        ArchiveFixtures.writeZip(
+            archive,
+            mapOf(
+                "ok.txt" to "fine".toByteArray(),
+                "../evil.txt" to "pwned".toByteArray(),
+                "sub/../../evil2.txt" to "pwned2".toByteArray()
+            )
+        )
+        val dest = File(dir, "out")
+
+        extract(archive, ArchiveFormat.ZIP, dest)
+
+        assertEquals("fine", File(dest, "ok.txt").readText())
+        assertFalse(File(dir, "evil.txt").exists())
+        assertFalse(File(dir.parentFile, "evil2.txt").exists())
+    }
+
+    @Test
+    fun `safeResolve 只允许目标目录内的路径`() {
+        val root = temp.newFolder("safe-root")
+        val dest = File(root, "out").apply { mkdirs() }
+
+        assertNotNull(ArchiveExtractor.safeResolve(dest, "a/b.txt"))
+        assertNotNull(ArchiveExtractor.safeResolve(dest, "a\\b.txt"))
+        assertNull(ArchiveExtractor.safeResolve(dest, "../outside.txt"))
+        assertNull(ArchiveExtractor.safeResolve(dest, "a/../../outside.txt"))
+        assertNull(ArchiveExtractor.safeResolve(dest, ""))
+        // 绝对路径前的斜杠会被去掉，仍落在目录内
+        val abs = ArchiveExtractor.safeResolve(dest, "/a.txt")
+        assertNotNull(abs)
+        assertTrue(abs!!.canonicalPath.startsWith(dest.canonicalPath + File.separator))
+    }
+
+    // ---------- 7Z ----------
+
+    @Test
+    fun `7Z 解压出文件与子目录`() {
+        val dir = temp.newFolder("7z")
+        val archive = File(dir, "a.7z")
+        val data = mapOf(
+            "root.txt" to "seven".toByteArray(),
+            "nested/deep.txt" to "deep-content".toByteArray()
+        )
+        ArchiveFixtures.write7z(archive, data)
+        val dest = File(dir, "out")
+
+        extract(archive, ArchiveFormat.SEVEN_Z, dest)
+
+        assertEquals("seven", File(dest, "root.txt").readText())
+        assertEquals("deep-content", File(dest, "nested/deep.txt").readText())
+    }
+
+    @Test
+    fun `数字编号分卷 7z 按顺序合并后可解压`() {
+        val dir = temp.newFolder("7z-split")
+        val payload = ByteArray(120_000).also { java.util.Random(42).nextBytes(it) }
+        val source = File(dir, "source.7z")
+        ArchiveFixtures.write7z(source, mapOf("data.bin" to payload))
+        val parts = ArchiveFixtures.splitToNumberedVolumes(
+            source,
+            File(dir, "game.7z").path,
+            chunkSize = 40_000
+        )
+        source.delete()
+        assertTrue("应切成多个数字分卷", parts.size >= 3)
+        val groups = VolumeResolver.groupNames(dir.listFiles()!!.map { it.name })
+        assertEquals(1, groups.size)
+        assertEquals("game.7z", groups[0].displayName)
+        assertEquals(parts.map { it.name }, groups[0].names)
+
+        val prepared = prepareFiles(
+            groups[0].names.map { File(dir, it) },
+            ArchiveFormat.SEVEN_Z,
+            "game.7z",
+            File(dir, "work")
+        )
+        assertEquals(ArchiveFormat.SEVEN_Z, prepared.format)
+        assertTrue(prepared.volumeFiles.isEmpty())
+
+        val dest = File(dir, "out")
+        extract(prepared.file, ArchiveFormat.SEVEN_Z, dest, displayName = "game.7z")
+        assertArrayEquals(payload, File(dest, "data.bin").readBytes())
+    }
+
+    // ---------- TAR / 单文件压缩流 ----------
+
+    @Test
+    fun `TAR 解压出文件`() {
+        val dir = temp.newFolder("tar")
+        val archive = File(dir, "a.tar")
+        ArchiveFixtures.writeTar(archive, mapOf("a.txt" to "tar-data".toByteArray(), "d/b.txt" to "b".toByteArray()))
+        val dest = File(dir, "out")
+
+        extract(archive, ArchiveFormat.TAR, dest)
+
+        assertEquals("tar-data", File(dest, "a.txt").readText())
+        assertEquals("b", File(dest, "d/b.txt").readText())
+    }
+
+    @Test
+    fun `GZ 单文件按去掉后缀的文件名解压`() {
+        val dir = temp.newFolder("gz")
+        val archive = File(dir, "hello.txt.gz")
+        ArchiveFixtures.writeCompressedStream(archive, CompressorStreamFactory.GZIP, "gzip-content".toByteArray())
+        val dest = File(dir, "out")
+
+        extract(archive, ArchiveFormat.GZIP, dest, displayName = "hello.txt.gz")
+
+        assertEquals("gzip-content", File(dest, "hello.txt").readText())
+    }
+
+    @Test
+    fun `BZ2 单文件解压`() {
+        val dir = temp.newFolder("bz2")
+        val archive = File(dir, "hello.txt.bz2")
+        ArchiveFixtures.writeCompressedStream(archive, CompressorStreamFactory.BZIP2, "bzip2-content".toByteArray())
+        val dest = File(dir, "out")
+
+        extract(archive, ArchiveFormat.BZIP2, dest, displayName = "hello.txt.bz2")
+
+        assertEquals("bzip2-content", File(dest, "hello.txt").readText())
+    }
+
+    @Test
+    fun `XZ 单文件解压`() {
+        val dir = temp.newFolder("xz")
+        val archive = File(dir, "hello.txt.xz")
+        ArchiveFixtures.writeCompressedStream(archive, CompressorStreamFactory.XZ, "xz-content".toByteArray())
+        val dest = File(dir, "out")
+
+        extract(archive, ArchiveFormat.XZ, dest, displayName = "hello.txt.xz")
+
+        assertEquals("xz-content", File(dest, "hello.txt").readText())
+    }
+
+    @Test
+    fun `tar_gz 先解 gz 再展开 tar`() {
+        val dir = temp.newFolder("targz")
+        val archive = File(dir, "data.tar.gz")
+        ArchiveFixtures.writeTarGz(archive, mapOf("inside.txt" to "from-targz".toByteArray()))
+        val dest = File(dir, "out")
+
+        extract(archive, ArchiveFormat.GZIP, dest, displayName = "data.tar.gz")
+
+        assertEquals("from-targz", File(dest, "inside.txt").readText())
+    }
+
+    // ---------- RAR ----------
+
+    @Test
+    fun `RAR4 与 RAR5 普通压缩包解压`() {
+        val dir = temp.newFolder("rar")
+        listOf("rar4.rar", "rar5.rar").forEach { name ->
+            val archive = File(dir, name)
+            ArchiveFixtures.copyResource("samples/rar/$name", archive)
+            val dest = File(dir, "out-$name")
+            extract(archive, ArchiveFormat.RAR, dest)
+
+            val file1 = File(dest, "FILE1.TXT")
+            val file2 = File(dest, "FILE2.TXT")
+            assertTrue("$name 应解出 FILE1.TXT", file1.exists())
+            assertTrue("$name 应解出 FILE2.TXT", file2.exists())
+            assertEquals("$name FILE1.TXT 大小应为 7", 7L, file1.length())
+            assertEquals("$name FILE2.TXT 大小应为 7", 7L, file2.length())
+        }
+    }
+
+    @Test
+    fun `加密 RAR4 与 RAR5 密码正确可解压 密码错误或缺失报错`() {
+        val dir = temp.newFolder("rar-enc")
+        listOf("rar4-encrypted-junrar.rar", "rar5-encrypted-junrar.rar").forEach { name ->
+            val archive = File(dir, name)
+            ArchiveFixtures.copyResource("samples/rar/$name", archive)
+
+            val okDest = File(dir, "out-$name")
+            extract(archive, ArchiveFormat.RAR, okDest, password = "junrar")
+            val extracted = File(okDest, "file1.txt")
+            assertTrue("$name 应解出 file1.txt", extracted.exists())
+            assertTrue("$name 解出内容非空", extracted.length() > 0)
+
+            val wrongDest = File(dir, "wrong-$name")
+            try {
+                extract(archive, ArchiveFormat.RAR, wrongDest, password = "not-the-password")
+                fail("$name 错误密码应该抛异常")
+            } catch (_: Exception) {
+                // 预期失败
+            }
+
+            val noPwdDest = File(dir, "nopwd-$name")
+            try {
+                extract(archive, ArchiveFormat.RAR, noPwdDest, password = null)
+                fail("$name 无密码应该抛异常")
+            } catch (_: Exception) {
+                // 预期失败
+            }
+        }
+    }
+
+    @Test
+    fun `RAR 分卷按 part 顺序分组`() {
+        val names = listOf(
+            "test-documents.part3.rar",
+            "test-documents.part1.rar",
+            "test-documents.part2.rar"
+        )
+        val groups = VolumeResolver.groupNames(names)
+        assertEquals(1, groups.size)
+        assertEquals("test-documents.rar", groups[0].displayName)
+        assertEquals(
+            listOf("test-documents.part1.rar", "test-documents.part2.rar", "test-documents.part3.rar"),
+            groups[0].names
+        )
+    }
+
+    @Test
+    fun `RAR 分卷按顺序整理后可解压`() {
+        val dir = temp.newFolder("rar-vol")
+        val resourceNames = listOf(
+            "samples/rar/volumes/test-documents.part1.rar",
+            "samples/rar/volumes/test-documents.part2.rar",
+            "samples/rar/volumes/test-documents.part3.rar"
+        )
+        val parts = resourceNames.mapIndexed { i, path ->
+            File(dir, "test-documents.part${i + 1}.rar").also { ArchiveFixtures.copyResource(path, it) }
+        }
+        val groups = VolumeResolver.groupNames(parts.map { it.name })
+        assertEquals(1, groups.size)
+        assertEquals(parts.map { it.name }, groups[0].names)
+
+        val prepared = prepareFiles(
+            groups[0].names.map { File(dir, it) },
+            ArchiveFormat.RAR,
+            "test-documents.rar",
+            File(dir, "work")
+        )
+        assertEquals(ArchiveFormat.RAR, prepared.format)
+        assertEquals(3, prepared.volumeFiles.size)
+
+        val dest = File(dir, "out")
+        extract(prepared.file, ArchiveFormat.RAR, dest, displayName = "test-documents.rar", volumeFiles = prepared.volumeFiles)
+
+        val files = dest.walkTopDown().filter { it.isFile }.map { it.name }.toSet()
+        assertTrue("应解出 testTXT.txt 等文件：$files", files.contains("testTXT.txt"))
+        assertEquals(49L, File(dest, "testTXT.txt").length())
+    }
+
+    @Test
+    fun `RAR5 分卷按顺序整理后可解压`() {
+        val dir = temp.newFolder("rar5-vol")
+        val resourceNames = listOf(
+            "samples/rar/volumes/stored.part1.rar",
+            "samples/rar/volumes/stored.part2.rar",
+            "samples/rar/volumes/stored.part3.rar"
+        )
+        val parts = resourceNames.mapIndexed { i, path ->
+            File(dir, "stored.part${i + 1}.rar").also { ArchiveFixtures.copyResource(path, it) }
+        }
+        val groups = VolumeResolver.groupNames(parts.map { it.name })
+        assertEquals(1, groups.size)
+        assertEquals("stored.rar", groups[0].displayName)
+        assertEquals(parts.map { it.name }, groups[0].names)
+
+        val prepared = prepareFiles(
+            groups[0].names.map { File(dir, it) },
+            ArchiveFormat.RAR,
+            "stored.rar",
+            File(dir, "work")
+        )
+        assertEquals(ArchiveFormat.RAR, prepared.format)
+        assertEquals(3, prepared.volumeFiles.size)
+
+        val dest = File(dir, "out")
+        extract(prepared.file, ArchiveFormat.RAR, dest, displayName = "stored.rar", volumeFiles = prepared.volumeFiles)
+        assertTrue("应至少解出一个文件", dest.walkTopDown().any { it.isFile })
+    }
+}

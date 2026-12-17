@@ -64,5 +64,11 @@ dependencies {
     // 解压引擎：ZIP（含加密/分卷）、7z/tar/gz/bz2/xz、RAR
     implementation("net.lingala.zip4j:zip4j:2.11.5")
     implementation("org.apache.commons:commons-compress:1.26.2")
-    implementation("com.github.junrar:junrar:7.5.5")
+    // commons-compress 解压 7Z / XZ 需要 XZ for Java
+    implementation("org.tukaani:xz:1.10")
+    // junrar 8.x 才支持 RAR5
+    implementation("com.github.junrar:junrar:8.1.2")
+
+    // 本地 JVM 单元测试（不需要模拟器或真机）
+    testImplementation("junit:junit:4.13.2")
 }

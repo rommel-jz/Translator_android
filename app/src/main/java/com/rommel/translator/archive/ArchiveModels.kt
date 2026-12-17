@@ -55,5 +55,7 @@ data class ExtractState(
     val currentFile: String = "",
     val outputFolderName: String = "",
     val outputTreeUri: Uri? = null,
-    val outputUri: Uri? = null
+    val outputUri: Uri? = null,
+    /** 留空密码时自动尝试出的弱口令（仅本次任务显示） */
+    val foundPassword: String? = null
 )

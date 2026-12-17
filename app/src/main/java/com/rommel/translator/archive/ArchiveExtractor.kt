@@ -1,6 +1,10 @@
 package com.rommel.translator.archive
 
+import com.github.junrar.Archive
 import com.github.junrar.Junrar
+import com.github.junrar.volume.FileVolume
+import com.github.junrar.volume.Volume
+import com.github.junrar.volume.VolumeManager
 import net.lingala.zip4j.ZipFile
 import net.lingala.zip4j.io.inputstream.ZipInputStream as Zip4jInputStream
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
@@ -26,6 +30,7 @@ object ArchiveExtractor {
         displayName: String,
         password: String?,
         destDir: File,
+        volumeFiles: List<File> = emptyList(),
         onProgress: (percent: Int, currentFile: String) -> Unit
     ) {
         destDir.mkdirs()
@@ -47,7 +52,7 @@ object ArchiveExtractor {
         when (format) {
             ArchiveFormat.ZIP -> extractZip(archive, password, destDir, onProgress)
             ArchiveFormat.SEVEN_Z -> extract7z(archive, password, destDir, onProgress)
-            ArchiveFormat.RAR -> extractRar(archive, password, destDir, onProgress)
+            ArchiveFormat.RAR -> extractRar(archive, password, destDir, volumeFiles, onProgress)
             ArchiveFormat.TAR -> extractTar(archive, destDir, onProgress)
             ArchiveFormat.GZIP, ArchiveFormat.BZIP2, ArchiveFormat.XZ ->
                 extractStreamArchive(archive, displayName, destDir, onProgress)
@@ -112,7 +117,7 @@ object ArchiveExtractor {
      * 根据 EOCD 里的中央目录大小与偏移量算出前置数据长度，
      * 若校验通过则把 ZIP 段复制到临时文件，返回该临时文件；否则返回 null。
      */
-    private fun normalizeZipWithPrefix(archive: File): File? {
+    internal fun normalizeZipWithPrefix(archive: File): File? {
         val length = archive.length()
         if (length < 22) return null
         val tailLen = minOf(length, 65557L).toInt()
@@ -472,15 +477,30 @@ object ArchiveExtractor {
         archive: File,
         password: String?,
         destDir: File,
+        volumeFiles: List<File>,
         onProgress: (Int, String) -> Unit
     ) {
         val pwd = password?.takeIf { it.isNotEmpty() }
-        if (pwd != null) {
-            Junrar.extract(archive, destDir, pwd)
+        val extracted: List<File> = if (volumeFiles.size > 1) {
+            val manager = OrderedVolumeManager(volumeFiles)
+            if (pwd != null) Junrar.extract(manager, destDir, pwd) else Junrar.extract(manager, destDir)
         } else {
-            Junrar.extract(archive, destDir)
+            if (pwd != null) Junrar.extract(archive, destDir, pwd) else Junrar.extract(archive, destDir)
+        }
+        // RAR4 加密包在密码错误/未提供密码时 junrar 可能不抛异常而是什么都不解，这里显式判定失败
+        if (extracted.isEmpty()) {
+            throw IllegalStateException("解压失败：可能密码错误、缺少分卷或压缩包已损坏")
         }
         onProgress(100, "")
+    }
+
+    /** 按给定顺序依次提供分卷文件（不依赖文件名推导下一卷） */
+    private class OrderedVolumeManager(private val files: List<File>) : VolumeManager {
+        private var nextIndex = 0
+        override fun nextVolume(archive: Archive, lastVolume: Volume?): Volume? {
+            if (nextIndex >= files.size) return null
+            return FileVolume(archive, files[nextIndex++])
+        }
     }
 
     private fun extractTar(

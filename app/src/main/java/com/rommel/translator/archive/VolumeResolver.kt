@@ -74,27 +74,52 @@ object VolumeResolver {
         return g.startsWith("num:") || g.startsWith("rar:") || g.startsWith("zip:")
     }
 
+    /** 分组结果（纯文件名，不含 Uri，便于在 JVM 单元测试中直接验证） */
+    data class VolumeGroup(
+        val displayName: String,
+        val format: ArchiveFormat,
+        val names: List<String>
+    )
+
+    private fun <T> groupInternal(
+        items: List<T>,
+        nameOf: (T) -> String
+    ): List<Pair<VolumeGroup, List<T>>> {
+        val map = LinkedHashMap<String, MutableList<Pair<T, Key>>>()
+        items.forEach { item ->
+            val k = keyOf(nameOf(item))
+            map.getOrPut(k.group) { mutableListOf() }.add(item to k)
+        }
+        return map.values.map { pairs ->
+            val sorted = pairs.sortedWith(compareBy({ it.second.order }, { nameOf(it.first).lowercase() }))
+            val displayName = sorted.first().second.display
+            val group = VolumeGroup(
+                displayName = displayName,
+                format = formatFromName(displayName),
+                names = sorted.map { nameOf(it.first) }
+            )
+            group to sorted.map { it.first }
+        }.sortedBy { it.first.displayName.lowercase() }
+    }
+
+    /** 按文件名分组排序（纯逻辑，不依赖 Android Uri） */
+    fun groupNames(names: List<String>): List<VolumeGroup> =
+        groupInternal(names) { it }.map { it.first }
+
     /** 把目录里的文件按分卷组聚合成压缩包列表，卷内按正确顺序排列 */
     fun groupFiles(files: List<ArchiveFile>): List<ArchiveFile> {
-        val map = LinkedHashMap<String, MutableList<Pair<ArchiveFile, Key>>>()
-        files.forEach { f ->
-            val k = keyOf(f.name)
-            map.getOrPut(k.group) { mutableListOf() }.add(f to k)
-        }
-        return map.values.map { items ->
-            val sorted = items.sortedWith(compareBy({ it.second.order }, { it.first.name.lowercase() }))
-            val displayName = sorted.first().second.display
-            val volumes = sorted.mapIndexed { i, (f, _) ->
+        return groupInternal(files) { it.name }.map { (group, members) ->
+            val volumes = members.mapIndexed { i, f ->
                 VolumePart(name = f.name, uri = f.uri, index = i)
             }
             ArchiveFile(
-                name = displayName,
+                name = group.displayName,
                 uri = volumes.first().uri,
-                size = sorted.sumOf { it.first.size },
-                format = formatFromName(displayName),
+                size = members.sumOf { it.size },
+                format = group.format,
                 volumes = volumes
             )
-        }.sortedBy { it.name.lowercase() }
+        }
     }
 
     fun formatFromName(name: String): ArchiveFormat {

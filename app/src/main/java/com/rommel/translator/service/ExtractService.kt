@@ -38,6 +38,7 @@ import com.rommel.translator.archive.ArchiveExtractor
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ArchivePreparer
 import com.rommel.translator.archive.ExtractRequest
+import com.rommel.translator.archive.PasswordCracker
 import com.rommel.translator.archive.SafOutput
 import com.rommel.translator.prefs.PendingExtractStore
 import kotlinx.coroutines.CancellationException
@@ -197,14 +198,14 @@ class ExtractService : Service() {
                     running = true, paused = false, done = false, error = null, percent = 0,
                     stage = "准备压缩包", currentFile = "",
                     outputFolderName = req.outputFolderName, outputTreeUri = req.outputTreeUri,
-                    outputUri = null
+                    outputUri = null, foundPassword = null
                 )
             }
             updateNotification("准备压缩包", 0)
             updateOverlay("准备压缩包", 0, req.archiveName)
 
             val prepared = ArchivePreparer.prepare(
-                this@ExtractService, req.volumeUris, req.format, workDir
+                this@ExtractService, req.volumeUris, req.format, req.archiveName, workDir
             ) { p ->
                 if (job?.isActive != true) throw CancellationException("cancelled")
                 waitIfPaused()
@@ -217,11 +218,50 @@ class ExtractService : Service() {
             ensureActive()
             waitIfPaused()
 
-            ExtractStatus.update { it.copy(percent = 10, stage = "解压中") }
-            ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, req.password, outDir) { p, file ->
+            var effectivePassword = req.password?.takeIf { it.isNotEmpty() }
+            var usedCrack = false
+            if (effectivePassword == null) {
+                ExtractStatus.update { it.copy(percent = 10, stage = "尝试常见密码", currentFile = "") }
+                updateNotification("尝试常见密码", 10)
+                updateOverlay("尝试常见密码", 10, req.archiveName)
+                val crackResult = PasswordCracker.crack(
+                    archive = prepared.file,
+                    format = prepared.format,
+                    archiveName = req.archiveName,
+                    volumeFiles = prepared.volumeFiles,
+                    isCancelled = { job?.isActive != true },
+                    onProgress = { tried, total, candidate ->
+                        ensureActive()
+                        waitIfPaused()
+                        val mapped = 10 + ((tried.toLong() * 20) / total.coerceAtLeast(1)).toInt().coerceIn(0, 20)
+                        val cur = "已尝试 $tried 个密码，当前：$candidate"
+                        ExtractStatus.update { it.copy(percent = mapped, stage = "尝试常见密码", currentFile = cur) }
+                        updateNotification("尝试常见密码", mapped, cur)
+                        updateOverlay("尝试常见密码", mapped, cur)
+                    }
+                )
                 ensureActive()
                 waitIfPaused()
-                val mapped = 10 + (p * 70 / 100)
+                if (crackResult.tried > 0) {
+                    // 尝试过候选说明压缩包已加密
+                    if (crackResult.password != null) {
+                        effectivePassword = crackResult.password
+                        usedCrack = true
+                        ExtractStatus.update { it.copy(foundPassword = effectivePassword) }
+                    } else {
+                        throw IllegalStateException("未找到常见简单密码，请手动输入密码")
+                    }
+                }
+            }
+
+            val extractBase = if (usedCrack) 30 else 10
+            ExtractStatus.update { it.copy(percent = extractBase, stage = "解压中", currentFile = "") }
+            updateNotification("解压中", extractBase)
+            updateOverlay("解压中", extractBase, req.archiveName)
+            ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, effectivePassword, outDir, prepared.volumeFiles) { p, file ->
+                ensureActive()
+                waitIfPaused()
+                val mapped = extractBase + (p * ((80 - extractBase) / 100))
                 ExtractStatus.update { it.copy(percent = mapped, stage = "解压中", currentFile = file) }
                 updateNotification("解压中", mapped, file)
                 updateOverlay("解压中", mapped, file)
@@ -282,6 +322,7 @@ class ExtractService : Service() {
         val raw = (e.message ?: "").trim()
         val lower = raw.lowercase()
         return when {
+            raw.contains("未找到常见简单密码") -> "未找到常见简单密码，请手动输入密码"
             lower.contains("password") || lower.contains("密码") || lower.contains("encrypted") ->
                 if (hadPassword) "密码错误，请重试" else "压缩包已加密，请输入密码"
             lower.contains("checksum") || lower.contains("crc") || lower.contains("wrong") ->

@@ -789,6 +789,11 @@ fun ExtractScreen() {
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth()
                         )
+                        Text(
+                            "留空并开始解压时，会先尝试常见简单密码（10 位以内的英文、数字、中文弱口令，含数字/短字母穷举）。仅用于自己的或已获授权的压缩包。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         Button(
                             onClick = {
                                 val s = outputTree ?: return@Button
@@ -849,6 +854,13 @@ fun ExtractScreen() {
                             color = MaterialTheme.colorScheme.primary,
                             trackColor = MaterialTheme.colorScheme.primaryContainer
                         )
+                        status.foundPassword?.let { pwd ->
+                            Text(
+                                "已自动尝试出密码：$pwd",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         if (status.currentFile.isNotEmpty()) {
                             Text(
                                 status.currentFile,
