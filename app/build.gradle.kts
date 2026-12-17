@@ -12,8 +12,8 @@ android {
         applicationId = "com.rommel.translator"
         minSdk = 26
         targetSdk = 34
-        versionCode = 19
-        versionName = "0.12.7"
+        versionCode = 20
+        versionName = "0.13"
     }
 
     buildTypes {
