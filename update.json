@@ -1,10 +1,10 @@
 {
-  "versionCode": 22,
-  "versionName": "0.15",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.15/Translator_android-v0.15-debug.apk",
+  "versionCode": 23,
+  "versionName": "0.16",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.16/Translator_android-v0.16-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.15/Translator_android-v0.15-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.15/Translator_android-v0.15-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.16/Translator_android-v0.16-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.16/Translator_android-v0.16-debug.apk"
   ],
-  "notes": "界面重构为「首页 / 文件 / 设置」三页导航：首页只保留压缩包列表、解压和进度等核心功能，文件夹管理、打开方式、悬浮窗、后台运行与更新收进设置页，内置文件浏览器独立成「文件」页"
+  "notes": "修复底部导航错位：点「设置」进入文件页、点「文件」进入设置页的问题；精简界面提示文案，改为一两句话"
 }

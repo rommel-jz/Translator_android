@@ -89,6 +89,11 @@ import java.util.zip.ZipOutputStream
 private val HeaderStart = Color(0xFF6A5CFF)
 private val HeaderEnd = Color(0xFF4E8CFF)
 
+// 底部导航页索引：首页 / 文件 / 设置
+private const val TAB_HOME = 0
+private const val TAB_FILES = 1
+private const val TAB_SETTINGS = 2
+
 @Composable
 fun ExtractScreen() {
     val context = LocalContext.current
@@ -345,7 +350,7 @@ fun ExtractScreen() {
     // 文件页：来自“查看解压结果/浏览”的目标，或直接用当前文件夹作为根目录
     val filesTarget: BrowserTarget? = when {
         browserTarget != null -> browserTarget
-        selectedTab == 2 && treeUriString != null -> {
+        selectedTab == TAB_FILES && treeUriString != null -> {
             val uri = Uri.parse(treeUriString)
             BrowserTarget(
                 treeUri = uri,
@@ -364,24 +369,24 @@ fun ExtractScreen() {
                     startTitle = filesTarget.title,
                     onExit = {
                         browserTarget = null
-                        if (selectedTab == 2) selectedTab = 0
+                        if (selectedTab == TAB_FILES) selectedTab = TAB_HOME
                         refreshKey++
                     }
                 )
             }
             BottomNav(
-                current = 2,
+                current = TAB_FILES,
                 onSelect = { idx ->
                     browserTarget = null
                     selectedTab = idx
-                    if (idx == 0) refreshKey++
+                    if (idx == TAB_HOME) refreshKey++
                 }
             )
         }
         return
     }
 
-    if (selectedTab == 2) {
+    if (selectedTab == TAB_FILES) {
         Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             Box(
                 modifier = Modifier.fillMaxWidth().weight(1f),
@@ -398,12 +403,12 @@ fun ExtractScreen() {
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        "先在设置里选择存放压缩包的文件夹，这里就可以浏览文件",
+                        "先在设置里选择文件夹",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Button(
-                        onClick = { selectedTab = 1 },
+                        onClick = { selectedTab = TAB_SETTINGS },
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text("去设置")
@@ -411,10 +416,10 @@ fun ExtractScreen() {
                 }
             }
             BottomNav(
-                current = 2,
+                current = TAB_FILES,
                 onSelect = { idx ->
                     selectedTab = idx
-                    if (idx == 0) refreshKey++
+                    if (idx == TAB_HOME) refreshKey++
                 }
             )
         }
@@ -435,20 +440,20 @@ fun ExtractScreen() {
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (selectedTab == 1) "设置" else "译盒",
+                        if (selectedTab == TAB_SETTINGS) "设置" else "译盒",
                         color = Color.White,
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        if (selectedTab == 1) "文件夹 · 打开方式 · 后台运行 · 关于与更新"
+                        if (selectedTab == TAB_SETTINGS) "文件夹 · 打开方式 · 后台 · 更新"
                         else "解压 · 翻译工具箱",
                         color = Color.White.copy(alpha = 0.86f),
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
-                if (selectedTab == 0 && treeUriString != null) {
+                if (selectedTab == TAB_HOME && treeUriString != null) {
                     TextButton(onClick = { refreshKey++ }) {
                         Text("刷新", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
@@ -464,7 +469,7 @@ fun ExtractScreen() {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (selectedTab == 1) {
+            if (selectedTab == TAB_SETTINGS) {
                     message?.let {
                         Text(
                             it,
@@ -494,7 +499,7 @@ fun ExtractScreen() {
                                 "当前：$folderName" +
                                     if (treeUriString != null && treeUriString == defaultFolderUri) "（默认文件夹）" else ""
                             } else {
-                                "选择存放压缩包的文件夹，会自动记住上次的选择"
+                                "选择存放压缩包的文件夹"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -664,9 +669,7 @@ fun ExtractScreen() {
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "在文件管理器或浏览器里长按压缩包，选「用其他方式打开 / 打开方式 / 保存到」时，列表里应该会出现译盒。" +
-                                "想把译盒设为默认解压应用：先点下面的按钮进入系统设置，在「默认打开 / 打开受支持的链接」里允许译盒；" +
-                                "或者点「用压缩包测试一次」，在弹出列表里选译盒并点「始终」（不同手机叫法可能不同，系统不允许应用自己静默设置默认应用）。",
+                            "长按压缩包选「用其他方式打开」即可看到译盒。想设为默认，点下面按钮到系统里允许，或测试后选「始终」。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -675,7 +678,7 @@ fun ExtractScreen() {
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth().height(44.dp)
                         ) {
-                            Text("设为默认解压应用（打开系统设置）")
+                            Text("设为默认解压应用")
                         }
                         OutlinedButton(
                             onClick = {
@@ -708,8 +711,7 @@ fun ExtractScreen() {
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "切到后台或锁屏后会通过前台服务继续解压；如果系统仍然杀掉了进程，重新打开应用会自动继续上次任务（需保持所选文件夹可访问）。" +
-                                "小米/澎湃建议：应用信息 → 省电策略 → 无限制，允许自启动，并在最近任务中下拉锁定本应用。",
+                            "切到后台或锁屏会继续解压；小米/澎湃建议把省电策略设为「无限制」并允许自启动。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -718,7 +720,7 @@ fun ExtractScreen() {
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth().height(44.dp)
                         ) {
-                            Text("后台运行设置（关闭电池优化）")
+                            Text("关闭电池优化")
                         }
                         OutlinedButton(
                             onClick = {
@@ -747,7 +749,7 @@ fun ExtractScreen() {
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth().height(44.dp)
                         ) {
-                            Text(if (overlayEnabled) "关闭悬浮窗进度" else "开启悬浮窗进度（边看视频边解压）")
+                            Text(if (overlayEnabled) "关闭悬浮窗进度" else "开启悬浮窗进度")
                         }
                     }
                 }
@@ -901,8 +903,7 @@ fun ExtractScreen() {
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
                             Text(
-                                "译盒需要一个默认保存位置。点下面的按钮，在系统文件选择器里进入 Download，" +
-                                    "新建「译盒」文件夹并选择它。之后打开应用默认进入这里，解压结果也会保存到这里。",
+                                "选一个文件夹作为默认保存位置，解压结果会放在这里。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
@@ -912,7 +913,7 @@ fun ExtractScreen() {
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.fillMaxWidth().height(46.dp)
                             ) {
-                                Text("选择 / 创建我的文件夹", fontWeight = FontWeight.SemiBold)
+                                Text("选择我的文件夹", fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -940,9 +941,9 @@ fun ExtractScreen() {
                             )
                             Text(
                                 when {
-                                    treeUriString == null -> "点右侧按钮选择存放压缩包的文件夹"
-                                    treeUriString == defaultFolderUri -> "当前文件夹 · 默认文件夹（管理在设置）"
-                                    else -> "当前文件夹（管理在设置）"
+                                    treeUriString == null -> "未选择，点右侧选择"
+                                    treeUriString == defaultFolderUri -> "默认文件夹"
+                                    else -> "当前文件夹"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1019,7 +1020,7 @@ fun ExtractScreen() {
                             )
                             if (incomingGroups.any { it.format == ArchiveFormat.UNKNOWN }) {
                                 Text(
-                                    "文件名不是常见压缩包后缀，将按文件内容尝试识别",
+                                    "不是常见压缩包后缀，将按内容识别",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
@@ -1294,7 +1295,7 @@ fun ExtractScreen() {
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Text(
-                                "留空并开始解压时，会先尝试常见简单密码（10 位以内的英文、数字、中文弱口令，含数字/短字母穷举）。仅用于自己的或已获授权的压缩包。",
+                                "留空会先自动尝试常见简单密码（仅限自己的压缩包）。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1449,7 +1450,7 @@ fun ExtractScreen() {
             current = selectedTab,
             onSelect = { idx ->
                 selectedTab = idx
-                if (idx == 0) refreshKey++
+                if (idx == TAB_HOME) refreshKey++
             }
         )
     }
