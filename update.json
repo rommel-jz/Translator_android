@@ -1,10 +1,10 @@
 {
-  "versionCode": 20,
-  "versionName": "0.13",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.13/Translator_android-v0.13-debug.apk",
+  "versionCode": 21,
+  "versionName": "0.14",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.14/Translator_android-v0.14-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.13/Translator_android-v0.13-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.13/Translator_android-v0.13-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.14/Translator_android-v0.14-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.14/Translator_android-v0.14-debug.apk"
   ],
-  "notes": "新增自动尝试简单密码：密码留空时先尝试弱口令字典与纯数字/小写字母穷举，支持暂停/继续/取消；升级 junrar 8.1.2 支持 RAR5；补齐 7Z/XZ 解压依赖；修复分卷 ZIP/RAR 与 RAR4 加密包处理"
+  "notes": "外部打开/分享入口增强：长按压缩包「用其他方式打开/保存到」可出现译盒；支持多选分卷一并解压；收到文件卡片支持保存到文件夹与自动解压；新增默认解压应用引导"
 }
