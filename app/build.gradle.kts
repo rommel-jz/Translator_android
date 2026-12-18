@@ -1,8 +1,21 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// 固定签名：指向仓库外的原 debug keystore（配置在本地的 keystore.properties，已 gitignore），
+// 避免不同电脑自动生成不同签名导致手机无法覆盖安装。文件不存在时退回默认 debug 签名。
+val fixedKeystorePropsFile = rootProject.file("keystore.properties")
+val fixedKeystoreProps = Properties().apply {
+    if (fixedKeystorePropsFile.exists()) {
+        fixedKeystorePropsFile.inputStream().use { load(it) }
+    }
+}
+val hasFixedKeystore = fixedKeystorePropsFile.exists() &&
+    fixedKeystoreProps.getProperty("storeFile")?.isNotBlank() == true
 
 android {
     namespace = "com.rommel.translator"
@@ -12,11 +25,27 @@ android {
         applicationId = "com.rommel.translator"
         minSdk = 26
         targetSdk = 34
-        versionCode = 25
-        versionName = "0.18"
+        versionCode = 26
+        versionName = "0.18.1"
+    }
+
+    signingConfigs {
+        if (hasFixedKeystore) {
+            create("fixedDebug") {
+                storeFile = rootProject.file(fixedKeystoreProps.getProperty("storeFile"))
+                storePassword = fixedKeystoreProps.getProperty("storePassword")
+                keyAlias = fixedKeystoreProps.getProperty("keyAlias")
+                keyPassword = fixedKeystoreProps.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            if (hasFixedKeystore) {
+                signingConfig = signingConfigs.getByName("fixedDebug")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

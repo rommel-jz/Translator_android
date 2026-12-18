@@ -1,10 +1,10 @@
 {
-  "versionCode": 25,
-  "versionName": "0.18",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.18/Translator_android-v0.18-debug.apk",
+  "versionCode": 26,
+  "versionName": "0.18.1",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.18.1/Translator_android-v0.18.1-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.18/Translator_android-v0.18-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.18/Translator_android-v0.18-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.1/Translator_android-v0.18.1-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.1/Translator_android-v0.18.1-debug.apk"
   ],
-  "notes": "修复：前置数据/伪装 ZIP 预览失败、伪装 7z 解压失败、子文件夹内无法直接解压；空密码解压改为只尝试密码本里已记住的密码，不再字典/穷举；文件浏览器内直接解压并显示进度与结果，支持输入密码重试"
+  "notes": "修复签名不一致导致无法覆盖安装的问题（恢复与 v0.17 相同的固定签名密钥，v0.17 可直接覆盖安装）；包含 v0.18 全部改动：前置数据/伪装 ZIP 预览与伪装 7z 解压修复、空密码只尝试密码本密码、文件浏览器内直接解压并显示进度与结果"
 }

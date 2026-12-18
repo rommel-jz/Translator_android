@@ -144,7 +144,7 @@
 
 - [ ] **M1 可行性验证**：拿到 MTool 导出样例，完成读取并原样导出，确认字段结构与编码；同时验证 7-Zip 原生二进制在手机上的解压（zip/rar/7z/分卷/加密）
 - [ ] **M2 最小可用**：选择文件 → DeepSeek 翻译 → 导出 MTool 可导入的中文文件
-- [x] **M3 解压功能（已实现并在真机验证解压成功，当前 v0.18）**：多格式解压、分卷识别、密码输入、后台解压通知与进度、可调整大小的悬浮窗进度、暂停/继续解压、默认文件夹、内置文件浏览器与基础文件管理
+- [x] **M3 解压功能（已实现并在真机验证解压成功，当前 v0.18.1）**：多格式解压、分卷识别、密码输入、后台解压通知与进度、可调整大小的悬浮窗进度、暂停/继续解压、默认文件夹、内置文件浏览器与基础文件管理
 - [x] **M3.6 自动更新（v0.8）**：启动时自动检查 `update.json`，发现新版本自动下载（GitHub 直连 + 国内镜像回退）并调起系统安装器
 - [ ] **M3.5 解压增强（持续）**：RAR5/特殊压缩包适配、文件名编码（GBK）处理、弱口令字典（已实现基础版）
 - [ ] **M4 体验完善**：翻译分批并发、失败重试、断点续译、缓存、术语表、占位符保护；解压弱口令字典扩展/编码处理
@@ -167,11 +167,12 @@
 - 密码尝试仅限自有/授权文件，不得用于未授权访问
 - 汉化仅限个人自用，涉及版权的内容不得分发、传播
 
-## 七、当前实现进度（v0.18 第一阶段：解压、文件管理、默认文件夹与自动更新）
+## 七、当前实现进度（v0.18.1 第一阶段：解压、文件管理、默认文件夹与自动更新）
 
 ### 已实现功能
 
 - **应用名称与外观**：显示名「译盒」；紫蓝渐变应用图标（v0.12 起改为各分辨率 PNG，避免部分 ROM 无法渲染自适应图标而显示系统默认机器人图标）；渐变标题栏 + 卡片式 Compose 界面，支持浅色/深色模式
+- **v0.18.1 签名修复**（v0.18 曾误用新生成的 debug 签名，导致无法覆盖安装）：恢复与 v0.17 及更早版本一致的固定 debug keystore（仓库外 `~/dev-env/keystore/debug.keystore`，由本地 `keystore.properties` 指向），所有机器构建均固定使用该 keystore；证书 SHA-256 `7C:D4:4D:AD:...:06:FC`
 - **v0.18 修复与体验改进**：
   - 预览/解压支持更多伪装包：前置数据 + ZIP（含 Zip64 与尾部附加数据）、前置数据 + 7z/RAR（如 SFX 自解压程序）；预览失败时增加多引擎回退
   - 空密码解压改为只尝试密码本中已记住的密码，不再跑弱口令字典与穷举，找不到时直接提示输入密码
@@ -267,6 +268,7 @@
 - v0.15 首页 / 文件 / 设置三页导航重构已通过编译与本地 JVM 单元测试；v0.16 修复页签错位并精简文案，已在真机界面截图中确认错位问题，修复后在模拟器复测通过
 - v0.17 新功能已通过 45 个本地 JVM 单元测试，并在 Android 14 模拟器上完成上述实测；桌面快捷方式的长按菜单展示依赖启动器，模拟器只验证了快捷方式注册与 Intent 跳转
 - v0.18 的伪装包预览/解压、仅尝试密码本密码、文件浏览器内直接解压已通过本地 JVM 单元测试（50 个用例），尚未真机实测
+- v0.18 发布时误用了本机新生成的 debug 签名导致手机覆盖安装失败；v0.18.1 已恢复原固定 keystore 并重新构建发布
 - 本次单元测试发现并修复的问题：
   - 7Z / XZ 补上 `org.tukaani:xz:1.10` 依赖（此前解压 7Z 会因缺少类而失败）
   - junrar 从 7.5.5 升级到 8.1.2，支持 RAR5（含加密）
@@ -304,6 +306,7 @@
 | `res/drawable-*dpi/ic_stat_extract.png` | 通知栏小图标（各分辨率 PNG） |
 | `res/mipmap-*dpi/ic_launcher*.png` | 桌面/通知应用图标（各分辨率 PNG） |
 | `scripts/env.sh` | Linux 隔离构建环境变量脚本（`~/dev-env` 下的 JDK 17 / SDK 34 / Gradle 8.7，不改系统环境） |
+| `keystore/README.md` | 固定 debug 签名 keystore 说明（私钥文件放在仓库外 `~/dev-env/keystore/`，`keystore.properties` 已 gitignore） |
 | `app/src/test/java/com/rommel/translator/archive/` | 本地 JVM 单元测试（`ArchiveExtractorTest`、`ArchivePreparerSniffTest`、`VolumeResolverTest`、`PasswordCrackerTest`、`ZipNameEncodingTest`、`ArchivePreviewTest`）与样本生成工具 `ArchiveFixtures` |
 | `app/src/test/resources/samples/rar/` | RAR4/RAR5 普通、加密与分卷测试样本 |
 
@@ -329,9 +332,9 @@
 - 默认文件夹依赖 SAF 持久授权，删除/移动该文件夹或撤销授权后需要重新选择
 - 首次使用必须通过系统文件选择器选定（或新建）「译盒」文件夹，应用无法静默创建公共存储目录
 - 自动更新依赖仓库里的 `update.json` 与发布到 GitHub Releases 的 APK；仓库尚未推送内容前检查会失败（自动检查静默，手动检查会提示）
-- 更新安装必须使用与当前安装包相同的签名，否则系统会拒绝覆盖安装（本项目使用本机 debug 签名，换电脑编译需要使用同一签名或正式 keystore）
+- 更新安装必须使用与当前安装包相同的签名：debug 构建已固定使用原 Windows 开发机的 debug keystore（放在仓库外的 `~/dev-env/keystore/debug.keystore`，由根目录已 gitignore 的 `keystore.properties` 指向，见 `keystore/README.md`）；请勿替换或删除该 keystore，换机器时需把原 `debug.keystore` 拷过去并配置同样的 `keystore.properties`
 - 国内镜像（ghproxy/jsDelivr 等）属于第三方服务，可用性不保证
-- 仅输出 debug 签名 APK，未配置正式签名
+- 仅输出 debug 签名 APK，未配置正式签名（debug 签名固定使用上述 keystore，证书 SHA-256 `7C:D4:4D:AD:...:06:FC`）
 - 密码本以明文保存在应用私有 SharedPreferences（其他应用无法读取，但手机已 root 时可见）
 - 文件名编码修复目前只覆盖 ZIP（GBK / Shift_JIS / Big5）；RAR / 7Z 的非 Unicode 文件名暂未转码
 - 「分享结果」会把解压结果打包成 ZIP 放到应用缓存目录（`share_tmp`），结果很大时需要一定时间和临时空间
@@ -411,7 +414,7 @@ C:\Users\jzy\Desktop\Translator_android_apks\...               # 本机桌面独
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-也可以直接把 APK 传到手机点击安装，覆盖安装需保持同一签名（同一台电脑编译的 debug 包签名一致）。
+也可以直接把 APK 传到手机点击安装，覆盖安装需保持同一签名：项目通过根目录的 `keystore.properties`（已 gitignore）让 debug 构建固定使用 `~/dev-env/keystore/debug.keystore`，格式与说明见 `keystore/README.md`。
 
 本机开发环境说明：JDK 17、Gradle 8.7、Android SDK 34 安装在独立目录 `C:\Users\jzy\dev-env\`（Windows）或 `~/dev-env/`（Linux），未修改系统环境变量；项目通过 `local.properties` 指向该 SDK（该文件已被 `.gitignore` 忽略，换机器时需要自行配置）。
 

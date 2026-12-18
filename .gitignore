@@ -9,3 +9,5 @@ apk/
 captures/
 .externalNativeBuild/
 .cxx/
+
+keystore.properties
