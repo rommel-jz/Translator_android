@@ -1,10 +1,10 @@
 {
-  "versionCode": 21,
-  "versionName": "0.14",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.14/Translator_android-v0.14-debug.apk",
+  "versionCode": 22,
+  "versionName": "0.15",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.15/Translator_android-v0.15-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.14/Translator_android-v0.14-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.14/Translator_android-v0.14-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.15/Translator_android-v0.15-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.15/Translator_android-v0.15-debug.apk"
   ],
-  "notes": "外部打开/分享入口增强：长按压缩包「用其他方式打开/保存到」可出现译盒；支持多选分卷一并解压；收到文件卡片支持保存到文件夹与自动解压；新增默认解压应用引导"
+  "notes": "界面重构为「首页 / 文件 / 设置」三页导航：首页只保留压缩包列表、解压和进度等核心功能，文件夹管理、打开方式、悬浮窗、后台运行与更新收进设置页，内置文件浏览器独立成「文件」页"
 }
