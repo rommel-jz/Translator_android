@@ -37,6 +37,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,8 +60,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
 import com.rommel.translator.AppEvents
 import com.rommel.translator.ExtractStatus
+import com.rommel.translator.IncomingBatch
 import com.rommel.translator.IncomingFileBus
 import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ArchiveFormat
@@ -77,6 +81,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 private val HeaderStart = Color(0xFF6A5CFF)
 private val HeaderEnd = Color(0xFF4E8CFF)
@@ -109,6 +115,13 @@ fun ExtractScreen() {
     var useDefaultFolderForOutput by rememberSaveable { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var browserTarget by remember { mutableStateOf<BrowserTarget?>(null) }
+    var autoExtractIncoming by remember {
+        mutableStateOf(
+            context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE)
+                .getBoolean("auto_extract_incoming", false)
+        )
+    }
+    var savingIncoming by remember { mutableStateOf(false) }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var updateChecking by remember { mutableStateOf(false) }
@@ -216,6 +229,69 @@ fun ExtractScreen() {
         ) {
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    fun startIncomingExtraction(archive: ArchiveFile, targetTree: String) {
+        ensureNotifPermission()
+        ExtractStatus.reset()
+        ExtractService.start(
+            context,
+            ExtractRequest(
+                archiveName = archive.name,
+                format = archive.format,
+                volumeUris = archive.volumes.map { it.uri }.ifEmpty { listOf(archive.uri) },
+                password = null,
+                outputTreeUri = Uri.parse(targetTree),
+                outputFolderName = VolumeResolver.baseName(archive.name) + "_extracted"
+            )
+        )
+        IncomingFileBus.clear()
+    }
+
+    fun saveIncomingFiles(batch: IncomingBatch, targetTree: String) {
+        if (savingIncoming) return
+        savingIncoming = true
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val tree = DocumentFile.fromTreeUri(context, Uri.parse(targetTree))
+                        ?: throw IllegalStateException("无法访问保存位置")
+                    batch.files.forEach { f ->
+                        val existing = tree.findFile(f.name)?.takeIf { it.isFile }
+                        val doc = existing ?: tree.createFile("application/octet-stream", f.name)
+                            ?: throw IllegalStateException("无法创建文件：${f.name}")
+                        context.contentResolver.openInputStream(f.uri)?.use { ins ->
+                            context.contentResolver.openOutputStream(doc.uri, "wt")?.use { out ->
+                                ins.copyTo(out)
+                            } ?: throw IllegalStateException("无法写入文件：${f.name}")
+                        } ?: throw IllegalStateException("无法读取文件：${f.name}")
+                    }
+                }
+            }
+            savingIncoming = false
+            res.onSuccess {
+                val name = FolderPrefs.defaultFolderName(context).ifBlank {
+                    folderName.ifBlank { "我的文件夹" }
+                }
+                message = "已保存到：$name"
+                IncomingFileBus.clear()
+                refreshKey++
+            }.onFailure { e ->
+                message = "保存失败：${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+    }
+
+    // 开启“收到后自动解压”时：收到单个压缩包（或同一组分卷）直接解压到默认文件夹
+    LaunchedEffect(incomingFile) {
+        val batch = incomingFile ?: return@LaunchedEffect
+        val auto = context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE)
+            .getBoolean("auto_extract_incoming", false)
+        if (!auto || status.running) return@LaunchedEffect
+        val targetTree = FolderPrefs.defaultFolder(context) ?: treeUriString ?: return@LaunchedEffect
+        val groups = archiveGroupsOf(batch)
+        if (groups.size != 1) return@LaunchedEffect
+        startIncomingExtraction(groups.first(), targetTree)
     }
 
     LaunchedEffect(treeUriString, refreshKey, resumeTick) {
@@ -519,12 +595,13 @@ fun ExtractScreen() {
                 }
             }
 
-            // 从其他应用打开/分享进来的文件
-            incomingFile?.let { incoming ->
+            // 从其他应用打开/分享/保存到 进来的文件（可能是单个，也可能是分卷多选）
+            incomingFile?.let { batch ->
                 val targetFolder = FolderPrefs.defaultFolder(context) ?: treeUriString
                 val targetName = FolderPrefs.defaultFolderName(context).ifBlank {
                     folderName.ifBlank { "默认文件夹" }
                 }
+                val incomingGroups = archiveGroupsOf(batch)
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(20.dp),
@@ -537,60 +614,105 @@ fun ExtractScreen() {
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            "收到文件",
+                            if (batch.isMultiple) "收到 ${batch.files.size} 个文件" else "收到文件",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
-                        Text(
-                            incoming.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        batch.files.forEach { f ->
+                            Text(
+                                f.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         Text(
                             if (targetFolder == null) "请先在上方选择一个文件夹"
                             else "将解压到：$targetName",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (incomingGroups.any { it.format == ArchiveFormat.UNKNOWN }) {
+                            Text(
+                                "文件名不是常见压缩包后缀，将按文件内容尝试识别",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                        incomingGroups.forEach { group ->
                             Button(
                                 onClick = {
                                     val target = FolderPrefs.defaultFolder(context) ?: treeUriString
                                     if (target == null) {
                                         message = "请先选择文件夹作为默认保存位置"
                                     } else {
-                                        ensureNotifPermission()
-                                        ExtractStatus.reset()
-                                        ExtractService.start(
-                                            context,
-                                            ExtractRequest(
-                                                archiveName = incoming.name,
-                                                format = VolumeResolver.formatFromName(incoming.name),
-                                                volumeUris = listOf(incoming.uri),
-                                                password = null,
-                                                outputTreeUri = Uri.parse(target),
-                                                outputFolderName = VolumeResolver.baseName(incoming.name) + "_extracted"
-                                            )
-                                        )
-                                        IncomingFileBus.clear()
+                                        startIncomingExtraction(group, target)
                                     }
                                 },
-                                enabled = !status.running,
+                                enabled = !status.running && targetFolder != null,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().height(44.dp)
+                            ) {
+                                Text(
+                                    if (incomingGroups.size > 1 || group.isMultiVolume) {
+                                        "解压 ${group.name}" +
+                                            if (group.isMultiVolume) "（${group.volumeCount} 卷）" else ""
+                                    } else {
+                                        "解压到文件夹"
+                                    }
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    val target = FolderPrefs.defaultFolder(context) ?: treeUriString
+                                    if (target == null) {
+                                        message = "请先选择文件夹作为默认保存位置"
+                                    } else {
+                                        saveIncomingFiles(batch, target)
+                                    }
+                                },
+                                enabled = !savingIncoming && !status.running && targetFolder != null,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.weight(1f).height(44.dp)
                             ) {
-                                Text("解压到文件夹")
+                                Text(if (savingIncoming) "保存中…" else "保存到文件夹")
                             }
                             OutlinedButton(
                                 onClick = { IncomingFileBus.clear() },
+                                enabled = !savingIncoming,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.weight(1f).height(44.dp)
                             ) {
                                 Text("取消")
                             }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "收到压缩包后自动解压",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    "下次生效，直接解压到我的文件夹",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                                )
+                            }
+                            Switch(
+                                checked = autoExtractIncoming,
+                                onCheckedChange = { checked ->
+                                    autoExtractIncoming = checked
+                                    context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE)
+                                        .edit()
+                                        .putBoolean("auto_extract_incoming", checked)
+                                        .apply()
+                                }
+                            )
                         }
                     }
                 }
@@ -938,6 +1060,50 @@ fun ExtractScreen() {
                     }
                 }
             }
+            // 打开方式与默认解压应用
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "打开方式与默认应用",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "在文件管理器或浏览器里长按压缩包，选「用其他方式打开 / 打开方式 / 保存到」时，列表里应该会出现译盒。" +
+                            "想把译盒设为默认解压应用：先点下面的按钮进入系统设置，在「默认打开 / 打开受支持的链接」里允许译盒；" +
+                            "或者点「用压缩包测试一次」，在弹出列表里选译盒并点「始终」（不同手机叫法可能不同，系统不允许应用自己静默设置默认应用）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = { openDefaultAppSettings(context) },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(44.dp)
+                    ) {
+                        Text("设为默认解压应用（打开系统设置）")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            if (!launchDefaultAppTest(context)) {
+                                message = "无法调起系统选择器"
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(44.dp)
+                    ) {
+                        Text("用压缩包测试一次")
+                    }
+                }
+            }
+
             // 关于与更新
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -1148,6 +1314,57 @@ private fun openBatterySettings(context: Context) {
 }
 
 private data class BrowserTarget(val treeUri: Uri, val docId: String, val title: String)
+
+/** 跳转到本应用的系统信息页 / 默认应用设置页，让用户手动把译盒设为默认打开方式 */
+private fun openDefaultAppSettings(context: Context) {
+    val pkgUri = Uri.parse("package:${context.packageName}")
+    val candidates = listOf(
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri),
+        Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+        Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS)
+    )
+    for (candidate in candidates) {
+        val ok = runCatching {
+            context.startActivity(candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        }.getOrDefault(false)
+        if (ok) return
+    }
+}
+
+/** 生成一个很小的测试 ZIP，调起系统“打开方式”选择器，用户可选中译盒并设为默认 */
+private fun launchDefaultAppTest(context: Context): Boolean {
+    return runCatching {
+        val dir = File(context.cacheDir, "open_tmp").apply { mkdirs() }
+        val zip = File(dir, "default_test.zip")
+        ZipOutputStream(zip.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("测试.txt"))
+            zos.write("译盒默认打开测试".toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+        val uri = FileProvider.getUriForFile(
+            context, context.packageName + ".fileprovider", zip
+        )
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/zip")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        context.startActivity(Intent.createChooser(intent, "选择「译盒」并设为默认"))
+        true
+    }.getOrDefault(false)
+}
+
+/** 把外部收到的文件按分卷规则聚合成压缩包列表（单文件即一组） */
+private fun archiveGroupsOf(batch: IncomingBatch): List<ArchiveFile> =
+    VolumeResolver.groupFiles(
+        batch.files.map { f ->
+            ArchiveFile(
+                name = f.name,
+                uri = f.uri,
+                size = 0,
+                format = VolumeResolver.formatFromName(f.name)
+            )
+        }
+    )
 
 private fun formatColor(format: ArchiveFormat): Color = when (format) {
     ArchiveFormat.ZIP -> Color(0xFFFF8A3D)

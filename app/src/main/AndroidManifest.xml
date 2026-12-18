@@ -28,39 +28,33 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- 从“用其他应用打开”接收压缩包 -->
+            <!--
+                从“用其他应用打开 / 保存到”接收文件。
+                统一声明 */*：QQ 浏览器、微信等来源经常把压缩包上报为
+                application/octet-stream 或直接查询 */*，只写具体压缩格式的 MIME 时不会出现译盒；
+                进入应用后会校验文件类型，并自动按分卷组聚合。
+            -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="content" />
                 <data android:scheme="file" />
-                <data android:mimeType="application/zip" />
-                <data android:mimeType="application/x-zip-compressed" />
-                <data android:mimeType="application/x-rar-compressed" />
-                <data android:mimeType="application/vnd.rar" />
-                <data android:mimeType="application/x-7z-compressed" />
-                <data android:mimeType="application/x-tar" />
-                <data android:mimeType="application/gzip" />
-                <data android:mimeType="application/x-gzip" />
-                <data android:mimeType="application/x-bzip2" />
-                <data android:mimeType="application/x-xz" />
+                <data android:mimeType="*/*" />
             </intent-filter>
 
-            <!-- 分享压缩包到本应用 -->
+            <!-- 分享单个文件到本应用 -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="application/zip" />
-                <data android:mimeType="application/x-zip-compressed" />
-                <data android:mimeType="application/x-rar-compressed" />
-                <data android:mimeType="application/vnd.rar" />
-                <data android:mimeType="application/x-7z-compressed" />
-                <data android:mimeType="application/x-tar" />
-                <data android:mimeType="application/gzip" />
-                <data android:mimeType="application/x-gzip" />
-                <data android:mimeType="application/x-bzip2" />
-                <data android:mimeType="application/x-xz" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+
+            <!-- 多选文件（如分卷压缩包的各卷）一起分享到本应用 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
 

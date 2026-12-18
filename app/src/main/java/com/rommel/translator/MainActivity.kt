@@ -56,17 +56,43 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
-        if (intent.action != Intent.ACTION_VIEW && intent.action != Intent.ACTION_SEND) return
-        val rawUri: Uri? = if (intent.action == Intent.ACTION_SEND) {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(Intent.EXTRA_STREAM)
-        } else {
-            intent.data
+        val action = intent.action
+        if (action != Intent.ACTION_VIEW && action != Intent.ACTION_SEND &&
+            action != Intent.ACTION_SEND_MULTIPLE
+        ) return
+
+        val rawUris = mutableListOf<Uri>()
+        when (action) {
+            Intent.ACTION_VIEW -> intent.data?.let { rawUris += it }
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { rawUris += it }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { rawUris += it }
+            }
         }
-        val uri = rawUri ?: return
-        val name = queryDisplayName(uri) ?: uri.lastPathSegment ?: "共享文件"
-        val mime = intent.type ?: contentResolver.getType(uri) ?: ""
-        IncomingFileBus.post(IncomingFile(uri, name, mime))
+        // 部分应用（如部分浏览器/网盘）不设置 EXTRA_STREAM，只把 URI 放在 ClipData 里
+        intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i).uri?.let { rawUris += it }
+            }
+        }
+        val uris = rawUris.distinct()
+        if (uris.isEmpty()) return
+
+        val intentType = intent.type.orEmpty()
+        val files = uris.map { uri ->
+            val name = queryDisplayName(uri) ?: uri.lastPathSegment ?: "共享文件"
+            val mime = if (intentType.isNotBlank() && intentType != "*/*") {
+                intentType
+            } else {
+                contentResolver.getType(uri) ?: ""
+            }
+            IncomingFile(uri, name, mime)
+        }
+        IncomingFileBus.post(files)
     }
 
     private fun queryDisplayName(uri: Uri): String? {
