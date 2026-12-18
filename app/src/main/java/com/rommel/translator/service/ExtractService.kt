@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -32,6 +33,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.rommel.translator.AppForegroundState
 import com.rommel.translator.ExtractStatus
+import com.rommel.translator.IntentExtras
 import com.rommel.translator.MainActivity
 import com.rommel.translator.R
 import com.rommel.translator.archive.ArchiveExtractor
@@ -40,7 +42,10 @@ import com.rommel.translator.archive.ArchivePreparer
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.PasswordCracker
 import com.rommel.translator.archive.SafOutput
+import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
+import com.rommel.translator.prefs.RecentExtract
+import com.rommel.translator.prefs.RecentExtractStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -198,7 +203,8 @@ class ExtractService : Service() {
                     running = true, paused = false, done = false, error = null, percent = 0,
                     stage = "准备压缩包", currentFile = "",
                     outputFolderName = req.outputFolderName, outputTreeUri = req.outputTreeUri,
-                    outputUri = null, foundPassword = null
+                    outputUri = null, foundPassword = null,
+                    archiveName = req.archiveName, sourceUris = req.volumeUris
                 )
             }
             updateNotification("准备压缩包", 0)
@@ -229,6 +235,9 @@ class ExtractService : Service() {
                     format = prepared.format,
                     archiveName = req.archiveName,
                     volumeFiles = prepared.volumeFiles,
+                    options = PasswordCracker.Options(
+                        preferred = PasswordVault.commonPasswords(this@ExtractService)
+                    ),
                     isCancelled = { job?.isActive != true },
                     onProgress = { tried, total, candidate ->
                         ensureActive()
@@ -290,8 +299,31 @@ class ExtractService : Service() {
                 )
             }
             PendingExtractStore.clear(this@ExtractService)
+            // 记住解压成功的密码
+            if (effectivePassword != null) {
+                PasswordVault.save(this@ExtractService, req.archiveName, effectivePassword)
+            }
+            // 记录最近解压结果，供首页列表和桌面快捷方式使用
+            val outDocId = runCatching { DocumentsContract.getDocumentId(outUri) }.getOrNull()
+            if (outDocId != null) {
+                RecentExtractStore.add(
+                    this@ExtractService,
+                    RecentExtract(
+                        archiveName = req.archiveName,
+                        outputTitle = req.outputFolderName,
+                        outputTreeUri = req.outputTreeUri.toString(),
+                        outputDocId = outDocId,
+                        timestamp = System.currentTimeMillis()
+                    )
+                )
+            }
             updateOverlay("解压完成", 100, req.outputFolderName)
-            postFinalNotification("解压完成", "已解压到：${req.outputFolderName}")
+            postFinalNotification(
+                "解压完成", "已解压到：${req.outputFolderName}（点击查看）",
+                openResultTree = req.outputTreeUri.toString(),
+                openResultDoc = outDocId,
+                openResultTitle = req.outputFolderName
+            )
         } catch (e: CancellationException) {
             ExtractStatus.update {
                 it.copy(running = false, paused = false, done = false, error = null, stage = "已取消", currentFile = "")
@@ -620,16 +652,37 @@ class ExtractService : Service() {
         nm.notify(NOTIF_ID, buildOngoingNotification(stage, percent, detail))
     }
 
-    private fun postFinalNotification(title: String, text: String) {
+    private fun postFinalNotification(
+        title: String,
+        text: String,
+        openResultTree: String? = null,
+        openResultDoc: String? = null,
+        openResultTitle: String? = null
+    ) {
         ensureChannel()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val contentIntent = if (openResultTree != null && openResultDoc != null) {
+            val resultIntent = Intent(this, MainActivity::class.java).apply {
+                action = IntentExtras.ACTION_OPEN_RESULT
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                putExtra(IntentExtras.EXTRA_RESULT_TREE, openResultTree)
+                putExtra(IntentExtras.EXTRA_RESULT_DOC, openResultDoc)
+                putExtra(IntentExtras.EXTRA_RESULT_TITLE, openResultTitle ?: "解压结果")
+            }
+            PendingIntent.getActivity(
+                this, 2, resultIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } else {
+            openAppIntent()
+        }
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_extract)
             .setLargeIcon(BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher_round))
             .setContentTitle(title)
             .setContentText(text)
             .setAutoCancel(true)
-            .setContentIntent(openAppIntent())
+            .setContentIntent(contentIntent)
             .build()
         nm.notify(NOTIF_FINAL_ID, notif)
     }

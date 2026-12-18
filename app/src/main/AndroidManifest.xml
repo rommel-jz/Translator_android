@@ -28,6 +28,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!-- 长按桌面图标快捷方式：浏览压缩包 / 最近解压结果 / 我的文件夹 -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+
             <!--
                 从“用其他应用打开 / 保存到”接收文件。
                 统一声明 */*：QQ 浏览器、微信等来源经常把压缩包上报为

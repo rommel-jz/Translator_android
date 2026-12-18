@@ -69,13 +69,15 @@ object ArchiveExtractor {
         // 处理“ZIP 前面拼接了其他数据（如视频/图片/自解压程序）”的情况：切出真正的 ZIP 段
         val normalized = normalizeZipWithPrefix(archive)
         val zipSource = normalized ?: archive
+        // 老 ZIP 文件名可能是 GBK / Shift_JIS，先检测再交给各引擎
+        val nameCharset = ZipNameEncoding.detect(zipSource)
         try {
             val strategies: List<() -> Unit> = listOf(
-                { extractZipByCentralDirectory(zipSource, password, destDir, onProgress) },
-                { extractZipByCommonsZipFile(zipSource, destDir, onProgress) },
-                { extractZipStreaming(zipSource, password, destDir, onProgress) },
-                { extractZipByCommonsStream(zipSource, destDir, onProgress) },
-                { extractZipByJdkStream(zipSource, destDir, onProgress) }
+                { extractZipByCentralDirectory(zipSource, password, destDir, onProgress, nameCharset) },
+                { extractZipByCommonsZipFile(zipSource, destDir, onProgress, nameCharset) },
+                { extractZipStreaming(zipSource, password, destDir, onProgress, nameCharset) },
+                { extractZipByCommonsStream(zipSource, destDir, onProgress, nameCharset) },
+                { extractZipByJdkStream(zipSource, destDir, onProgress, nameCharset) }
             )
             var lastError: Exception? = null
             for (strategy in strategies) {
@@ -262,9 +264,10 @@ object ArchiveExtractor {
     private fun extractZipByCommonsZipFile(
         archive: File,
         destDir: File,
-        onProgress: (Int, String) -> Unit
+        onProgress: (Int, String) -> Unit,
+        charset: java.nio.charset.Charset?
     ) {
-        CommonsZipFile(archive).use { zf ->
+        CommonsZipFile(archive, charset?.name() ?: "UTF-8").use { zf ->
             val entries = zf.entries.toList()
             val total = entries.size.coerceAtLeast(1)
             entries.forEachIndexed { i, entry ->
@@ -288,11 +291,12 @@ object ArchiveExtractor {
     private fun extractZipByCommonsStream(
         archive: File,
         destDir: File,
-        onProgress: (Int, String) -> Unit
+        onProgress: (Int, String) -> Unit,
+        charset: java.nio.charset.Charset?
     ) {
         val length = archive.length().coerceAtLeast(1L)
         val counting = CountingFileInputStream(archive)
-        ZipArchiveInputStream(counting).use { zis ->
+        ZipArchiveInputStream(counting, charset?.name() ?: "UTF-8").use { zis ->
             while (true) {
                 val entry = zis.nextZipEntry ?: break
                 val name = entry.name
@@ -323,11 +327,12 @@ object ArchiveExtractor {
     private fun extractZipByJdkStream(
         archive: File,
         destDir: File,
-        onProgress: (Int, String) -> Unit
+        onProgress: (Int, String) -> Unit,
+        charset: java.nio.charset.Charset?
     ) {
         val length = archive.length().coerceAtLeast(1L)
         val counting = CountingFileInputStream(archive)
-        java.util.zip.ZipInputStream(counting).use { zis ->
+        java.util.zip.ZipInputStream(counting, charset ?: Charsets.UTF_8).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
                 val name = entry.name
@@ -358,9 +363,11 @@ object ArchiveExtractor {
         archive: File,
         password: String?,
         destDir: File,
-        onProgress: (Int, String) -> Unit
+        onProgress: (Int, String) -> Unit,
+        charset: java.nio.charset.Charset?
     ) {
         val zipFile = ZipFile(archive)
+        if (charset != null) zipFile.setCharset(charset)
         val pwd = password?.takeIf { it.isNotEmpty() }
         if (zipFile.isEncrypted) {
             if (pwd == null) throw IllegalStateException("压缩包已加密，请输入密码")
@@ -387,12 +394,13 @@ object ArchiveExtractor {
         archive: File,
         password: String?,
         destDir: File,
-        onProgress: (Int, String) -> Unit
+        onProgress: (Int, String) -> Unit,
+        charset: java.nio.charset.Charset?
     ) {
         val length = archive.length().coerceAtLeast(1L)
         val pwd = password?.takeIf { it.isNotEmpty() }?.toCharArray()
         val counting = CountingFileInputStream(archive)
-        Zip4jInputStream(counting, pwd).use { zis ->
+        Zip4jInputStream(counting, pwd, charset ?: Charsets.UTF_8).use { zis ->
             while (true) {
                 val header = zis.nextEntry ?: break
                 val name = header.fileName
@@ -494,15 +502,6 @@ object ArchiveExtractor {
         onProgress(100, "")
     }
 
-    /** 按给定顺序依次提供分卷文件（不依赖文件名推导下一卷） */
-    private class OrderedVolumeManager(private val files: List<File>) : VolumeManager {
-        private var nextIndex = 0
-        override fun nextVolume(archive: Archive, lastVolume: Volume?): Volume? {
-            if (nextIndex >= files.size) return null
-            return FileVolume(archive, files[nextIndex++])
-        }
-    }
-
     private fun extractTar(
         archive: File,
         destDir: File,
@@ -576,5 +575,14 @@ object ArchiveExtractor {
         } else {
             null
         }
+    }
+}
+
+/** 按给定顺序依次提供分卷文件（不依赖文件名推导下一卷） */
+internal class OrderedVolumeManager(private val files: List<File>) : VolumeManager {
+    private var nextIndex = 0
+    override fun nextVolume(archive: Archive, lastVolume: Volume?): Volume? {
+        if (nextIndex >= files.size) return null
+        return FileVolume(archive, files[nextIndex++])
     }
 }

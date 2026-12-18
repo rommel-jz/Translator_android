@@ -8,7 +8,9 @@ import android.provider.DocumentsContract
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +52,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.rommel.translator.ExtractStatus
+import com.rommel.translator.archive.ArchiveFile
+import com.rommel.translator.archive.ExtractRequest
+import com.rommel.translator.archive.VolumeResolver
+import com.rommel.translator.service.ExtractService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -329,6 +336,7 @@ object FileActions {
 private val BrowserHeaderStart = Color(0xFF6A5CFF)
 private val BrowserHeaderEnd = Color(0xFF4E8CFF)
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FileBrowserScreen(
     treeUri: Uri,
@@ -339,7 +347,7 @@ fun FileBrowserScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var stack by remember { mutableStateOf(listOf(startDocId to startTitle)) }
+    var stack by remember(treeUri, startDocId) { mutableStateOf(listOf(startDocId to startTitle)) }
     var entries by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -371,6 +379,61 @@ fun FileBrowserScreen(
         val clip = clipboard ?: return
         runOperation("粘贴失败") {
             SafOperations.copy(context, treeUri, clip.docId, current.first, clip.name, clip.isDir)
+        }
+    }
+
+    fun extractFromBrowser(item: FileEntry) {
+        val archives = entries.filter {
+            !it.isDir && VolumeResolver.isArchiveName(it.name) && !VolumeResolver.isVideoLikeName(it.name)
+        }.map { e ->
+            ArchiveFile(
+                name = e.name,
+                uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, e.docId),
+                size = e.size,
+                format = VolumeResolver.formatFromName(e.name)
+            )
+        }
+        val grouped = VolumeResolver.groupFiles(archives)
+        val target = grouped.firstOrNull { g -> g.volumes.any { it.name == item.name } }
+            ?: ArchiveFile(
+                name = item.name,
+                uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, item.docId),
+                size = item.size,
+                format = VolumeResolver.formatFromName(item.name)
+            )
+        // 同一个压缩包正在解压时不重复启动
+        if (ExtractStatus.state.value.running) {
+            message = "已有解压任务在进行中"
+            return
+        }
+        ExtractStatus.reset()
+        ExtractService.start(
+            context,
+            ExtractRequest(
+                archiveName = target.name,
+                format = target.format,
+                volumeUris = target.volumes.map { it.uri }.ifEmpty { listOf(target.uri) },
+                password = null,
+                outputTreeUri = treeUri,
+                outputFolderName = VolumeResolver.baseName(target.name) + "_extracted"
+            )
+        )
+        message = "已开始解压：${target.name}（可在通知栏查看进度）"
+    }
+
+    fun shareEntry(item: FileEntry) {
+        runCatching {
+            val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, item.docId)
+            val mime = item.mime.ifBlank { "application/octet-stream" }
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = android.content.ClipData.newRawUri(item.name, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(send, "分享文件"))
+        }.onFailure {
+            message = "分享失败：${it.message ?: it.javaClass.simpleName}"
         }
     }
 
@@ -528,25 +591,28 @@ fun FileBrowserScreen(
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable {
-                            if (entry.isDir) {
-                                stack = stack + (entry.docId to entry.name)
-                            } else {
-                                scope.launch {
-                                    message = null
-                                    when (val r = FileActions.prepare(context, treeUri, entry)) {
-                                        is FileActions.Result.Text ->
-                                            textView = Triple(r.name, r.content, r.truncated)
-                                        is FileActions.Result.Message ->
-                                            message = r.text
-                                        is FileActions.Result.Launch -> {
-                                            val err = FileActions.launch(context, r.intent)
-                                            if (err != null) message = err.text
+                        .combinedClickable(
+                            onClick = {
+                                if (entry.isDir) {
+                                    stack = stack + (entry.docId to entry.name)
+                                } else {
+                                    scope.launch {
+                                        message = null
+                                        when (val r = FileActions.prepare(context, treeUri, entry)) {
+                                            is FileActions.Result.Text ->
+                                                textView = Triple(r.name, r.content, r.truncated)
+                                            is FileActions.Result.Message ->
+                                                message = r.text
+                                            is FileActions.Result.Launch -> {
+                                                val err = FileActions.launch(context, r.intent)
+                                                if (err != null) message = err.text
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        },
+                            },
+                            onLongClick = { actionItem = entry }
+                        ),
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
@@ -621,6 +687,26 @@ fun FileBrowserScreen(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (!item.isDir && VolumeResolver.isArchiveName(item.name) &&
+                        !VolumeResolver.isVideoLikeName(item.name)
+                    ) {
+                        TextButton(
+                            onClick = {
+                                actionItem = null
+                                extractFromBrowser(item)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("解压") }
+                    }
+                    if (!item.isDir) {
+                        TextButton(
+                            onClick = {
+                                actionItem = null
+                                shareEntry(item)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("分享") }
+                    }
                     TextButton(
                         onClick = {
                             clipboard = ClipboardItem(item.docId, item.name, item.isDir)

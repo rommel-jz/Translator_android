@@ -44,6 +44,19 @@ class PasswordCrackerTest {
     }
 
     @Test
+    fun `密码本里的常用密码优先尝试且原样保留`() {
+        val list = PasswordCracker.candidates(
+            "game.zip",
+            PasswordCracker.Options(
+                maxDigits = 0, maxLowercase = 0,
+                preferred = listOf("My-Saved#Pwd9", "woaini", "x".repeat(80))
+            )
+        ).take(2).toList()
+        assertEquals(listOf("My-Saved#Pwd9", "woaini"), list)
+        assertFalse(list.contains("x".repeat(80)))
+    }
+
+    @Test
     fun `AES 加密 ZIP 可找出常见弱口令`() {
         val dir = temp.newFolder("crack-aes")
         val archive = File(dir, "secret.zip")

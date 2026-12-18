@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">译盒</string>
+    <string name="shortcut_browse_short">浏览压缩包</string>
+    <string name="shortcut_browse_long">浏览当前文件夹里的压缩包</string>
+    <string name="shortcut_recent_short">最近解压结果</string>
+    <string name="shortcut_recent_long">打开最近一次解压结果文件夹</string>
+    <string name="shortcut_folder_short">我的文件夹</string>
+    <string name="shortcut_folder_long">打开默认保存文件夹</string>
 </resources>

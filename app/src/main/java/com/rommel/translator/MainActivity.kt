@@ -20,6 +20,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
             handleIncomingIntent(intent)
+            handleUiIntent(intent)
         }
         setContent {
             TranslatorTheme {
@@ -37,6 +38,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+        handleUiIntent(intent)
     }
 
     override fun onStart() {
@@ -93,6 +95,35 @@ class MainActivity : ComponentActivity() {
             IncomingFile(uri, name, mime)
         }
         IncomingFileBus.post(files)
+    }
+
+    /** 处理桌面快捷方式与“解压完成”通知点击 */
+    private fun handleUiIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            IntentExtras.ACTION_SHORTCUT -> {
+                val shortcut = intent.getStringExtra(IntentExtras.EXTRA_SHORTCUT) ?: return
+                val type = when (shortcut) {
+                    "browse" -> UiCommand.BROWSE
+                    "recent" -> UiCommand.RECENT_RESULT
+                    "folder" -> UiCommand.OPEN_FOLDER
+                    else -> return
+                }
+                UiCommandBus.post(UiCommand(type))
+            }
+            IntentExtras.ACTION_OPEN_RESULT -> {
+                val tree = intent.getStringExtra(IntentExtras.EXTRA_RESULT_TREE) ?: return
+                val doc = intent.getStringExtra(IntentExtras.EXTRA_RESULT_DOC) ?: return
+                UiCommandBus.post(
+                    UiCommand(
+                        type = UiCommand.OPEN_RESULT,
+                        treeUri = tree,
+                        docId = doc,
+                        title = intent.getStringExtra(IntentExtras.EXTRA_RESULT_TITLE)
+                    )
+                )
+            }
+        }
     }
 
     private fun queryDisplayName(uri: Uri): String? {

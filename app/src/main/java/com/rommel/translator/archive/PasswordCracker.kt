@@ -17,6 +17,8 @@ import java.io.File
 object PasswordCracker {
 
     const val MAX_LENGTH = 10
+    /** 密码本里记住的密码允许更长（不强求是常见简单密码） */
+    const val MAX_PREFERRED_LENGTH = 64
 
     data class Options(
         /** 是否使用内置常见弱口令字典 */
@@ -26,7 +28,9 @@ object PasswordCracker {
         /** 纯小写字母穷举的最大位数（0 表示不穷举，内部上限 4 位） */
         val maxLowercase: Int = 2,
         /** 额外优先尝试的候选（例如用户自定义提示词），同样会做常见变形 */
-        val extra: List<String> = emptyList()
+        val extra: List<String> = emptyList(),
+        /** 最优先尝试的密码（如密码本里记住的常用密码），原样尝试、不做变形 */
+        val preferred: List<String> = emptyList()
     )
 
     data class Result(
@@ -103,6 +107,9 @@ object PasswordCracker {
     /** 生成候选密码序列（已去重，长度 1~10） */
     fun candidates(archiveName: String, options: Options = Options()): Sequence<String> = sequence {
         val seen = HashSet<String>()
+        for (c in options.preferred) {
+            if (c.isNotEmpty() && c.length <= MAX_PREFERRED_LENGTH && seen.add(c)) yield(c)
+        }
         for (c in dictionaryAndDeformed(archiveName, options)) {
             if (seen.add(c)) yield(c)
         }
@@ -126,7 +133,8 @@ object PasswordCracker {
 
     /** 粗略估计候选总数，用于进度百分比 */
     fun estimateTotal(archiveName: String, options: Options = Options()): Int {
-        var total = dictionaryAndDeformed(archiveName, options).size.toLong()
+        var total = options.preferred.count { it.isNotEmpty() && it.length <= MAX_PREFERRED_LENGTH }.toLong()
+        total += dictionaryAndDeformed(archiveName, options).size.toLong()
         val maxDigits = options.maxDigits.coerceIn(0, 6)
         for (len in 1..maxDigits) total += pow(10, len)
         val maxLower = options.maxLowercase.coerceIn(0, 4)

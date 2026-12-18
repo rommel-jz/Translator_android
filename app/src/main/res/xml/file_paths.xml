@@ -3,4 +3,5 @@
     <!-- 用于把缓存目录里的 APK 通过 FileProvider 交给系统安装器 -->
     <cache-path name="open_cache" path="open_tmp/" />
     <cache-path name="update_cache" path="update/" />
+    <cache-path name="share_cache" path="share_tmp/" />
 </paths>

@@ -1,0 +1,73 @@
+package com.rommel.translator.archive
+
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
+import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.util.zip.GZIPOutputStream
+
+class ArchivePreviewTest {
+
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    private fun makeZip(): File {
+        val file = folder.newFile("preview.zip")
+        ZipArchiveOutputStream(file).use { zos ->
+            zos.putArchiveEntry(ZipArchiveEntry("a.txt"))
+            zos.write(ByteArray(5))
+            zos.closeArchiveEntry()
+            zos.putArchiveEntry(ZipArchiveEntry("sub/"))
+            zos.closeArchiveEntry()
+            zos.putArchiveEntry(ZipArchiveEntry("sub/b.bin"))
+            zos.write(ByteArray(10))
+            zos.closeArchiveEntry()
+        }
+        return file
+    }
+
+    @Test
+    fun `ZIP 预览列出文件数量与解压后总大小`() {
+        val preview = ArchivePreviewer.list(makeZip(), ArchiveFormat.ZIP, "preview.zip", null)
+        assertEquals(2, preview.totalCount)
+        assertEquals(15L, preview.totalSize)
+        assertEquals(listOf("a.txt", "sub/b.bin"), preview.entries.map { it.name })
+        assertEquals(5L, preview.entries[0].size)
+        assertFalse(preview.truncated)
+    }
+
+    @Test
+    fun `预览条目数量受 limit 限制并标记截断`() {
+        val preview = ArchivePreviewer.list(makeZip(), ArchiveFormat.ZIP, "preview.zip", null, limit = 1)
+        assertEquals(2, preview.totalCount)
+        assertEquals(1, preview.entries.size)
+        assertTrue(preview.truncated)
+    }
+
+    @Test
+    fun `GBK 文件名在预览中显示正常`() {
+        val file = folder.newFile("gbk-preview.zip")
+        ZipArchiveOutputStream(file).use { zos ->
+            zos.setEncoding("GBK")
+            zos.putArchiveEntry(ZipArchiveEntry("中文目录/说明.txt"))
+            zos.write(ByteArray(3))
+            zos.closeArchiveEntry()
+        }
+        val preview = ArchivePreviewer.list(file, ArchiveFormat.ZIP, "gbk-preview.zip", null)
+        assertEquals(listOf("中文目录/说明.txt"), preview.entries.map { it.name })
+    }
+
+    @Test
+    fun `GZ 单文件压缩包预览返回一个条目且大小未知`() {
+        val file = folder.newFile("single.tar.gz")
+        GZIPOutputStream(file.outputStream()).use { it.write("hello".toByteArray()) }
+        val preview = ArchivePreviewer.list(file, ArchiveFormat.GZIP, "single.tar.gz", null)
+        assertEquals(1, preview.totalCount)
+        assertTrue(preview.hasUnknownSize)
+    }
+}

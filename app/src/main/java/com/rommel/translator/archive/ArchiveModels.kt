@@ -57,5 +57,8 @@ data class ExtractState(
     val outputTreeUri: Uri? = null,
     val outputUri: Uri? = null,
     /** 留空密码时自动尝试出的弱口令（仅本次任务显示） */
-    val foundPassword: String? = null
+    val foundPassword: String? = null,
+    /** 本次解压的压缩包名与源文件 URI（用于完成后删除压缩包等操作） */
+    val archiveName: String = "",
+    val sourceUris: List<Uri> = emptyList()
 )

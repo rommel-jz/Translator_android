@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <shortcut
+        android:shortcutId="browse_archives"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_browse_short"
+        android:shortcutLongLabel="@string/shortcut_browse_long">
+        <intent
+            android:action="com.rommel.translator.action.SHORTCUT"
+            android:targetPackage="com.rommel.translator"
+            android:targetClass="com.rommel.translator.MainActivity">
+            <extra
+                android:name="shortcut"
+                android:value="browse" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="recent_result"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_recent_short"
+        android:shortcutLongLabel="@string/shortcut_recent_long">
+        <intent
+            android:action="com.rommel.translator.action.SHORTCUT"
+            android:targetPackage="com.rommel.translator"
+            android:targetClass="com.rommel.translator.MainActivity">
+            <extra
+                android:name="shortcut"
+                android:value="recent" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="my_folder"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_folder_short"
+        android:shortcutLongLabel="@string/shortcut_folder_long">
+        <intent
+            android:action="com.rommel.translator.action.SHORTCUT"
+            android:targetPackage="com.rommel.translator"
+            android:targetClass="com.rommel.translator.MainActivity">
+            <extra
+                android:name="shortcut"
+                android:value="folder" />
+        </intent>
+    </shortcut>
+
+</shortcuts>

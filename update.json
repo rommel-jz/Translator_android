@@ -1,10 +1,10 @@
 {
-  "versionCode": 23,
-  "versionName": "0.16",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.16/Translator_android-v0.16-debug.apk",
+  "versionCode": 24,
+  "versionName": "0.17",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.17/Translator_android-v0.17-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.16/Translator_android-v0.16-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.16/Translator_android-v0.16-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.17/Translator_android-v0.17-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.17/Translator_android-v0.17-debug.apk"
   ],
-  "notes": "修复底部导航错位：点「设置」进入文件页、点「文件」进入设置页的问题；精简界面提示文案，改为一两句话"
+  "notes": "新增：桌面快捷方式（浏览压缩包/最近解压结果/我的文件夹）、密码本自动记住并优先尝试、解压前内容预览、GBK/Shift_JIS 文件名修复、解压完成卡片（打开/分享/删除压缩包）与通知点击直达结果、最近解压列表、文件浏览器长按解压/分享"
 }

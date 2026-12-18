@@ -144,7 +144,7 @@
 
 - [ ] **M1 可行性验证**：拿到 MTool 导出样例，完成读取并原样导出，确认字段结构与编码；同时验证 7-Zip 原生二进制在手机上的解压（zip/rar/7z/分卷/加密）
 - [ ] **M2 最小可用**：选择文件 → DeepSeek 翻译 → 导出 MTool 可导入的中文文件
-- [x] **M3 解压功能（已实现并在真机验证解压成功，当前 v0.16）**：多格式解压、分卷识别、密码输入、后台解压通知与进度、可调整大小的悬浮窗进度、暂停/继续解压、默认文件夹、内置文件浏览器与基础文件管理
+- [x] **M3 解压功能（已实现并在真机验证解压成功，当前 v0.17）**：多格式解压、分卷识别、密码输入、后台解压通知与进度、可调整大小的悬浮窗进度、暂停/继续解压、默认文件夹、内置文件浏览器与基础文件管理
 - [x] **M3.6 自动更新（v0.8）**：启动时自动检查 `update.json`，发现新版本自动下载（GitHub 直连 + 国内镜像回退）并调起系统安装器
 - [ ] **M3.5 解压增强（持续）**：RAR5/特殊压缩包适配、文件名编码（GBK）处理、弱口令字典（已实现基础版）
 - [ ] **M4 体验完善**：翻译分批并发、失败重试、断点续译、缓存、术语表、占位符保护；解压弱口令字典扩展/编码处理
@@ -167,11 +167,17 @@
 - 密码尝试仅限自有/授权文件，不得用于未授权访问
 - 汉化仅限个人自用，涉及版权的内容不得分发、传播
 
-## 七、当前实现进度（v0.16 第一阶段：解压、文件管理、默认文件夹与自动更新）
+## 七、当前实现进度（v0.17 第一阶段：解压、文件管理、默认文件夹与自动更新）
 
 ### 已实现功能
 
 - **应用名称与外观**：显示名「译盒」；紫蓝渐变应用图标（v0.12 起改为各分辨率 PNG，避免部分 ROM 无法渲染自适应图标而显示系统默认机器人图标）；渐变标题栏 + 卡片式 Compose 界面，支持浅色/深色模式
+- **桌面快捷方式**（v0.17 起）：长按桌面图标可直达「浏览压缩包 / 最近解压结果 / 我的文件夹」
+- **密码本**（v0.17 起）：解压成功的密码按压缩包基础名记住，下次选中同名压缩包自动填入；自动尝试密码时优先尝试已记住的常用密码；设置页显示已记住的密码，可单条删除或清空
+- **解压完成快捷操作**（v0.17 起）：完成通知可点击直达结果文件夹；完成卡片提供「打开解压结果 / 分享结果（打包为 ZIP 分享）/ 删除压缩包（二次确认）」；首页显示「最近解压」列表（最多 5 条）
+- **解压前预览**（v0.17 起）：解压设置中点击「预览压缩包内容」，列出文件数量、解压后总大小与文件清单；解压后超过 2 GB 会提示确认空间
+- **文件名编码修复**（v0.17 起）：自动检测老 ZIP 的 GBK / Shift_JIS / Big5 文件名编码并正确显示和解压（RAR / 7Z 暂未处理）
+- **文件浏览器直接解压/分享**（v0.17 起）：长按压缩包或点「⋯」菜单可直接「解压」或「分享」
 - **三页分层导航**（v0.15 起，v0.16 修复）：底部导航分为「首页 / 文件 / 设置」，首页只保留核心解压功能，界面更简洁
   - v0.16 修复底部导航页索引与按钮顺序错位（此前点「设置」进入文件页、点「文件」进入设置页），并精简各卡片提示文案为一两句话
   - **首页**：当前文件夹简要卡片（浏览 / 更换按钮）、收到文件卡片、压缩包列表、解压设置与进度卡片；顶部提供「刷新」按钮
@@ -182,7 +188,7 @@
   - ZIP 分卷按 zip4j 约定命名（`base.z01…base.zip`）后由 zip4j 跨卷解压
   - RAR 分卷保留为独立分卷文件，由 junrar 按卷顺序读取
   - 其他格式分卷（7z.001 等）按顺序合并为单个临时文件
-- **本地 JVM 单元测试**：共 36 个 JUnit 4 用例，不需要模拟器或真机，覆盖格式嗅探、分卷分组排序、ZIP（含 AES/ZipCrypto 加密与分卷）、7Z、TAR、GZ/BZ2/XZ、RAR4/RAR5（含加密与分卷）、伪装包、Zip Slip 防护，以及简单密码尝试（候选生成、AES/ZipCrypto ZIP、RAR4/RAR5、未加密跳过）
+- **本地 JVM 单元测试**：共 45 个 JUnit 4 用例，不需要模拟器或真机，覆盖格式嗅探、分卷分组排序、ZIP（含 AES/ZipCrypto 加密与分卷）、7Z、TAR、GZ/BZ2/XZ、RAR4/RAR5（含加密与分卷）、伪装包、Zip Slip 防护，以及简单密码尝试（候选生成、AES/ZipCrypto ZIP、RAR4/RAR5、未加密跳过）
   - 测试样本放在 `app/src/test/resources/samples/rar/`（RAR4/RAR5 普通、加密与分卷小型样本，来自 junrar 仓库测试资源）；其余样本在运行时用 zip4j / Commons Compress 生成到 `TemporaryFolder`，不写入仓库
 - **加密压缩包**：界面输入密码，密码错误给出提示
 - **自动尝试简单密码**（新增）：密码留空直接开始解压时，若压缩包已加密，会先尝试常见弱口令，找到后自动继续解压并在进度卡片显示识别出的密码；找不到则提示手动输入
@@ -249,10 +255,12 @@
 ### 真机验证情况
 
 - 已在真机安装测试：压缩包解压成功；针对伪装包（MP4 后拼接 ZIP）已定位原因并在 v0.6 修复（待真机复测）
+- 已在 Android 14 x86_64 模拟器（API 34）上实测：三页导航与文件夹选择、首页压缩包列表、解压前预览、ZIP 解压输出、加密 RAR 手动输入密码并写入密码本、另一个加密包留空密码自动用密码本优先解开、解压完成卡片（打开结果 / 分享结果 / 删除压缩包）、完成通知点击直达结果、最近解压列表、文件浏览器长按解压/分享、桌面快捷方式注册与「最近解压结果」跳转
 - 其余格式（RAR / 7Z / 分卷 / 加密包）已在代码中支持，并已通过本地 JVM 单元测试验证；尚未逐一真机实测
 - 自动尝试简单密码功能已通过本地 JVM 单元测试（候选生成、AES/ZipCrypto ZIP、RAR4/RAR5 加密包），尚未真机实测
 - 外部打开/分享入口增强（`*/*` MIME、多文件分卷聚合、保存到文件夹、收到后自动解压）已通过编译与本地 JVM 单元测试，尚未真机实测
-- v0.15 首页 / 文件 / 设置三页导航重构已通过编译与本地 JVM 单元测试；v0.16 修复页签错位并精简文案，已在真机界面截图中确认错位问题，修复后待真机复测
+- v0.15 首页 / 文件 / 设置三页导航重构已通过编译与本地 JVM 单元测试；v0.16 修复页签错位并精简文案，已在真机界面截图中确认错位问题，修复后在模拟器复测通过
+- v0.17 新功能已通过 45 个本地 JVM 单元测试，并在 Android 14 模拟器上完成上述实测；桌面快捷方式的长按菜单展示依赖启动器，模拟器只验证了快捷方式注册与 Intent 跳转
 - 本次单元测试发现并修复的问题：
   - 7Z / XZ 补上 `org.tukaani:xz:1.10` 依赖（此前解压 7Z 会因缺少类而失败）
   - junrar 从 7.5.5 升级到 8.1.2，支持 RAR5（含加密）
@@ -276,6 +284,12 @@
 | `.../prefs/FolderPrefs.kt` | 默认文件夹、上次文件夹、收藏文件夹存储 |
 | `.../prefs/PendingExtractStore.kt` | 未完成解压任务持久化与断点恢复 |
 | `.../IncomingFileBus.kt` | 外部打开/分享文件的接收 |
+| `.../UiCommandBus.kt` | 桌面快捷方式、完成通知点击等界面指令 |
+| `.../prefs/PasswordVault.kt` | 密码本：记住解压成功的密码与常用密码 |
+| `.../prefs/RecentExtractStore.kt` | 最近解压结果记录 |
+| `.../archive/ZipNameEncoding.kt` | 老 ZIP 文件名编码（GBK/Shift_JIS/Big5）检测 |
+| `.../archive/ArchivePreview.kt` | 解压前预览（各格式条目列表） |
+| `res/xml/shortcuts.xml` | 静态桌面快捷方式定义 |
 | `.../MainActivity.kt` | 处理 ACTION_VIEW / ACTION_SEND 入口 |
 | `.../service/ExtractService.kt` | 前台服务、通知、悬浮窗进度、断点任务 |
 | `.../update/UpdateManager.kt` | 检查更新、镜像下载、调起安装 |
@@ -283,7 +297,7 @@
 | `res/drawable/ic_launcher_*.xml`、`res/mipmap-anydpi-v26/` | 应用图标 |
 | `res/drawable-*dpi/ic_stat_extract.png` | 通知栏小图标（各分辨率 PNG） |
 | `res/mipmap-*dpi/ic_launcher*.png` | 桌面/通知应用图标（各分辨率 PNG） |
-| `app/src/test/java/com/rommel/translator/archive/` | 本地 JVM 单元测试（`ArchiveExtractorTest`、`ArchivePreparerSniffTest`、`VolumeResolverTest`、`PasswordCrackerTest`）与样本生成工具 `ArchiveFixtures` |
+| `app/src/test/java/com/rommel/translator/archive/` | 本地 JVM 单元测试（`ArchiveExtractorTest`、`ArchivePreparerSniffTest`、`VolumeResolverTest`、`PasswordCrackerTest`、`ZipNameEncodingTest`、`ArchivePreviewTest`）与样本生成工具 `ArchiveFixtures` |
 | `app/src/test/resources/samples/rar/` | RAR4/RAR5 普通、加密与分卷测试样本 |
 
 ### 已知限制（后续迭代处理）
@@ -311,6 +325,11 @@
 - 更新安装必须使用与当前安装包相同的签名，否则系统会拒绝覆盖安装（本项目使用本机 debug 签名，换电脑编译需要使用同一签名或正式 keystore）
 - 国内镜像（ghproxy/jsDelivr 等）属于第三方服务，可用性不保证
 - 仅输出 debug 签名 APK，未配置正式签名
+- 密码本以明文保存在应用私有 SharedPreferences（其他应用无法读取，但手机已 root 时可见）
+- 文件名编码修复目前只覆盖 ZIP（GBK / Shift_JIS / Big5）；RAR / 7Z 的非 Unicode 文件名暂未转码
+- 「分享结果」会把解压结果打包成 ZIP 放到应用缓存目录（`share_tmp`），结果很大时需要一定时间和临时空间
+- 「删除压缩包」只能删除通过授权文件夹选择的源文件（或可写的来源 URI），来自某些第三方应用的内容 URI 可能无权删除
+- 桌面快捷方式需要桌面启动器支持（Android 8.0+ 原生支持静态快捷方式；部分定制桌面可能显示位置不同）
 
 ## 八、构建与安装
 
@@ -338,6 +357,23 @@ ANDROID_HOME="C:/Users/jzy/dev-env/android-sdk" \
 ```
 
 测试报告位于 `app/build/reports/tests/testDebugUnitTest/index.html`。
+
+### 在电脑模拟器上运行（不需要真机）
+
+本机已安装 Android 14 x86_64 模拟器与虚拟设备 `yibox34`（位于 `C:\Users\jzy\dev-env\android-home\avd`），可用以下命令启动并安装最新 APK：
+
+```bash
+export ANDROID_HOME="C:/Users/jzy/dev-env/android-sdk"
+export ANDROID_USER_HOME="C:/Users/jzy/dev-env/android-home"
+export ANDROID_AVD_HOME="C:/Users/jzy/dev-env/android-home/avd"
+"C:/Users/jzy/dev-env/android-sdk/emulator/emulator.exe" -avd yibox34 -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect
+
+# 另开终端安装并启动
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb shell am start -n com.rommel.translator/.MainActivity
+```
+
+模拟器桌面看到「译盒」图标即可点击使用；也可用 `adb exec-out screencap -p > shot.png` 截图，`adb shell input tap x y` 模拟点击。
 
 生成的调试包位于：
 

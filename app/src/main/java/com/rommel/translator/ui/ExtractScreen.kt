@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -45,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -68,13 +70,20 @@ import com.rommel.translator.AppEvents
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.IncomingBatch
 import com.rommel.translator.IncomingFileBus
+import com.rommel.translator.UiCommand
+import com.rommel.translator.UiCommandBus
 import com.rommel.translator.archive.ArchiveFile
+import com.rommel.translator.archive.ArchivePreview
+import com.rommel.translator.archive.ArchivePreviewLoader
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.SafFileRepository
 import com.rommel.translator.archive.VolumeResolver
 import com.rommel.translator.prefs.FolderPrefs
+import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
+import com.rommel.translator.prefs.RecentExtract
+import com.rommel.translator.prefs.RecentExtractStore
 import com.rommel.translator.service.ExtractService
 import com.rommel.translator.update.UpdateInfo
 import com.rommel.translator.update.UpdateManager
@@ -101,6 +110,7 @@ fun ExtractScreen() {
     val status by ExtractStatus.state.collectAsState()
     val incomingFile by IncomingFileBus.incoming.collectAsState()
     val resumeTick by AppEvents.resumeTick.collectAsState()
+    val uiCommand by UiCommandBus.command.collectAsState()
 
     var treeUriString by rememberSaveable {
         mutableStateOf(FolderPrefs.defaultFolder(context) ?: FolderPrefs.lastFolder(context))
@@ -131,6 +141,13 @@ fun ExtractScreen() {
         )
     }
     var savingIncoming by remember { mutableStateOf(false) }
+    var previewLoading by remember { mutableStateOf(false) }
+    var previewInfo by remember { mutableStateOf<ArchivePreview?>(null) }
+    var previewArchiveName by remember { mutableStateOf("") }
+    var deleteConfirm by remember { mutableStateOf(false) }
+    var sharingResult by remember { mutableStateOf(false) }
+    var recentList by remember { mutableStateOf(RecentExtractStore.list(context)) }
+    var vaultEntries by remember { mutableStateOf(PasswordVault.entries(context)) }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var updateChecking by remember { mutableStateOf(false) }
@@ -347,6 +364,44 @@ fun ExtractScreen() {
         }
     }
 
+    // 处理通知点击、桌面快捷方式等界面指令
+    LaunchedEffect(uiCommand) {
+        val cmd = uiCommand ?: return@LaunchedEffect
+        when (cmd.type) {
+            UiCommand.BROWSE, UiCommand.OPEN_FOLDER -> {
+                browserTarget = null
+                selectedTab = TAB_FILES
+            }
+            UiCommand.RECENT_RESULT -> {
+                val latest = RecentExtractStore.latest(context)
+                if (latest != null) {
+                    browserTarget = BrowserTarget(
+                        Uri.parse(latest.outputTreeUri), latest.outputDocId, latest.outputTitle
+                    )
+                    selectedTab = TAB_FILES
+                } else {
+                    selectedTab = TAB_HOME
+                    message = "暂无最近解压记录"
+                }
+            }
+            UiCommand.OPEN_RESULT -> {
+                val tree = cmd.treeUri
+                val doc = cmd.docId
+                if (tree != null && doc != null) {
+                    browserTarget = BrowserTarget(Uri.parse(tree), doc, cmd.title ?: "解压结果")
+                    selectedTab = TAB_FILES
+                }
+            }
+        }
+        UiCommandBus.clear()
+    }
+
+    // 解压完成/回到前台时刷新“最近解压”和密码本
+    LaunchedEffect(status.done, status.error, resumeTick, refreshKey) {
+        recentList = RecentExtractStore.list(context)
+        vaultEntries = PasswordVault.entries(context)
+    }
+
     // 文件页：来自“查看解压结果/浏览”的目标，或直接用当前文件夹作为根目录
     val filesTarget: BrowserTarget? = when {
         browserTarget != null -> browserTarget
@@ -363,16 +418,18 @@ fun ExtractScreen() {
     if (filesTarget != null) {
         Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
-                FileBrowserScreen(
-                    treeUri = filesTarget.treeUri,
-                    startDocId = filesTarget.docId,
-                    startTitle = filesTarget.title,
-                    onExit = {
-                        browserTarget = null
-                        if (selectedTab == TAB_FILES) selectedTab = TAB_HOME
-                        refreshKey++
-                    }
-                )
+                key(filesTarget.treeUri, filesTarget.docId) {
+                    FileBrowserScreen(
+                        treeUri = filesTarget.treeUri,
+                        startDocId = filesTarget.docId,
+                        startTitle = filesTarget.title,
+                        onExit = {
+                            browserTarget = null
+                            if (selectedTab == TAB_FILES) selectedTab = TAB_HOME
+                            refreshKey++
+                        }
+                    )
+                }
             }
             BottomNav(
                 current = TAB_FILES,
@@ -646,6 +703,66 @@ fun ExtractScreen() {
                                     }) {
                                         Text("移除")
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 密码本
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "密码本",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (vaultEntries.isNotEmpty()) {
+                                TextButton(onClick = {
+                                    PasswordVault.clear(context)
+                                    vaultEntries = emptyList()
+                                    message = "已清空密码本"
+                                }) { Text("清空") }
+                            }
+                        }
+                        if (vaultEntries.isEmpty()) {
+                            Text(
+                                "解压成功的密码会自动记住，下次自动填入",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            vaultEntries.forEach { entry ->
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            entry.archiveKey,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            entry.password,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    TextButton(onClick = {
+                                        PasswordVault.remove(context, entry.archiveKey)
+                                        vaultEntries = PasswordVault.entries(context)
+                                    }) { Text("删除") }
                                 }
                             }
                         }
@@ -1152,7 +1269,7 @@ fun ExtractScreen() {
                             .fillMaxWidth()
                             .clickable(enabled = !status.running) {
                                 selected = archive
-                                password = ""
+                                password = PasswordVault.passwordFor(context, archive.name) ?: ""
                             },
                         shape = RoundedCornerShape(16.dp),
                         colors = CardDefaults.cardColors(
@@ -1285,6 +1402,34 @@ fun ExtractScreen() {
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                            OutlinedButton(
+                                onClick = {
+                                    if (previewLoading) return@OutlinedButton
+                                    previewLoading = true
+                                    message = null
+                                    val pwd = password.takeIf { it.isNotEmpty() }
+                                    val targetArchive = archive
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                ArchivePreviewLoader.load(context, targetArchive, pwd, 200)
+                                            }
+                                        }
+                                        previewLoading = false
+                                        res.onSuccess {
+                                            previewArchiveName = targetArchive.name
+                                            previewInfo = it
+                                        }.onFailure { e ->
+                                            message = "预览失败：${e.message ?: e.javaClass.simpleName}"
+                                        }
+                                    }
+                                },
+                                enabled = !previewLoading && !status.running,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth().height(44.dp)
+                            ) {
+                                Text(if (previewLoading) "正在读取内容…" else "预览压缩包内容")
+                            }
                             OutlinedTextField(
                                 value = password,
                                 onValueChange = { password = it },
@@ -1304,11 +1449,13 @@ fun ExtractScreen() {
                                     val s = outputTree ?: return@Button
                                     ensureNotifPermission()
                                     ExtractStatus.reset()
+                                    val pwd = password.takeIf { it.isNotEmpty() }
+                                    if (pwd != null) PasswordVault.save(context, archive.name, pwd)
                                     val request = ExtractRequest(
                                         archiveName = archive.name,
                                         format = archive.format,
                                         volumeUris = archive.volumes.map { it.uri },
-                                        password = password.takeIf { it.isNotEmpty() },
+                                        password = pwd,
                                         outputTreeUri = Uri.parse(s),
                                         outputFolderName = outFolder
                                     )
@@ -1411,11 +1558,56 @@ fun ExtractScreen() {
                                                 docId = outDocId,
                                                 title = status.outputFolderName.ifBlank { "解压结果" }
                                             )
+                                            selectedTab = TAB_FILES
                                         },
                                         shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier.fillMaxWidth().height(46.dp)
                                     ) {
-                                        Text("查看解压结果", fontWeight = FontWeight.SemiBold)
+                                        Text("打开解压结果", fontWeight = FontWeight.SemiBold)
+                                    }
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                if (sharingResult) return@OutlinedButton
+                                                sharingResult = true
+                                                val treeStr = parentTree
+                                                scope.launch {
+                                                    val res = withContext(Dispatchers.IO) {
+                                                        runCatching {
+                                                            zipSafFolderToCache(
+                                                                context, treeStr, outDocId,
+                                                                status.outputFolderName.ifBlank { "解压结果" }
+                                                            )
+                                                        }
+                                                    }
+                                                    sharingResult = false
+                                                    res.onSuccess { file ->
+                                                        if (!shareExtractedResult(context, file)) {
+                                                            message = "无法调起分享"
+                                                        }
+                                                    }.onFailure { e ->
+                                                        message = "打包分享失败：${e.message ?: e.javaClass.simpleName}"
+                                                    }
+                                                }
+                                            },
+                                            enabled = !sharingResult,
+                                            shape = RoundedCornerShape(14.dp),
+                                            modifier = Modifier.weight(1f).height(42.dp)
+                                        ) {
+                                            Text(if (sharingResult) "打包中…" else "分享结果")
+                                        }
+                                        if (status.sourceUris.isNotEmpty()) {
+                                            OutlinedButton(
+                                                onClick = { deleteConfirm = true },
+                                                shape = RoundedCornerShape(14.dp),
+                                                modifier = Modifier.weight(1f).height(42.dp)
+                                            ) {
+                                                Text("删除压缩包")
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1443,6 +1635,68 @@ fun ExtractScreen() {
                         }
                     }
                 }
+
+                // 最近解压记录
+                if (recentList.isNotEmpty()) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                "最近解压",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            recentList.take(5).forEach { item: RecentExtract ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            browserTarget = BrowserTarget(
+                                                Uri.parse(item.outputTreeUri),
+                                                item.outputDocId,
+                                                item.outputTitle
+                                            )
+                                            selectedTab = TAB_FILES
+                                        }
+                                        .padding(vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            item.outputTitle,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (item.archiveName.isNotBlank() && item.archiveName != item.outputTitle) {
+                                            Text(
+                                                "来自 ${item.archiveName}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        "查看",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Spacer(Modifier.height(8.dp))
         }
@@ -1454,6 +1708,109 @@ fun ExtractScreen() {
             }
         )
     }
+
+    previewInfo?.let { info ->
+        PreviewDialog(
+            name = previewArchiveName,
+            info = info,
+            onClose = { previewInfo = null }
+        )
+    }
+
+    if (deleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { deleteConfirm = false },
+            title = { Text("删除压缩包") },
+            text = { Text("解压已完成，删除原压缩包「${status.archiveName}」吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteConfirm = false
+                    val uris = status.sourceUris
+                    scope.launch {
+                        val failed = withContext(Dispatchers.IO) {
+                            uris.count { uri ->
+                                runCatching {
+                                    val doc = DocumentFile.fromSingleUri(context, uri)
+                                    doc?.delete() == true || context.contentResolver.delete(uri, null, null) > 0
+                                }.getOrDefault(false).not()
+                            }
+                        }
+                        refreshKey++
+                        message = if (failed == 0) "已删除压缩包" else "有 $failed 个文件未能删除"
+                    }
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun PreviewDialog(
+    name: String,
+    info: ArchivePreview,
+    onClose: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = {
+            Text(
+                "预览：$name",
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    "共 ${info.totalCount} 个文件，解压后约 ${formatSize(info.totalSize)}" +
+                        if (info.hasUnknownSize) "（部分大小未知）" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (info.totalSize > 2L * 1024 * 1024 * 1024) {
+                    Text(
+                        "解压后非常大，请确认手机剩余空间充足",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                info.entries.forEach { e ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            e.name,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (e.size >= 0) formatSize(e.size) else "未知",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (info.truncated) {
+                    Text(
+                        "……仅显示前 ${info.entries.size} 个",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onClose) { Text("关闭") }
+        }
+    )
 }
 
 @Composable
@@ -1491,6 +1848,54 @@ private fun BottomNav(current: Int, onSelect: (Int) -> Unit) {
         }
     }
 }
+
+/** 把 SAF 输出文件夹打包成缓存里的 ZIP，用于「分享结果」 */
+private fun zipSafFolderToCache(
+    context: Context,
+    treeUri: Uri,
+    docId: String,
+    folderTitle: String
+): File {
+    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+    val treeDoc = DocumentFile.fromTreeUri(context, treeUri)
+        ?: throw IllegalStateException("无法读取解压结果")
+    val rootDoc = treeDoc.listFiles().firstOrNull { it.uri == docUri }
+        ?: treeDoc.listFiles().firstOrNull { it.name == folderTitle }
+        ?: throw IllegalStateException("找不到解压结果文件夹")
+    val safeName = folderTitle.replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { "解压结果" }
+    val outDir = File(context.cacheDir, "share_tmp").apply { deleteRecursively(); mkdirs() }
+    val outFile = File(outDir, "$safeName.zip")
+    ZipOutputStream(outFile.outputStream().buffered()).use { zos ->
+        fun walk(doc: DocumentFile, prefix: String) {
+            doc.listFiles().forEach { child ->
+                val name = child.name ?: return@forEach
+                val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                if (child.isDirectory) {
+                    walk(child, rel)
+                } else {
+                    zos.putNextEntry(ZipEntry(rel))
+                    context.contentResolver.openInputStream(child.uri)?.use { it.copyTo(zos) }
+                    zos.closeEntry()
+                }
+            }
+        }
+        walk(rootDoc, "")
+    }
+    return outFile
+}
+
+/** 把打包好的结果 ZIP 通过系统分享出去 */
+private fun shareExtractedResult(context: Context, file: File): Boolean = runCatching {
+    val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "application/zip"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = android.content.ClipData.newRawUri(file.name, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(send, "分享解压结果"))
+    true
+}.getOrDefault(false)
 
 private fun openBatterySettings(context: Context) {
     val pkgUri = Uri.parse("package:${context.packageName}")
