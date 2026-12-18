@@ -102,4 +102,18 @@ class ArchivePreviewTest {
         assertEquals(listOf("game/script.txt"), preview.entries.map { it.name })
         assertEquals(5L, preview.totalSize)
     }
+
+    @Test
+    fun `图片前缀加 ZIP64 XZ 伪装包可正常预览`() {
+        val dir = folder.newFolder("zip64-xz-preview")
+        val prefix = ByteArray(4096) { (it * 3 % 251).toByte() }
+        prefix[0] = 0xFF.toByte()
+        prefix[1] = 0xD8.toByte()
+        val disguised = File(dir, "AZ.7z")
+        ArchiveFixtures.writeXzZip64Prefixed(disguised, prefix, "说明.txt", "a".repeat(1234).toByteArray())
+
+        val preview = ArchivePreviewer.list(disguised, ArchiveFormat.SEVEN_Z, "AZ.7z", null)
+        assertEquals(listOf("说明.txt"), preview.entries.map { it.name })
+        assertEquals(1234L, preview.totalSize)
+    }
 }

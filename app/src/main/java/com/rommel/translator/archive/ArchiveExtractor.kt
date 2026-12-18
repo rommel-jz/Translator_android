@@ -12,10 +12,12 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
 import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZipFile
 import org.apache.commons.compress.compressors.CompressorStreamFactory
+import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import kotlinx.coroutines.CancellationException
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import java.io.RandomAccessFile
 
 /**
@@ -208,14 +210,19 @@ object ArchiveExtractor {
                 val cdSize: Long
                 val cdOffset: Long
                 val cdActual: Long
-                if (eocd.cdSize == 0xFFFFFFFFL || eocd.cdOffset == 0xFFFFFFFFL) {
-                    // ZIP64：EOCD 前面依次是 zip64 EOCD locator 与 zip64 EOCD record
-                    val locatorAbs = eocd.eocdAbs - 20
-                    if (locatorAbs < 0) return null
-                    val locator = ByteArray(20)
+                // ZIP64 locator 紧邻普通 EOCD；有些工具即便普通 EOCD 字段没填 0xFFFFFFFF，
+                // 也会带 zip64 EOCD record + locator（中央目录与 EOCD 之间多出 76 字节），
+                // 必须按 zip64 record 计算中央目录实际结束位置
+                val locatorAbs = eocd.eocdAbs - 20
+                val hasZip64Locator = locatorAbs >= 0 && run {
+                    val loc = ByteArray(20)
                     raf.seek(locatorAbs)
-                    raf.readFully(locator)
-                    if (!hasSig(locator, 0, 0x50, 0x4B, 0x06, 0x07)) return null
+                    raf.readFully(loc)
+                    hasSig(loc, 0, 0x50, 0x4B, 0x06, 0x07)
+                }
+                val sentinel64 = eocd.cdSize == 0xFFFFFFFFL || eocd.cdOffset == 0xFFFFFFFFL
+                if (sentinel64 || hasZip64Locator) {
+                    if (!hasZip64Locator) return null
                     val searchLen = minOf(locatorAbs, 64L * 1024).toInt()
                     val before = ByteArray(searchLen)
                     raf.seek(locatorAbs - searchLen)
@@ -353,7 +360,9 @@ object ArchiveExtractor {
         return parts.joinToString("，")
     }
 
-    /** 用 Commons Compress 按中央目录随机读取（对 zip64 / 偏移异常兼容性更好，不支持加密） */
+    private const val ZIP_METHOD_XZ = 95
+
+    /** 用 Commons Compress 按中央目录随机读取（对 zip64 / 偏移异常兼容性更好，不支持加密；额外支持 XZ 压缩方法 95） */
     private fun extractZipByCommonsZipFile(
         archive: File,
         destDir: File,
@@ -362,7 +371,18 @@ object ArchiveExtractor {
     ) {
         CommonsZipFile(archive, charset?.name() ?: "UTF-8").use { zf ->
             val entries = zf.entries.toList()
-            val total = entries.size.coerceAtLeast(1)
+            val files = entries.filter { !it.isDirectory }
+            val totalBytes = files.sumOf { if (it.size > 0) it.size else 0L }
+            val totalCount = entries.size.coerceAtLeast(1)
+            var doneBytes = 0L
+            var lastPercent = -1
+            fun report(percent: Int, name: String) {
+                val p = percent.coerceIn(0, 99)
+                if (p != lastPercent) {
+                    lastPercent = p
+                    onProgress(p, name)
+                }
+            }
             entries.forEachIndexed { i, entry ->
                 val target = safeResolve(destDir, entry.name)
                 if (target != null) {
@@ -370,13 +390,38 @@ object ArchiveExtractor {
                         target.mkdirs()
                     } else {
                         target.parentFile?.mkdirs()
-                        zf.getInputStream(entry).use { ins ->
-                            target.outputStream().buffered().use { out -> ins.copyTo(out) }
+                        val encrypted = runCatching {
+                            entry.generalPurposeBit?.usesEncryption() == true
+                        }.getOrDefault(false)
+                        val input: InputStream = if (!encrypted && entry.method == ZIP_METHOD_XZ) {
+                            // ZIP 方法 95（XZ）：Commons Compress 不提供解压器，用 raw 流套 XZ 解压
+                            val raw = zf.getRawInputStream(entry)
+                                ?: throw IllegalStateException("无法读取压缩条目：${entry.name}")
+                            XZCompressorInputStream(BufferedInputStream(raw))
+                        } else {
+                            zf.getInputStream(entry)
+                        }
+                        input.use { ins ->
+                            target.outputStream().buffered().use { out ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val n = ins.read(buf)
+                                    if (n < 0) break
+                                    out.write(buf, 0, n)
+                                    doneBytes += n
+                                    if (totalBytes > 0) {
+                                        report((doneBytes * 100 / totalBytes).toInt(), entry.name)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                onProgress((i + 1) * 100 / total, entry.name)
+                if (totalBytes <= 0) {
+                    report((i + 1) * 100 / totalCount, entry.name)
+                }
             }
+            onProgress(100, "")
         }
     }
 

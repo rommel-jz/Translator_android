@@ -9,8 +9,10 @@ import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.compressors.CompressorStreamFactory
+import org.apache.commons.compress.compressors.xz.XZCompressorOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -172,6 +174,61 @@ object ArchiveFixtures {
         file.outputStream().buffered().use { out ->
             out.write(prefix)
             content.inputStream().use { it.copyTo(out) }
+        }
+    }
+
+    /**
+     * 生成“前缀数据 + ZIP64（XZ 压缩方法 95）”伪装包，
+     * 普通 EOCD 的 32 位字段不是 0xFFFFFFFF 哨兵值（与真实样本 AZ.7z 的结构一致）。
+     */
+    fun writeXzZip64Prefixed(file: File, prefix: ByteArray, entryName: String, data: ByteArray) {
+        val compressed = ByteArrayOutputStream().also { bos ->
+            XZCompressorOutputStream(bos).use { it.write(data) }
+        }.toByteArray()
+        val nameBytes = entryName.toByteArray(Charsets.UTF_8)
+        val crc = CRC32().apply { update(data) }.value
+        val flags = 0x0800 // UTF-8 文件名
+        fun u16(v: Int) = byteArrayOf(
+            (v and 0xFF).toByte(), ((v ushr 8) and 0xFF).toByte()
+        )
+        fun u32(v: Long) = byteArrayOf(
+            (v and 0xFF).toByte(), ((v ushr 8) and 0xFF).toByte(),
+            ((v ushr 16) and 0xFF).toByte(), ((v ushr 24) and 0xFF).toByte()
+        )
+        fun u64(v: Long) = ByteArray(8) { i -> ((v ushr (8 * i)) and 0xFF).toByte() }
+
+        val zip = ByteArrayOutputStream()
+        // 本地文件头（方法 95 = XZ）
+        zip.write(u32(0x04034b50L)); zip.write(u16(45)); zip.write(u16(flags)); zip.write(u16(95))
+        zip.write(u16(0)); zip.write(u16(0)); zip.write(u32(crc))
+        zip.write(u32(compressed.size.toLong())); zip.write(u32(data.size.toLong()))
+        zip.write(u16(nameBytes.size)); zip.write(u16(0))
+        zip.write(nameBytes); zip.write(compressed)
+        val cdOffset = zip.size().toLong()
+        // 中央目录
+        zip.write(u32(0x02014b50L)); zip.write(u16(45)); zip.write(u16(45)); zip.write(u16(flags))
+        zip.write(u16(95)); zip.write(u16(0)); zip.write(u16(0)); zip.write(u32(crc))
+        zip.write(u32(compressed.size.toLong())); zip.write(u32(data.size.toLong()))
+        zip.write(u16(nameBytes.size)); zip.write(u16(0)); zip.write(u16(0))
+        zip.write(u16(0)); zip.write(u16(0)); zip.write(u32(0)); zip.write(u32(0))
+        zip.write(nameBytes)
+        val cdSize = zip.size().toLong() - cdOffset
+        // ZIP64 EOCD record（56 字节）
+        val z64EocdOffset = zip.size().toLong()
+        zip.write(u32(0x06064b50L)); zip.write(u64(44)); zip.write(u16(45)); zip.write(u16(45))
+        zip.write(u32(0)); zip.write(u32(0)); zip.write(u64(1)); zip.write(u64(1))
+        zip.write(u64(cdSize)); zip.write(u64(cdOffset))
+        // ZIP64 EOCD locator（20 字节）
+        zip.write(u32(0x07064b50L)); zip.write(u32(0)); zip.write(u64(z64EocdOffset)); zip.write(u32(1))
+        // 普通 EOCD：字段不使用 0xFFFFFFFF 哨兵
+        zip.write(u32(0x06054b50L)); zip.write(u16(0)); zip.write(u16(0))
+        zip.write(u16(1)); zip.write(u16(1)); zip.write(u32(cdSize))
+        zip.write(u32(cdOffset)); zip.write(u16(0))
+
+        file.parentFile?.mkdirs()
+        file.outputStream().buffered().use { out ->
+            out.write(prefix)
+            out.write(zip.toByteArray())
         }
     }
 

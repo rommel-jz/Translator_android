@@ -1,10 +1,10 @@
 {
-  "versionCode": 26,
-  "versionName": "0.18.1",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.18.1/Translator_android-v0.18.1-debug.apk",
+  "versionCode": 27,
+  "versionName": "0.18.2",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.18.2/Translator_android-v0.18.2-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.1/Translator_android-v0.18.1-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.1/Translator_android-v0.18.1-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.2/Translator_android-v0.18.2-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.2/Translator_android-v0.18.2-debug.apk"
   ],
-  "notes": "修复签名不一致导致无法覆盖安装的问题（恢复与 v0.17 相同的固定签名密钥，v0.17 可直接覆盖安装）；包含 v0.18 全部改动：前置数据/伪装 ZIP 预览与伪装 7z 解压修复、空密码只尝试密码本密码、文件浏览器内直接解压并显示进度与结果"
+  "notes": "修复「图片 + ZIP64 + XZ 压缩」伪装包无法解压的问题（如 AZ.7z）：普通 EOCD 未填 0xFFFFFFFF 时也能通过 ZIP64 locator/record 正确计算偏移，并新增 ZIP 方法 95（XZ）解压支持；大文件进度按字节平滑更新"
 }

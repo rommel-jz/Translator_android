@@ -180,6 +180,21 @@ class ArchiveExtractorTest {
     }
 
     @Test
+    fun `图片前缀加 ZIP64 XZ 伪装包可解压`() {
+        val dir = temp.newFolder("zip64-xz-prefixed")
+        val prefix = ByteArray(4096) { (it * 5 % 251).toByte() }
+        prefix[0] = 0xFF.toByte()
+        prefix[1] = 0xD8.toByte()
+        val archive = File(dir, "AZ.7z")
+        val content = "xz-in-zip64-prefixed 内容".toByteArray()
+        ArchiveFixtures.writeXzZip64Prefixed(archive, prefix, "说明.txt", content)
+
+        val dest = File(dir, "out")
+        extract(archive, ArchiveFormat.SEVEN_Z, dest, displayName = "AZ.7z")
+        assertEquals(String(content, Charsets.UTF_8), File(dest, "说明.txt").readText())
+    }
+
+    @Test
     fun `准备阶段会识别并切出前置数据伪装包`() {
         val dir = temp.newFolder("prepare-prefixed")
         val real = File(dir, "real.7z")
