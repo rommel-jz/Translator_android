@@ -195,6 +195,60 @@ class ArchiveExtractorTest {
     }
 
     @Test
+    fun `扩展名与实际内容不符时按文件头解压`() {
+        val dir = temp.newFolder("mismatch-ext")
+        // 扩展名是 .zip，实际是 7z
+        val fakeZip = File(dir, "real.zip")
+        ArchiveFixtures.write7z(fakeZip, mapOf("a.txt" to "seven-mismatch".toByteArray()))
+        val dest = File(dir, "out-seven")
+        extract(fakeZip, ArchiveFormat.ZIP, dest, displayName = "real.zip")
+        assertEquals("seven-mismatch", File(dest, "a.txt").readText())
+
+        // 扩展名是 .zip，实际是前置数据 + 7z
+        val prefixed = File(dir, "prefixed.zip")
+        val realSeven = File(dir, "inner.7z")
+        ArchiveFixtures.write7z(realSeven, mapOf("b.txt" to "prefixed-seven".toByteArray()))
+        ArchiveFixtures.writePrefixedFile(prefixed, ByteArray(2048) { 9 }, realSeven)
+        val dest2 = File(dir, "out-prefixed")
+        extract(prefixed, ArchiveFormat.ZIP, dest2, displayName = "prefixed.zip")
+        assertEquals("prefixed-seven", File(dest2, "b.txt").readText())
+    }
+
+    @Test
+    fun `前置数据 XZ 与 TAR 伪装包可解压`() {
+        val dir = temp.newFolder("prefixed-xz-tar")
+        val prefix = ByteArray(2048) { (it * 11 % 251).toByte() }
+
+        val xzInner = File(dir, "inner.xz")
+        ArchiveFixtures.writeCompressedStream(
+            xzInner, CompressorStreamFactory.XZ, "xz-inside".toByteArray()
+        )
+        val xzDisguised = File(dir, "hidden.bin")
+        ArchiveFixtures.writePrefixedFile(xzDisguised, prefix, xzInner)
+        val xzDest = File(dir, "out-xz")
+        extract(xzDisguised, ArchiveFormat.UNKNOWN, xzDest, displayName = "hidden.bin")
+        assertEquals("xz-inside", File(xzDest, "hidden.bin").readText())
+
+        val tarInner = File(dir, "inner.tar")
+        ArchiveFixtures.writeTar(tarInner, mapOf("t.txt" to "tar-inside".toByteArray()))
+        val tarDisguised = File(dir, "hidden.pic")
+        ArchiveFixtures.writePrefixedFile(tarDisguised, prefix, tarInner)
+        val tarDest = File(dir, "out-tar")
+        extract(tarDisguised, ArchiveFormat.UNKNOWN, tarDest, displayName = "hidden.pic")
+        assertEquals("tar-inside", File(tarDest, "t.txt").readText())
+    }
+
+    @Test
+    fun `ZIP 方法 14 LZMA 条目可解压`() {
+        val dir = temp.newFolder("zip-lzma")
+        val archive = File(dir, "lzma.zip")
+        ArchiveFixtures.writeLzmaZip(archive)
+        val dest = File(dir, "out")
+        extract(archive, ArchiveFormat.ZIP, dest, displayName = "lzma.zip")
+        assertEquals("hello lzma zip ".repeat(20), File(dest, "a.txt").readText())
+    }
+
+    @Test
     fun `准备阶段会识别并切出前置数据伪装包`() {
         val dir = temp.newFolder("prepare-prefixed")
         val real = File(dir, "real.7z")

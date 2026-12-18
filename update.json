@@ -1,10 +1,10 @@
 {
-  "versionCode": 27,
-  "versionName": "0.18.2",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.18.2/Translator_android-v0.18.2-debug.apk",
+  "versionCode": 28,
+  "versionName": "0.18.3",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.18.3/Translator_android-v0.18.3-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.2/Translator_android-v0.18.2-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.2/Translator_android-v0.18.2-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.3/Translator_android-v0.18.3-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.3/Translator_android-v0.18.3-debug.apk"
   ],
-  "notes": "修复「图片 + ZIP64 + XZ 压缩」伪装包无法解压的问题（如 AZ.7z）：普通 EOCD 未填 0xFFFFFFFF 时也能通过 ZIP64 locator/record 正确计算偏移，并新增 ZIP 方法 95（XZ）解压支持；大文件进度按字节平滑更新"
+  "notes": "举一反三健壮性修复：扩展名与实际格式不符（如 .zip 实为 7z）也能按文件头识别解压；支持前置数据 + ZIP/7z/RAR/XZ/TAR 伪装包（ZIP 含 Zip64/尾部附加数据）；ZIP 新增方法 14（LZMA）解压；视频+ZIP 伪装包识别支持 Zip64"
 }

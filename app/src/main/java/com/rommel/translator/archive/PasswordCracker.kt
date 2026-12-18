@@ -166,8 +166,9 @@ object PasswordCracker {
         onProgress: (tried: Int, totalEstimate: Int, candidate: String) -> Unit = { _, _, _ -> }
     ): Result {
         // 伪装包（前置数据 + ZIP / 7z / RAR）只整理一次，避免每个候选都复制一遍
+        var probeFormat = ArchivePreparer.sniffFormat(archive) ?: format
         var normalized: File? = ArchiveExtractor.normalizeZipWithPrefix(archive)
-        var probeFormat = if (normalized != null) ArchiveFormat.ZIP else format
+        if (normalized != null) probeFormat = ArchiveFormat.ZIP
         var source = normalized ?: archive
         var embeddedTemp: File? = null
         if (normalized == null && ArchivePreparer.sniffFormat(archive) == null) {

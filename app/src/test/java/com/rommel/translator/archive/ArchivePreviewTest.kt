@@ -116,4 +116,14 @@ class ArchivePreviewTest {
         assertEquals(listOf("说明.txt"), preview.entries.map { it.name })
         assertEquals(1234L, preview.totalSize)
     }
+
+    @Test
+    fun `ZIP 方法 14 LZMA 条目可正常预览`() {
+        val dir = folder.newFolder("zip-lzma-preview")
+        val file = File(dir, "lzma.zip")
+        ArchiveFixtures.writeLzmaZip(file)
+        val preview = ArchivePreviewer.list(file, ArchiveFormat.ZIP, "lzma.zip", null)
+        assertEquals(listOf("a.txt"), preview.entries.map { it.name })
+        assertEquals(300L, preview.totalSize)
+    }
 }

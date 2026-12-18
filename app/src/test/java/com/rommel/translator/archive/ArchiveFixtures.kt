@@ -12,6 +12,7 @@ import org.apache.commons.compress.compressors.CompressorStreamFactory
 import org.apache.commons.compress.compressors.xz.XZCompressorOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.Base64
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -239,5 +240,17 @@ object ArchiveFixtures {
         }
         dest.parentFile?.mkdirs()
         stream.use { ins -> dest.outputStream().use { ins.copyTo(it) } }
+    }
+
+    /**
+     * 生成使用 ZIP 方法 14（LZMA）的小型 ZIP（由 Python zipfile.ZIP_LZMA 生成），
+     * 条目 a.txt 内容为 "hello lzma zip " 重复 20 次（300 字节）。
+     */
+    fun writeLzmaZip(file: File) {
+        val b64 = "UEsDBD8AAgAOAJYTk10HsNfQJgAAACwBAAAFAAAAYS50eHQJBAUAXQAAgAAANBlJ7o3pFIpq" +
+            "pda2uXnebjNjSwII2///+lZAAFBLAQI/Az8AAgAOAJYTk10HsNfQJgAAACwBAAAFAAAAAAAA" +
+            "AAAAAACAAQAAAABhLnR4dFBLBQYAAAAAAQABADMAAABJAAAAAAA="
+        file.parentFile?.mkdirs()
+        file.writeBytes(Base64.getDecoder().decode(b64))
     }
 }

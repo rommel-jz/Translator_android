@@ -9,10 +9,12 @@ import net.lingala.zip4j.ZipFile
 import net.lingala.zip4j.io.inputstream.ZipInputStream as Zip4jInputStream
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
 import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
 import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZipFile
 import org.apache.commons.compress.compressors.CompressorStreamFactory
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
+import org.tukaani.xz.LZMAInputStream
 import kotlinx.coroutines.CancellationException
 import java.io.BufferedInputStream
 import java.io.File
@@ -40,31 +42,34 @@ object ArchiveExtractor {
         var effectiveFile = archive
         var effectiveFormat = format
         var embeddedTemp: File? = null
+        var effectiveVolumeFiles = volumeFiles
 
-        if (format != ArchiveFormat.ZIP) {
-            val sniffed = ArchivePreparer.sniffFormat(archive)
-            if (sniffed != null) {
-                // 扩展名与实际内容不符时以文件头嗅探结果为准
-                if (sniffed != format) effectiveFormat = sniffed
-            } else {
-                // 非 ZIP 扩展名（如 .mp4 视频）但末尾拼接了 ZIP：先做偏移修正，切成真正的 ZIP
-                val normalized = normalizeZipWithPrefix(archive)
-                if (normalized != null) {
-                    try {
-                        extractZip(normalized, password, destDir, onProgress)
-                        return
-                    } finally {
-                        normalized.delete()
-                    }
+        val sniffed = ArchivePreparer.sniffFormat(archive)
+        if (sniffed != null) {
+            // 以文件头为准，不信扩展名（扩展名可能被改错）
+            effectiveFormat = sniffed
+        } else {
+            // 文件头不是标准压缩包：先尝试「前置数据 + ZIP」（含 Zip64 / 尾部附加数据）
+            val normalized = normalizeZipWithPrefix(archive)
+            if (normalized != null) {
+                try {
+                    extractZip(normalized, password, destDir, onProgress)
+                    return
+                } finally {
+                    normalized.delete()
                 }
-                // 文件头不是已知格式（如扩展名 .7z 实为“前置数据 + 7z/RAR”）：扫描内嵌签名后切出
-                val embedded = ArchivePreparer.findEmbeddedArchive(archive)
-                if (embedded != null) {
-                    val slice = ArchivePreparer.sliceFrom(archive, embedded.offset)
-                    if (slice != null) {
-                        effectiveFile = slice
-                        effectiveFormat = embedded.format
-                        embeddedTemp = slice
+            }
+            // 再扫描内嵌的 7z / RAR / XZ / TAR 签名（图片/视频/SFX + 压缩包）
+            val embedded = ArchivePreparer.findEmbeddedArchive(archive)
+            if (embedded != null) {
+                val slice = ArchivePreparer.sliceFrom(archive, embedded.offset)
+                if (slice != null) {
+                    effectiveFile = slice
+                    effectiveFormat = embedded.format
+                    embeddedTemp = slice
+                    if (volumeFiles.size > 1 && embedded.format == ArchiveFormat.RAR) {
+                        // 分卷 RAR 首卷带前置数据时，用切出的首卷替换
+                        effectiveVolumeFiles = listOf(slice) + volumeFiles.drop(1)
                     }
                 }
             }
@@ -73,7 +78,7 @@ object ArchiveExtractor {
             when (effectiveFormat) {
                 ArchiveFormat.ZIP -> extractZip(effectiveFile, password, destDir, onProgress)
                 ArchiveFormat.SEVEN_Z -> extract7z(effectiveFile, password, destDir, onProgress)
-                ArchiveFormat.RAR -> extractRar(effectiveFile, password, destDir, volumeFiles, onProgress)
+                ArchiveFormat.RAR -> extractRar(effectiveFile, password, destDir, effectiveVolumeFiles, onProgress)
                 ArchiveFormat.TAR -> extractTar(effectiveFile, destDir, onProgress)
                 ArchiveFormat.GZIP, ArchiveFormat.BZIP2, ArchiveFormat.XZ ->
                     extractStreamArchive(effectiveFile, displayName, destDir, onProgress)
@@ -150,7 +155,7 @@ object ArchiveExtractor {
         val cdOffset: Long
     )
 
-    private data class ZipLayout(val shift: Long, val zipEnd: Long)
+    internal data class ZipLayout(val shift: Long, val zipEnd: Long)
 
     private fun readU16(buf: ByteArray, off: Int): Int =
         (buf[off].toInt() and 0xFF) or ((buf[off + 1].toInt() and 0xFF) shl 8)
@@ -171,11 +176,14 @@ object ArchiveExtractor {
         buf[off] == b0.toByte() && buf[off + 1] == b1.toByte() &&
             buf[off + 2] == b2.toByte() && buf[off + 3] == b3.toByte()
 
-    private fun findEocd(raf: RandomAccessFile, length: Long, tailLen: Int): EocdFields? {
+    private fun findEocd(
+        length: Long,
+        tailLen: Int,
+        readAt: (Long, Int) -> ByteArray
+    ): EocdFields? {
         if (tailLen < 22) return null
-        val tail = ByteArray(tailLen)
-        raf.seek(length - tailLen)
-        raf.readFully(tail)
+        val tail = readAt(length - tailLen, tailLen)
+        if (tail.size < tailLen) return null
         for (i in tailLen - 22 downTo 0) {
             if (hasSig(tail, i, 0x50, 0x4B, 0x05, 0x06)) {
                 return EocdFields(
@@ -194,75 +202,90 @@ object ArchiveExtractor {
     private fun findZipLayout(archive: File): ZipLayout? {
         val length = archive.length()
         if (length < 22) return null
-        try {
+        return try {
             RandomAccessFile(archive, "r").use { raf ->
-                val firstTail = minOf(length, ZIP_TAIL_SCAN_STANDARD.toLong()).toInt()
-                var eocd = findEocd(raf, length, firstTail)
-                // 末尾附加了额外数据的非标准 ZIP：扩大尾部搜索范围
-                if (eocd == null && length > ZIP_TAIL_SCAN_STANDARD) {
-                    val extTail = minOf(length, ZIP_TAIL_SCAN_EXTENDED.toLong()).toInt()
-                    eocd = findEocd(raf, length, extTail)
+                findZipLayout(length) { offset, size ->
+                    val buf = ByteArray(size)
+                    raf.seek(offset)
+                    raf.readFully(buf)
+                    buf
                 }
-                if (eocd == null) return null
-                // 分卷 ZIP（EOCD 记录的分卷号 > 0）交给 zip4j 的分卷逻辑处理
-                if (eocd.diskNumber > 0 || eocd.cdStartDisk > 0) return null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
-                val cdSize: Long
-                val cdOffset: Long
-                val cdActual: Long
-                // ZIP64 locator 紧邻普通 EOCD；有些工具即便普通 EOCD 字段没填 0xFFFFFFFF，
-                // 也会带 zip64 EOCD record + locator（中央目录与 EOCD 之间多出 76 字节），
-                // 必须按 zip64 record 计算中央目录实际结束位置
-                val locatorAbs = eocd.eocdAbs - 20
-                val hasZip64Locator = locatorAbs >= 0 && run {
-                    val loc = ByteArray(20)
-                    raf.seek(locatorAbs)
-                    raf.readFully(loc)
-                    hasSig(loc, 0, 0x50, 0x4B, 0x06, 0x07)
-                }
-                val sentinel64 = eocd.cdSize == 0xFFFFFFFFL || eocd.cdOffset == 0xFFFFFFFFL
-                if (sentinel64 || hasZip64Locator) {
-                    if (!hasZip64Locator) return null
-                    val searchLen = minOf(locatorAbs, 64L * 1024).toInt()
-                    val before = ByteArray(searchLen)
-                    raf.seek(locatorAbs - searchLen)
-                    raf.readFully(before)
-                    var recRel = -1
-                    for (i in searchLen - 56 downTo 0) {
-                        if (hasSig(before, i, 0x50, 0x4B, 0x06, 0x06)) {
-                            val size = readU64(before, i + 4)
-                            if (size >= 44 && i + 12L + size == searchLen.toLong()) {
-                                recRel = i
-                                break
-                            }
+    /**
+     * 通过随机读取回调分析 ZIP 结构（也能用于 SAF 文件描述符，不必复制整个文件）。
+     * 返回前置数据长度 shift 与 ZIP 段结束位置；不是“前置数据 + ZIP”结构时返回 null。
+     */
+    internal fun findZipLayout(
+        length: Long,
+        readAt: (Long, Int) -> ByteArray
+    ): ZipLayout? {
+        if (length < 22) return null
+        try {
+            val firstTail = minOf(length, ZIP_TAIL_SCAN_STANDARD.toLong()).toInt()
+            var eocd = findEocd(length, firstTail, readAt)
+            // 末尾附加了额外数据的非标准 ZIP：扩大尾部搜索范围
+            if (eocd == null && length > ZIP_TAIL_SCAN_STANDARD) {
+                val extTail = minOf(length, ZIP_TAIL_SCAN_EXTENDED.toLong()).toInt()
+                eocd = findEocd(length, extTail, readAt)
+            }
+            if (eocd == null) return null
+            // 分卷 ZIP（EOCD 记录的分卷号 > 0）交给 zip4j 的分卷逻辑处理
+            if (eocd.diskNumber > 0 || eocd.cdStartDisk > 0) return null
+
+            val cdSize: Long
+            val cdOffset: Long
+            val cdActual: Long
+            // ZIP64 locator 紧邻普通 EOCD；有些工具即便普通 EOCD 字段没填 0xFFFFFFFF，
+            // 也会带 zip64 EOCD record + locator（中央目录与 EOCD 之间多出 76 字节），
+            // 必须按 zip64 record 计算中央目录实际结束位置
+            val locatorAbs = eocd.eocdAbs - 20
+            val hasZip64Locator = locatorAbs >= 0 && run {
+                val loc = readAt(locatorAbs, 20)
+                loc.size >= 20 && hasSig(loc, 0, 0x50, 0x4B, 0x06, 0x07)
+            }
+            val sentinel64 = eocd.cdSize == 0xFFFFFFFFL || eocd.cdOffset == 0xFFFFFFFFL
+            if (sentinel64 || hasZip64Locator) {
+                if (!hasZip64Locator) return null
+                val searchLen = minOf(locatorAbs, 64L * 1024).toInt()
+                val before = readAt(locatorAbs - searchLen, searchLen)
+                if (before.size < searchLen) return null
+                var recRel = -1
+                for (i in searchLen - 56 downTo 0) {
+                    if (hasSig(before, i, 0x50, 0x4B, 0x06, 0x06)) {
+                        val size = readU64(before, i + 4)
+                        if (size >= 44 && i + 12L + size == searchLen.toLong()) {
+                            recRel = i
+                            break
                         }
                     }
-                    if (recRel < 0) return null
-                    cdSize = readU64(before, recRel + 40)
-                    cdOffset = readU64(before, recRel + 48)
-                    val recordAbs = locatorAbs - searchLen + recRel
-                    cdActual = recordAbs - cdSize
-                } else {
-                    cdSize = eocd.cdSize
-                    cdOffset = eocd.cdOffset
-                    cdActual = eocd.eocdAbs - cdSize
                 }
-                if (cdSize < 0 || cdActual < 0 || cdActual >= length) return null
-                val shift = cdActual - cdOffset
-                if (shift <= 0 || shift >= length) return null
-
-                // 校验：真实位置确实是中央目录头，移位后的 ZIP 起点确实是本地文件头
-                val check = ByteArray(4)
-                raf.seek(cdActual)
-                raf.readFully(check)
-                if (!hasSig(check, 0, 0x50, 0x4B, 0x01, 0x02)) return null
-                raf.seek(shift)
-                raf.readFully(check)
-                if (!hasSig(check, 0, 0x50, 0x4B, 0x03, 0x04)) return null
-
-                val zipEnd = minOf(length, eocd.eocdAbs + 22 + eocd.commentLen)
-                return ZipLayout(shift, zipEnd)
+                if (recRel < 0) return null
+                cdSize = readU64(before, recRel + 40)
+                cdOffset = readU64(before, recRel + 48)
+                val recordAbs = locatorAbs - searchLen + recRel
+                cdActual = recordAbs - cdSize
+            } else {
+                cdSize = eocd.cdSize
+                cdOffset = eocd.cdOffset
+                cdActual = eocd.eocdAbs - cdSize
             }
+            if (cdSize < 0 || cdActual < 0 || cdActual >= length) return null
+            val shift = cdActual - cdOffset
+            if (shift <= 0 || shift >= length) return null
+
+            // 校验：真实位置确实是中央目录头，移位后的 ZIP 起点确实是本地文件头
+            val check = readAt(cdActual, 4)
+            if (check.size < 4 || !hasSig(check, 0, 0x50, 0x4B, 0x01, 0x02)) return null
+            val check2 = readAt(shift, 4)
+            if (check2.size < 4 || !hasSig(check2, 0, 0x50, 0x4B, 0x03, 0x04)) return null
+
+            val zipEnd = minOf(length, eocd.eocdAbs + 22 + eocd.commentLen)
+            return ZipLayout(shift, zipEnd)
         } catch (_: Exception) {
             return null
         }
@@ -361,8 +384,36 @@ object ArchiveExtractor {
     }
 
     private const val ZIP_METHOD_XZ = 95
+    private const val ZIP_METHOD_LZMA = 14
 
-    /** 用 Commons Compress 按中央目录随机读取（对 zip64 / 偏移异常兼容性更好，不支持加密；额外支持 XZ 压缩方法 95） */
+    /** ZIP 方法 14（LZMA）：raw 流开头是 2 字节版本 + 2 字节属性长度 + 5 字节 LZMA 属性（1 字节 props + 4 字节字典大小），之后是 LZMA 原始流 */
+    private fun openZipLzmaStream(raw: InputStream, entry: ZipArchiveEntry): InputStream {
+        val head = ByteArray(4)
+        var off = 0
+        while (off < 4) {
+            val n = raw.read(head, off, 4 - off)
+            if (n < 0) throw IllegalStateException("LZMA 条目头部不完整：${entry.name}")
+            off += n
+        }
+        val propsSize = (head[2].toInt() and 0xFF) or ((head[3].toInt() and 0xFF) shl 8)
+        if (propsSize != 5) throw IllegalStateException("不支持的 LZMA 属性长度：$propsSize")
+        val props = ByteArray(5)
+        off = 0
+        while (off < 5) {
+            val n = raw.read(props, off, 5 - off)
+            if (n < 0) throw IllegalStateException("LZMA 条目属性不完整：${entry.name}")
+            off += n
+        }
+        val propsByte = props[0]
+        val dictSize = (props[1].toInt() and 0xFF) or
+            ((props[2].toInt() and 0xFF) shl 8) or
+            ((props[3].toInt() and 0xFF) shl 16) or
+            ((props[4].toInt() and 0xFF) shl 24)
+        // ZIP 规范要求 LZMA 流带结束标记，传 -1 让解压流按结束标记读取
+        return LZMAInputStream(raw, -1L, propsByte, dictSize)
+    }
+
+    /** 用 Commons Compress 按中央目录随机读取（对 zip64 / 偏移异常兼容性更好，不支持加密；额外支持 XZ(95) / LZMA(14) 压缩方法） */
     private fun extractZipByCommonsZipFile(
         archive: File,
         destDir: File,
@@ -393,13 +444,20 @@ object ArchiveExtractor {
                         val encrypted = runCatching {
                             entry.generalPurposeBit?.usesEncryption() == true
                         }.getOrDefault(false)
-                        val input: InputStream = if (!encrypted && entry.method == ZIP_METHOD_XZ) {
-                            // ZIP 方法 95（XZ）：Commons Compress 不提供解压器，用 raw 流套 XZ 解压
-                            val raw = zf.getRawInputStream(entry)
-                                ?: throw IllegalStateException("无法读取压缩条目：${entry.name}")
-                            XZCompressorInputStream(BufferedInputStream(raw))
-                        } else {
-                            zf.getInputStream(entry)
+                        val input: InputStream = when {
+                            !encrypted && entry.method == ZIP_METHOD_XZ -> {
+                                // ZIP 方法 95（XZ）：Commons Compress 不提供解压器，用 raw 流套 XZ 解压
+                                val raw = zf.getRawInputStream(entry)
+                                    ?: throw IllegalStateException("无法读取压缩条目：${entry.name}")
+                                XZCompressorInputStream(BufferedInputStream(raw))
+                            }
+                            !encrypted && entry.method == ZIP_METHOD_LZMA -> {
+                                // ZIP 方法 14（LZMA）：用 XZ for Java 的 LZMAInputStream 解压 raw 流
+                                val raw = zf.getRawInputStream(entry)
+                                    ?: throw IllegalStateException("无法读取压缩条目：${entry.name}")
+                                openZipLzmaStream(BufferedInputStream(raw), entry)
+                            }
+                            else -> zf.getInputStream(entry)
                         }
                         input.use { ins ->
                             target.outputStream().buffered().use { out ->

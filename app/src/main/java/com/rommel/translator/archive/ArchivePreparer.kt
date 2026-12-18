@@ -193,8 +193,8 @@ object ArchivePreparer {
     private const val EMBEDDED_SCAN_CHUNK = 256 * 1024
 
     /**
-     * 顺序扫描文件，寻找内嵌的 7z / RAR 签名（offset > 0）。
-     * 7z 起始头会用 CRC 校验，避免在普通数据里误报。
+     * 顺序扫描文件，寻找内嵌的 7z / RAR / XZ / TAR 签名（offset > 0）。
+     * 7z 起始头、XZ 流头、TAR 头都用校验和验证，避免在普通数据（图片/视频）里误报。
      */
     internal fun findEmbeddedArchive(file: File): EmbeddedArchive? {
         val length = file.length()
@@ -240,6 +240,24 @@ object ArchivePreparer {
                                     return EmbeddedArchive(ArchiveFormat.RAR, abs)
                                 }
                             }
+                        } else if (b0 == 0xFD) {
+                            // XZ: FD 37 7A 58 5A 00
+                            if (buf[i + 1] == 0x37.toByte() && buf[i + 2] == 0x7A.toByte() &&
+                                buf[i + 3] == 0x58.toByte() && buf[i + 4] == 0x5A.toByte() &&
+                                buf[i + 5] == 0x00.toByte() && validXzStart(file, abs)
+                            ) {
+                                return EmbeddedArchive(ArchiveFormat.XZ, abs)
+                            }
+                        } else if (b0 == 0x75) {
+                            // TAR 头 ustar 魔数（在头内偏移 257），起点 = 当前位置 - 257
+                            if (buf[i + 1] == 0x73.toByte() && buf[i + 2] == 0x74.toByte() &&
+                                buf[i + 3] == 0x61.toByte() && buf[i + 4] == 0x72.toByte()
+                            ) {
+                                val tarStart = abs - 257
+                                if (tarStart > 0 && validTarHeaderAt(file, tarStart)) {
+                                    return EmbeddedArchive(ArchiveFormat.TAR, tarStart)
+                                }
+                            }
                         }
                     }
                     if (want < buf.size) break
@@ -268,6 +286,65 @@ object ArchivePreparer {
             val crc = CRC32()
             crc.update(head, 12, 20)
             crc.value == stored
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 校验 XZ 流头（stream flags 与 CRC32），避免在普通数据里误报 */
+    private fun validXzStart(file: File, offset: Long): Boolean {
+        return try {
+            val head = ByteArray(12)
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(offset)
+                raf.readFully(head)
+            }
+            if ((head[6].toInt() and 0xFF) != 0) return false
+            val stored = (head[8].toLong() and 0xFF) or
+                ((head[9].toLong() and 0xFF) shl 8) or
+                ((head[10].toLong() and 0xFF) shl 16) or
+                ((head[11].toLong() and 0xFF) shl 24)
+            val crc = CRC32()
+            crc.update(head, 6, 2)
+            crc.value == stored
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 校验 TAR 头（ustar 魔数 + 512 字节头校验和） */
+    private fun validTarHeaderAt(file: File, tarStart: Long): Boolean {
+        if (tarStart < 0) return false
+        return try {
+            val hdr = ByteArray(512)
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(tarStart)
+                raf.readFully(hdr)
+            }
+            if (hdr[257] != 0x75.toByte() || hdr[258] != 0x73.toByte() ||
+                hdr[259] != 0x74.toByte() || hdr[260] != 0x61.toByte() ||
+                hdr[261] != 0x72.toByte()
+            ) return false
+            var stored = 0L
+            var anyDigit = false
+            for (i in 148 until 156) {
+                val c = hdr[i].toInt() and 0xFF
+                if (c == 0) break
+                if (c == ' '.code) continue
+                if (c < '0'.code || c > '7'.code) return false
+                stored = stored * 8 + (c - '0'.code)
+                anyDigit = true
+            }
+            if (!anyDigit) return false
+            var unsignedSum = 0L
+            var signedSum = 0L
+            for (i in hdr.indices) {
+                val b = hdr[i]
+                val isChk = i in 148 until 156
+                unsignedSum += if (isChk) ' '.code.toLong() else (b.toInt() and 0xFF).toLong()
+                signedSum += if (isChk) ' '.code.toLong() else b.toInt().toLong()
+            }
+            stored == unsignedSum || stored == signedSum
         } catch (_: Exception) {
             false
         }
