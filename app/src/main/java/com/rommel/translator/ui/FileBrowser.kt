@@ -27,9 +27,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -37,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +52,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -56,6 +60,7 @@ import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.VolumeResolver
+import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.service.ExtractService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -359,6 +364,9 @@ fun FileBrowserScreen(
     var deleteTarget by remember { mutableStateOf<FileEntry?>(null) }
     var showNewFolder by remember { mutableStateOf(false) }
     var busyText by remember { mutableStateOf<String?>(null) }
+    val extractState by ExtractStatus.state.collectAsState()
+    var lastExtractTarget by remember { mutableStateOf<ArchiveFile?>(null) }
+    var passwordPromptTarget by remember { mutableStateOf<ArchiveFile?>(null) }
 
     val current = stack.last()
 
@@ -382,6 +390,29 @@ fun FileBrowserScreen(
         }
     }
 
+    fun startExtraction(target: ArchiveFile, password: String?) {
+        if (ExtractStatus.state.value.running) {
+            message = "已有解压任务在进行中"
+            return
+        }
+        val parentDocId = current.first
+        ExtractStatus.reset()
+        lastExtractTarget = target
+        ExtractService.start(
+            context,
+            ExtractRequest(
+                archiveName = target.name,
+                format = target.format,
+                volumeUris = target.volumes.map { it.uri }.ifEmpty { listOf(target.uri) },
+                password = password,
+                outputTreeUri = treeUri,
+                outputFolderName = VolumeResolver.baseName(target.name) + "_extracted",
+                outputParentDocId = parentDocId
+            )
+        )
+        message = "已开始解压：${target.name}"
+    }
+
     fun extractFromBrowser(item: FileEntry) {
         val archives = entries.filter {
             !it.isDir && VolumeResolver.isArchiveName(it.name) && !VolumeResolver.isVideoLikeName(it.name)
@@ -401,24 +432,7 @@ fun FileBrowserScreen(
                 size = item.size,
                 format = VolumeResolver.formatFromName(item.name)
             )
-        // 同一个压缩包正在解压时不重复启动
-        if (ExtractStatus.state.value.running) {
-            message = "已有解压任务在进行中"
-            return
-        }
-        ExtractStatus.reset()
-        ExtractService.start(
-            context,
-            ExtractRequest(
-                archiveName = target.name,
-                format = target.format,
-                volumeUris = target.volumes.map { it.uri }.ifEmpty { listOf(target.uri) },
-                password = null,
-                outputTreeUri = treeUri,
-                outputFolderName = VolumeResolver.baseName(target.name) + "_extracted"
-            )
-        )
-        message = "已开始解压：${target.name}（可在通知栏查看进度）"
+        startExtraction(target, PasswordVault.passwordFor(context, target.name))
     }
 
     fun shareEntry(item: FileEntry) {
@@ -448,6 +462,11 @@ fun FileBrowserScreen(
             "读取目录失败：${it.message ?: it.javaClass.simpleName}"
         }
         loading = false
+    }
+
+    // 从文件浏览器发起的解压完成后刷新当前目录，显示新生成的文件夹
+    LaunchedEffect(extractState.done) {
+        if (extractState.done && extractState.outputTreeUri == treeUri) refreshKey++
     }
 
     // 文本查看页
@@ -540,6 +559,111 @@ fun FileBrowserScreen(
                 }
             }
 
+            val st = extractState
+            if (st.running || st.done || st.error != null || st.stage == "已取消") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (st.error != null) MaterialTheme.colorScheme.errorContainer
+                        else MaterialTheme.colorScheme.secondaryContainer
+                    ),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                st.stage,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (st.running) {
+                                Text(
+                                    "${st.percent}%",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        if (st.running) {
+                            LinearProgressIndicator(
+                                progress = { st.percent / 100f },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.primaryContainer
+                            )
+                        }
+                        if (st.running && st.currentFile.isNotEmpty()) {
+                            Text(
+                                st.currentFile,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        st.error?.let { err ->
+                            Text(
+                                err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            if (err.contains("密码") || err.contains("password", ignoreCase = true)) {
+                                TextButton(onClick = {
+                                    val target = lastExtractTarget
+                                    if (target != null) {
+                                        passwordPromptTarget = target
+                                    } else {
+                                        message = "请返回首页重新选择压缩包并输入密码"
+                                    }
+                                }) { Text("输入密码重试") }
+                            }
+                        }
+                        if (st.done) {
+                            Text(
+                                "已输出到：${st.outputFolderName}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            val outDocId = st.outputUri?.let { uri ->
+                                runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+                            }
+                            if (outDocId != null) {
+                                Button(
+                                    onClick = {
+                                        stack = stack + (
+                                            outDocId to st.outputFolderName.ifBlank { "解压结果" }
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.height(38.dp)
+                                ) { Text("打开解压结果") }
+                            }
+                        }
+                        if (st.running) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { ExtractService.togglePause(context) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f).height(38.dp)
+                                ) { Text(if (st.paused) "继续解压" else "暂停解压") }
+                                OutlinedButton(
+                                    onClick = { ExtractService.cancel(context) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f).height(38.dp)
+                                ) { Text("取消解压") }
+                            }
+                        }
+                    }
+                }
+            }
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -588,6 +712,9 @@ fun FileBrowserScreen(
             }
 
             entries.forEach { entry ->
+                val canExtract = !entry.isDir &&
+                    VolumeResolver.isArchiveName(entry.name) &&
+                    !VolumeResolver.isVideoLikeName(entry.name)
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -654,6 +781,18 @@ fun FileBrowserScreen(
                             )
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (canExtract) {
+                                Text(
+                                    "解压",
+                                    color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { extractFromBrowser(entry) }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                )
+                            }
                             if (entry.isDir) {
                                 Text(
                                     "›",
@@ -823,6 +962,45 @@ fun FileBrowserScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showNewFolder = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // 需要密码时重试
+    passwordPromptTarget?.let { target ->
+        var pwd by remember(target.uri) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { passwordPromptTarget = null },
+            title = { Text("输入密码") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "压缩包：${target.name}",
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    OutlinedTextField(
+                        value = pwd,
+                        onValueChange = { pwd = it },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        label = { Text("密码") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val p = pwd.trim()
+                    if (p.isNotEmpty()) {
+                        passwordPromptTarget = null
+                        startExtraction(target, p)
+                    }
+                }) { Text("开始解压") }
+            },
+            dismissButton = {
+                TextButton(onClick = { passwordPromptTarget = null }) { Text("取消") }
             }
         )
     }

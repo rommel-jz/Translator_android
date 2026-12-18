@@ -41,7 +41,9 @@ data class ExtractRequest(
     val volumeUris: List<Uri>,   // 按顺序排列的全部卷（非分卷只有一项）
     val password: String?,
     val outputTreeUri: Uri,
-    val outputFolderName: String
+    val outputFolderName: String,
+    /** 输出父文件夹（SAF 目录树内部的子文件夹 docId）；为空表示输出到目录树根目录 */
+    val outputParentDocId: String? = null
 )
 
 /** 后台解压进度状态（界面与服务共享） */

@@ -1,7 +1,9 @@
 package com.rommel.translator.archive
 
+import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
 import java.io.FileInputStream
@@ -115,51 +117,96 @@ object SafOutput {
         sourceDir: File,
         treeUri: Uri,
         folderName: String,
+        parentDocId: String? = null,
         onProgress: (Int) -> Unit
     ): Uri {
-        val tree = DocumentFile.fromTreeUri(context, treeUri)
-            ?: throw IllegalStateException("无法访问输出目录，请重新选择文件夹")
+        val resolver = context.contentResolver
+        val rootDocId = parentDocId?.takeIf { it.isNotBlank() }
+            ?: DocumentsContract.getTreeDocumentId(treeUri)
+        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
 
-        var target = tree.findFile(folderName)
-        if (target == null || !target.isDirectory) {
-            target = tree.createDirectory(folderName)
+        val existing = findChild(resolver, treeUri, rootDocId, folderName)
+        val outDocUri = if (existing != null && existing.isDirectory) {
+            existing.uri
+        } else {
+            DocumentsContract.createDocument(
+                resolver, parentDocUri, DocumentsContract.Document.MIME_TYPE_DIR, folderName
+            ) ?: throw IllegalStateException("无法在输出目录创建文件夹：$folderName")
         }
-        val outDir = target
-            ?: throw IllegalStateException("无法在输出目录创建文件夹：$folderName")
+        val outDirId = DocumentsContract.getDocumentId(outDocUri)
 
         val files = sourceDir.walkTopDown().filter { it.isFile }.toList()
         val total = files.size.coerceAtLeast(1)
-        val resolver = context.contentResolver
         files.forEachIndexed { idx, f ->
             val rel = f.relativeTo(sourceDir).path.replace('\\', '/')
-            val doc = ensureChild(outDir, rel)
-            val ok = resolver.openOutputStream(doc.uri, "wt")?.use { os ->
+            val docUri = ensureChild(resolver, treeUri, outDirId, rel)
+            val ok = resolver.openOutputStream(docUri, "wt")?.use { os ->
                 f.inputStream().use { it.copyTo(os) }
                 true
             } ?: false
             if (!ok) throw IllegalStateException("无法写入文件：$rel")
             onProgress((idx + 1) * 100 / total)
         }
-        return outDir.uri
+        return outDocUri
     }
 
-    private fun ensureChild(parent: DocumentFile, relPath: String): DocumentFile {
+    private data class ChildRef(val uri: Uri, val docId: String, val isDirectory: Boolean)
+
+    private fun findChild(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        parentDocId: String,
+        name: String
+    ): ChildRef? {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+                val docName = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else continue
+                if (docName != name) continue
+                val docId = if (idIdx >= 0 && !cursor.isNull(idIdx)) cursor.getString(idIdx) else continue
+                val mime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) cursor.getString(mimeIdx) else ""
+                val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                return ChildRef(uri, docId, mime == DocumentsContract.Document.MIME_TYPE_DIR)
+            }
+        }
+        return null
+    }
+
+    private fun ensureChild(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        outDirId: String,
+        relPath: String
+    ): Uri {
         val parts = relPath.split('/').filter { it.isNotEmpty() }
-        var cur = parent
+        var curDocId = outDirId
         for (i in 0 until parts.size - 1) {
             val dirName = parts[i]
-            val existing = cur.findFile(dirName)
-            cur = if (existing != null && existing.isDirectory) {
-                existing
+            val existing = findChild(resolver, treeUri, curDocId, dirName)
+            curDocId = if (existing != null && existing.isDirectory) {
+                existing.docId
             } else {
-                cur.createDirectory(dirName)
-                    ?: throw IllegalStateException("无法创建目录：$dirName")
+                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, curDocId)
+                val created = DocumentsContract.createDocument(
+                    resolver, parentUri, DocumentsContract.Document.MIME_TYPE_DIR, dirName
+                ) ?: throw IllegalStateException("无法创建目录：$dirName")
+                DocumentsContract.getDocumentId(created)
             }
         }
         val fileName = parts.last()
-        val existing = cur.findFile(fileName)
-        if (existing != null && existing.isFile) return existing
-        return cur.createFile("application/octet-stream", fileName)
-            ?: throw IllegalStateException("无法创建文件：$fileName")
+        val existingFile = findChild(resolver, treeUri, curDocId, fileName)
+        if (existingFile != null && !existingFile.isDirectory) return existingFile.uri
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, curDocId)
+        return DocumentsContract.createDocument(
+            resolver, parentUri, "application/octet-stream", fileName
+        ) ?: throw IllegalStateException("无法创建文件：$fileName")
     }
 }

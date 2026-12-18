@@ -6,6 +6,8 @@ import com.github.junrar.ArchiveOptions
 import net.lingala.zip4j.ZipFile
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
+import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZipFile
 import java.io.BufferedInputStream
 import java.io.File
 
@@ -40,16 +42,45 @@ object ArchivePreviewer {
         volumeFiles: List<File> = emptyList(),
         limit: Int = 200
     ): ArchivePreview {
-        val all: List<PreviewEntry> = when (format) {
-            ArchiveFormat.ZIP -> listZip(file)
-            ArchiveFormat.RAR -> listRar(file, volumeFiles)
-            ArchiveFormat.SEVEN_Z -> list7z(file, password)
-            ArchiveFormat.TAR -> listTar(file)
-            ArchiveFormat.GZIP, ArchiveFormat.BZIP2, ArchiveFormat.XZ ->
-                listOf(PreviewEntry(VolumeResolver.baseName(displayName), -1L))
-            ArchiveFormat.UNKNOWN -> throw IllegalStateException("无法识别的压缩格式")
+        var tempFile: File? = null
+        try {
+            var source = file
+            var actualFormat = format
+            val sniffed = ArchivePreparer.sniffFormat(file)
+            if (sniffed == null && volumeFiles.isEmpty()) {
+                // 前置数据伪装包（视频+ZIP、SFX+7z/RAR 等）：切出真正的压缩包再预览
+                val normalized = ArchivePreparer.normalizeEmbedded(file)
+                if (normalized != null) {
+                    source = normalized.file
+                    actualFormat = normalized.format
+                    tempFile = normalized.file
+                }
+            } else if (sniffed != null) {
+                actualFormat = sniffed
+            }
+            val all: List<PreviewEntry> = when (actualFormat) {
+                ArchiveFormat.ZIP -> listZip(source)
+                ArchiveFormat.RAR -> listRar(source, volumeFiles)
+                ArchiveFormat.SEVEN_Z -> try {
+                    list7z(source, password)
+                } catch (e: Exception) {
+                    if ((e.message ?: "").contains("Bad 7z signature", ignoreCase = true)) {
+                        throw IllegalStateException(
+                            "不是有效的 7z 文件（可能文件损坏、缺少分卷或实际是其他格式）"
+                        )
+                    }
+                    throw e
+                }
+                ArchiveFormat.TAR -> listTar(source)
+                ArchiveFormat.GZIP, ArchiveFormat.BZIP2, ArchiveFormat.XZ ->
+                    listOf(PreviewEntry(VolumeResolver.baseName(displayName), -1L))
+                ArchiveFormat.UNKNOWN ->
+                    throw IllegalStateException("无法识别的压缩格式（文件头不是常见压缩格式，可能已损坏或为特殊伪装包）")
+            }
+            return buildResult(all, limit)
+        } finally {
+            tempFile?.delete()
         }
-        return buildResult(all, limit)
     }
 
     private fun buildResult(entries: List<PreviewEntry>, limit: Int): ArchivePreview {
@@ -66,16 +97,73 @@ object ArchivePreviewer {
     }
 
     private fun listZip(file: File): List<PreviewEntry> {
-        val charset = ZipNameEncoding.detect(file)
-        val zf = ZipFile(file)
-        if (charset != null) zf.setCharset(charset)
-        return zf.fileHeaders.map { h ->
-            PreviewEntry(
-                name = h.fileName,
-                size = h.uncompressedSize,
-                isDirectory = h.isDirectory,
-                encrypted = runCatching { h.isEncrypted }.getOrDefault(false)
+        // 直接调用时也要兼容“前置数据 + ZIP”（zip4j 只会按 EOCD 的原始偏移找中央目录）
+        val normalized = ArchiveExtractor.normalizeZipWithPrefix(file)
+        val source = normalized ?: file
+        try {
+            val charset = ZipNameEncoding.detect(source)
+            val errors = ArrayList<Exception>()
+
+            // 1. zip4j 中央目录（信息最全）
+            try {
+                val zf = ZipFile(source)
+                if (charset != null) zf.setCharset(charset)
+                val headers = zf.fileHeaders
+                return headers.map { h ->
+                    PreviewEntry(
+                        name = h.fileName,
+                        size = h.uncompressedSize,
+                        isDirectory = h.isDirectory,
+                        encrypted = runCatching { h.isEncrypted }.getOrDefault(false)
+                    )
+                }
+            } catch (e: Exception) {
+                errors.add(e)
+            }
+
+            // 2. Commons Compress 随机读取中央目录（兼容 zip64 / 偏移异常）
+            try {
+                CommonsZipFile(source, charset?.name() ?: "UTF-8").use { zf ->
+                    val entries = zf.entries.toList()
+                    return entries.map { e ->
+                        PreviewEntry(
+                            name = e.name,
+                            size = if (e.size >= 0) e.size else -1L,
+                            isDirectory = e.isDirectory
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                errors.add(e)
+            }
+
+            // 3. 流式读取本地文件头（中央目录损坏时兜底）
+            try {
+                val out = ArrayList<PreviewEntry>()
+                val stream = BufferedInputStream(source.inputStream())
+                ZipArchiveInputStream(stream, charset?.name() ?: "UTF-8").use { zis ->
+                    while (true) {
+                        val e = zis.nextZipEntry ?: break
+                        out.add(
+                            PreviewEntry(
+                                name = e.name,
+                                size = if (e.size >= 0) e.size else -1L,
+                                isDirectory = e.isDirectory
+                            )
+                        )
+                    }
+                }
+                if (out.isNotEmpty() || errors.isEmpty()) return out
+            } catch (e: Exception) {
+                errors.add(e)
+            }
+
+            throw IllegalStateException(
+                errors.lastOrNull()?.message ?: errors.lastOrNull()?.javaClass?.simpleName
+                    ?: "无法读取 ZIP 目录"
             )
+        } finally {
+            if (normalized != null && normalized != file) normalized.delete()
         }
     }
 

@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import java.io.File
 import java.io.InputStream
+import java.io.RandomAccessFile
+import java.util.zip.CRC32
 
 /**
  * 把 SAF 选中的单文件或分卷整理到本地临时目录，
@@ -91,8 +93,14 @@ object ArchivePreparer {
 
         if (partFiles.size == 1) {
             val single = partFiles[0]
-            val format = sniffFormat(single) ?: fallbackFormat
-            return Prepared(single, format)
+            val sniffed = sniffFormat(single)
+            if (sniffed != null) return Prepared(single, sniffed)
+            // 文件头不是标准压缩包：尝试识别前置数据伪装包（SFX / 视频+压缩包等）
+            normalizeEmbedded(single)?.let { normalized ->
+                single.delete()
+                return normalized
+            }
+            return Prepared(single, fallbackFormat)
         }
 
         val firstFormat = sniffFormat(partFiles[0]) ?: fallbackFormat
@@ -155,8 +163,138 @@ object ArchivePreparer {
         } finally {
             partFiles.forEach { it.delete() }
         }
-        val format = sniffFormat(tempFile) ?: fallbackFormat
-        return Prepared(tempFile, format)
+        val sniffedMerged = sniffFormat(tempFile)
+        if (sniffedMerged != null) return Prepared(tempFile, sniffedMerged)
+        normalizeEmbedded(tempFile)?.let { normalized ->
+            tempFile.delete()
+            return normalized
+        }
+        return Prepared(tempFile, fallbackFormat)
+    }
+
+    /** 文件中检测到的内嵌压缩包（前置数据 / 自解压伪装包） */
+    internal data class EmbeddedArchive(val format: ArchiveFormat, val offset: Long)
+
+    /**
+     * 处理文件头不是标准压缩包的情况：
+     * 1. 前面拼接了数据的 ZIP（含 SFX / 视频+ZIP）：按 EOCD 偏移切出 ZIP
+     * 2. 前面拼接了数据的 7z / RAR（如自解压程序）：扫描魔数后切出
+     * 返回切出的临时文件与真实格式；无法识别时返回 null。
+     */
+    internal fun normalizeEmbedded(file: File): Prepared? {
+        ArchiveExtractor.normalizeZipWithPrefix(file)?.let { slice ->
+            return Prepared(file = slice, format = ArchiveFormat.ZIP)
+        }
+        val embedded = findEmbeddedArchive(file) ?: return null
+        val slice = sliceFrom(file, embedded.offset) ?: return null
+        return Prepared(file = slice, format = embedded.format)
+    }
+
+    private const val EMBEDDED_SCAN_CHUNK = 256 * 1024
+
+    /**
+     * 顺序扫描文件，寻找内嵌的 7z / RAR 签名（offset > 0）。
+     * 7z 起始头会用 CRC 校验，避免在普通数据里误报。
+     */
+    internal fun findEmbeddedArchive(file: File): EmbeddedArchive? {
+        val length = file.length()
+        if (length < 8) return null
+        val overlap = 8
+        val buf = ByteArray(EMBEDDED_SCAN_CHUNK + overlap)
+        try {
+            RandomAccessFile(file, "r").use { raf ->
+                var start = 0L
+                while (start < length) {
+                    raf.seek(start)
+                    val want = minOf(buf.size.toLong(), length - start).toInt()
+                    var off = 0
+                    while (off < want) {
+                        val n = raf.read(buf, off, want - off)
+                        if (n < 0) break
+                        off += n
+                    }
+                    if (off < 8) break
+                    // i 最多到 off-8，保证 RAR5 的 8 字节签名完整落在缓冲区内
+                    for (i in 0 until off - 7) {
+                        val abs = start + i
+                        if (abs == 0L) continue
+                        val b0 = buf[i].toInt() and 0xFF
+                        if (b0 == 0x37) {
+                            // 7z: 37 7A BC AF 27 1C
+                            if (buf[i + 1] == 0x7A.toByte() && buf[i + 2] == 0xBC.toByte() &&
+                                buf[i + 3] == 0xAF.toByte() && buf[i + 4] == 0x27.toByte() &&
+                                buf[i + 5] == 0x1C.toByte() && validSevenZStart(file, abs)
+                            ) {
+                                return EmbeddedArchive(ArchiveFormat.SEVEN_Z, abs)
+                            }
+                        } else if (b0 == 0x52) {
+                            // RAR4: Rar!\x1a\x07\x00；RAR5: Rar!\x1a\x07\x01\x00
+                            if (buf[i + 1] == 0x61.toByte() && buf[i + 2] == 0x72.toByte() &&
+                                buf[i + 3] == 0x21.toByte() && buf[i + 4] == 0x1A.toByte() &&
+                                buf[i + 5] == 0x07.toByte()
+                            ) {
+                                if (buf[i + 6] == 0x00.toByte()) {
+                                    return EmbeddedArchive(ArchiveFormat.RAR, abs)
+                                }
+                                if (buf[i + 6] == 0x01.toByte() && buf[i + 7] == 0x00.toByte()) {
+                                    return EmbeddedArchive(ArchiveFormat.RAR, abs)
+                                }
+                            }
+                        }
+                    }
+                    if (want < buf.size) break
+                    start += EMBEDDED_SCAN_CHUNK
+                }
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        return null
+    }
+
+    /** 校验 7z 起始头（版本号与 StartHeader CRC），避免在普通数据里误报 */
+    private fun validSevenZStart(file: File, offset: Long): Boolean {
+        return try {
+            val head = ByteArray(32)
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(offset)
+                raf.readFully(head)
+            }
+            if ((head[6].toInt() and 0xFF) != 0) return false
+            val stored = (head[8].toLong() and 0xFF) or
+                ((head[9].toLong() and 0xFF) shl 8) or
+                ((head[10].toLong() and 0xFF) shl 16) or
+                ((head[11].toLong() and 0xFF) shl 24)
+            val crc = CRC32()
+            crc.update(head, 12, 20)
+            crc.value == stored
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 从 offset 起把剩余数据切到同目录临时文件 */
+    internal fun sliceFrom(source: File, offset: Long): File? {
+        if (offset <= 0 || offset >= source.length()) return null
+        val parent = source.parentFile ?: return null
+        val out = File(parent, "embedded_${System.nanoTime()}.tmp")
+        return try {
+            RandomAccessFile(source, "r").use { raf ->
+                raf.seek(offset)
+                out.outputStream().buffered(BUF).use { os ->
+                    val buf = ByteArray(BUF)
+                    while (true) {
+                        val n = raf.read(buf)
+                        if (n <= 0) break
+                        os.write(buf, 0, n)
+                    }
+                }
+            }
+            out
+        } catch (_: Exception) {
+            out.delete()
+            null
+        }
     }
 
     private fun sizeOf(context: Context, uri: Uri): Long = try {

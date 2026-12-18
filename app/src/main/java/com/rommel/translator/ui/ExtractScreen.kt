@@ -266,7 +266,7 @@ fun ExtractScreen() {
                 archiveName = archive.name,
                 format = archive.format,
                 volumeUris = archive.volumes.map { it.uri }.ifEmpty { listOf(archive.uri) },
-                password = null,
+                password = PasswordVault.passwordFor(context, archive.name),
                 outputTreeUri = Uri.parse(targetTree),
                 outputFolderName = VolumeResolver.baseName(archive.name) + "_extracted"
             )
@@ -1440,7 +1440,7 @@ fun ExtractScreen() {
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Text(
-                                "留空会先自动尝试常见简单密码（仅限自己的压缩包）。",
+                                "留空只会尝试密码本中已记住的密码，不会自动穷举破解。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1508,7 +1508,7 @@ fun ExtractScreen() {
                             )
                             status.foundPassword?.let { pwd ->
                                 Text(
-                                    "已自动尝试出密码：$pwd",
+                                    "已从密码本找到密码：$pwd",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -1856,30 +1856,48 @@ private fun zipSafFolderToCache(
     docId: String,
     folderTitle: String
 ): File {
-    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-    val treeDoc = DocumentFile.fromTreeUri(context, treeUri)
-        ?: throw IllegalStateException("无法读取解压结果")
-    val rootDoc = treeDoc.listFiles().firstOrNull { it.uri == docUri }
-        ?: treeDoc.listFiles().firstOrNull { it.name == folderTitle }
-        ?: throw IllegalStateException("找不到解压结果文件夹")
+    val resolver = context.contentResolver
     val safeName = folderTitle.replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { "解压结果" }
     val outDir = File(context.cacheDir, "share_tmp").apply { deleteRecursively(); mkdirs() }
     val outFile = File(outDir, "$safeName.zip")
+    val projection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE
+    )
+
+    fun childrenOf(parentDocId: String): List<Triple<String, String, Boolean>> {
+        val result = ArrayList<Triple<String, String, Boolean>>()
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+                val id = if (idIdx >= 0 && !cursor.isNull(idIdx)) cursor.getString(idIdx) else continue
+                val name = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else continue
+                val mime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) cursor.getString(mimeIdx) else ""
+                result.add(Triple(id, name, mime == DocumentsContract.Document.MIME_TYPE_DIR))
+            }
+        }
+        return result
+    }
+
     ZipOutputStream(outFile.outputStream().buffered()).use { zos ->
-        fun walk(doc: DocumentFile, prefix: String) {
-            doc.listFiles().forEach { child ->
-                val name = child.name ?: return@forEach
+        fun walk(parentDocId: String, prefix: String) {
+            childrenOf(parentDocId).forEach { (id, name, isDir) ->
                 val rel = if (prefix.isEmpty()) name else "$prefix/$name"
-                if (child.isDirectory) {
-                    walk(child, rel)
+                if (isDir) {
+                    walk(id, rel)
                 } else {
+                    val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
                     zos.putNextEntry(ZipEntry(rel))
-                    context.contentResolver.openInputStream(child.uri)?.use { it.copyTo(zos) }
+                    resolver.openInputStream(childUri)?.use { it.copyTo(zos) }
                     zos.closeEntry()
                 }
             }
         }
-        walk(rootDoc, "")
+        walk(docId, "")
     }
     return outFile
 }

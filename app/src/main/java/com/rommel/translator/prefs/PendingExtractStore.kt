@@ -28,6 +28,7 @@ object PendingExtractStore {
             if (request.password != null) put("password", request.password)
             put("outputTreeUri", request.outputTreeUri.toString())
             put("outputFolderName", request.outputFolderName)
+            if (request.outputParentDocId != null) put("outputParentDocId", request.outputParentDocId)
         }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY, obj.toString())
@@ -56,7 +57,12 @@ object PendingExtractStore {
                     null
                 },
                 outputTreeUri = Uri.parse(obj.getString("outputTreeUri")),
-                outputFolderName = obj.getString("outputFolderName")
+                outputFolderName = obj.getString("outputFolderName"),
+                outputParentDocId = if (obj.has("outputParentDocId") && !obj.isNull("outputParentDocId")) {
+                    obj.getString("outputParentDocId").takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
             )
         }.getOrNull()
     }

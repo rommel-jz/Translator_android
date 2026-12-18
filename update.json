@@ -1,10 +1,10 @@
 {
-  "versionCode": 24,
-  "versionName": "0.17",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.17/Translator_android-v0.17-debug.apk",
+  "versionCode": 25,
+  "versionName": "0.18",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.18/Translator_android-v0.18-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.17/Translator_android-v0.17-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.17/Translator_android-v0.17-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.18/Translator_android-v0.18-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.18/Translator_android-v0.18-debug.apk"
   ],
-  "notes": "新增：桌面快捷方式（浏览压缩包/最近解压结果/我的文件夹）、密码本自动记住并优先尝试、解压前内容预览、GBK/Shift_JIS 文件名修复、解压完成卡片（打开/分享/删除压缩包）与通知点击直达结果、最近解压列表、文件浏览器长按解压/分享"
+  "notes": "修复：前置数据/伪装 ZIP 预览失败、伪装 7z 解压失败、子文件夹内无法直接解压；空密码解压改为只尝试密码本里已记住的密码，不再字典/穷举；文件浏览器内直接解压并显示进度与结果，支持输入密码重试"
 }

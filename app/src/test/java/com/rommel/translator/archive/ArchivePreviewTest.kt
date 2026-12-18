@@ -70,4 +70,36 @@ class ArchivePreviewTest {
         assertEquals(1, preview.totalCount)
         assertTrue(preview.hasUnknownSize)
     }
+
+    @Test
+    fun `前置数据 ZIP 伪装包可正常预览`() {
+        val dir = folder.newFolder("prefixed-zip-preview")
+        val prefix = ByteArray(4096) { (it * 7 % 251).toByte() }
+        val file = File(dir, "az_hidden.zip")
+        ArchiveFixtures.writePrefixedZip(
+            file, prefix,
+            linkedMapOf("a.txt" to ByteArray(7), "dir/b.txt" to ByteArray(3))
+        )
+        val preview = ArchivePreviewer.list(file, ArchiveFormat.ZIP, "az_hidden.zip", null)
+        assertEquals(listOf("a.txt", "dir/b.txt"), preview.entries.map { it.name })
+        assertEquals(10L, preview.totalSize)
+
+        // 格式未知时也应按实际内容识别出 ZIP
+        val previewUnknown = ArchivePreviewer.list(file, ArchiveFormat.UNKNOWN, "az_hidden.zip", null)
+        assertEquals(2, previewUnknown.totalCount)
+    }
+
+    @Test
+    fun `前置数据 7z 伪装包可正常预览`() {
+        val dir = folder.newFolder("prefixed-7z-preview")
+        val real = File(dir, "real.7z")
+        ArchiveFixtures.write7z(real, mapOf("game/script.txt" to "hello".toByteArray()))
+        val prefix = ByteArray(2048) { (it % 173).toByte() }
+        val disguised = File(dir, "AZ.7z")
+        ArchiveFixtures.writePrefixedFile(disguised, prefix, real)
+
+        val preview = ArchivePreviewer.list(disguised, ArchiveFormat.SEVEN_Z, "AZ.7z", null)
+        assertEquals(listOf("game/script.txt"), preview.entries.map { it.name })
+        assertEquals(5L, preview.totalSize)
+    }
 }

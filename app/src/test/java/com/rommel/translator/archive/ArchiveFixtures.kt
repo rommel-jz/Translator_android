@@ -166,6 +166,15 @@ object ArchiveFixtures {
         }
     }
 
+    /** 把任意内容文件前拼接 prefix 生成伪装包（如 SFX / 视频 + 7z） */
+    fun writePrefixedFile(file: File, prefix: ByteArray, content: File) {
+        file.parentFile?.mkdirs()
+        file.outputStream().buffered().use { out ->
+            out.write(prefix)
+            content.inputStream().use { it.copyTo(out) }
+        }
+    }
+
     /** 读取 classpath 测试资源为临时文件 */
     fun copyResource(resourcePath: String, dest: File) {
         val stream = requireNotNull(ArchiveFixtures::class.java.classLoader?.getResourceAsStream(resourcePath)) {

@@ -163,4 +163,41 @@ class PasswordCrackerTest {
         assertEquals("hello-crack", File(dest, "note.txt").readText())
         assertFalse(res.password!!.length > PasswordCracker.MAX_LENGTH)
     }
+
+    @Test
+    fun `onlyPreferred 只尝试密码本中的密码 不做字典与穷举`() {
+        val options = PasswordCracker.Options(
+            onlyPreferred = true,
+            preferred = listOf("saved-one", "saved-two")
+        )
+        assertEquals(
+            listOf("saved-one", "saved-two"),
+            PasswordCracker.candidates("game.zip", options).toList()
+        )
+        assertEquals(2, PasswordCracker.estimateTotal("game.zip", options))
+
+        val dir = temp.newFolder("crack-only-preferred")
+        val archive = File(dir, "secret.zip")
+        ArchiveFixtures.writeEncryptedZip(
+            archive, "secret.txt", "top-secret".toByteArray(), password = "123456", aes = true
+        )
+        // "123456" 原本在内置弱口令字典里，但 onlyPreferred 模式不应尝试它
+        val miss = PasswordCracker.crack(
+            archive, ArchiveFormat.ZIP, "secret.zip",
+            options = PasswordCracker.Options(onlyPreferred = true, preferred = listOf("not-it"))
+        )
+        assertNull(miss.password)
+        assertEquals(1, miss.tried)
+        assertTrue(miss.encrypted)
+
+        val hit = PasswordCracker.crack(
+            archive, ArchiveFormat.ZIP, "secret.zip",
+            options = PasswordCracker.Options(
+                onlyPreferred = true,
+                preferred = listOf("not-it", "123456")
+            )
+        )
+        assertEquals("123456", hit.password)
+        assertEquals(2, hit.tried)
+    }
 }

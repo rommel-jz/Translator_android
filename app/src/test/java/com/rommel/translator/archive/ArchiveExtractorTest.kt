@@ -166,6 +166,34 @@ class ArchiveExtractorTest {
     }
 
     @Test
+    fun `前置数据 7z 伪装包可解压`() {
+        val dir = temp.newFolder("7z-prefixed")
+        val real = File(dir, "real.7z")
+        ArchiveFixtures.write7z(real, mapOf("x.txt" to "seven".toByteArray()))
+        val prefix = ByteArray(4096) { (it * 13 % 251).toByte() }
+        val archive = File(dir, "AZ.7z")
+        ArchiveFixtures.writePrefixedFile(archive, prefix, real)
+
+        val dest = File(dir, "out")
+        extract(archive, ArchiveFormat.SEVEN_Z, dest, displayName = "AZ.7z")
+        assertEquals("seven", File(dest, "x.txt").readText())
+    }
+
+    @Test
+    fun `准备阶段会识别并切出前置数据伪装包`() {
+        val dir = temp.newFolder("prepare-prefixed")
+        val real = File(dir, "real.7z")
+        ArchiveFixtures.write7z(real, mapOf("p.txt" to "p".toByteArray()))
+        val disguised = File(dir, "AZ.7z")
+        ArchiveFixtures.writePrefixedFile(disguised, ByteArray(1024) { 7 }, real)
+        val work = File(dir, "work")
+
+        val prepared = prepareFiles(listOf(disguised), ArchiveFormat.SEVEN_Z, "AZ.7z", work)
+        assertEquals(ArchiveFormat.SEVEN_Z, prepared.format)
+        assertEquals(ArchiveFormat.SEVEN_Z, ArchivePreparer.sniffFormat(prepared.file))
+    }
+
+    @Test
     fun `Zip Slip 路径穿越条目被跳过 正常文件仍可解出`() {
         val dir = temp.newFolder("zip-slip")
         val archive = File(dir, "evil.zip")

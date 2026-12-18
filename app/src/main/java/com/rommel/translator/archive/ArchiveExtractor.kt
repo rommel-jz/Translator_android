@@ -35,28 +35,50 @@ object ArchiveExtractor {
     ) {
         destDir.mkdirs()
 
-        // 非 ZIP 扩展名（如 .mp4 视频）但末尾拼接了 ZIP 的伪装包：
-        // 先做偏移修正，切成真正的 ZIP 再按 ZIP 解压
+        var effectiveFile = archive
+        var effectiveFormat = format
+        var embeddedTemp: File? = null
+
         if (format != ArchiveFormat.ZIP) {
-            val normalized = normalizeZipWithPrefix(archive)
-            if (normalized != null) {
-                try {
-                    extractZip(normalized, password, destDir, onProgress)
-                    return
-                } finally {
-                    normalized.delete()
+            val sniffed = ArchivePreparer.sniffFormat(archive)
+            if (sniffed != null) {
+                // 扩展名与实际内容不符时以文件头嗅探结果为准
+                if (sniffed != format) effectiveFormat = sniffed
+            } else {
+                // 非 ZIP 扩展名（如 .mp4 视频）但末尾拼接了 ZIP：先做偏移修正，切成真正的 ZIP
+                val normalized = normalizeZipWithPrefix(archive)
+                if (normalized != null) {
+                    try {
+                        extractZip(normalized, password, destDir, onProgress)
+                        return
+                    } finally {
+                        normalized.delete()
+                    }
+                }
+                // 文件头不是已知格式（如扩展名 .7z 实为“前置数据 + 7z/RAR”）：扫描内嵌签名后切出
+                val embedded = ArchivePreparer.findEmbeddedArchive(archive)
+                if (embedded != null) {
+                    val slice = ArchivePreparer.sliceFrom(archive, embedded.offset)
+                    if (slice != null) {
+                        effectiveFile = slice
+                        effectiveFormat = embedded.format
+                        embeddedTemp = slice
+                    }
                 }
             }
         }
-
-        when (format) {
-            ArchiveFormat.ZIP -> extractZip(archive, password, destDir, onProgress)
-            ArchiveFormat.SEVEN_Z -> extract7z(archive, password, destDir, onProgress)
-            ArchiveFormat.RAR -> extractRar(archive, password, destDir, volumeFiles, onProgress)
-            ArchiveFormat.TAR -> extractTar(archive, destDir, onProgress)
-            ArchiveFormat.GZIP, ArchiveFormat.BZIP2, ArchiveFormat.XZ ->
-                extractStreamArchive(archive, displayName, destDir, onProgress)
-            ArchiveFormat.UNKNOWN -> throw IllegalStateException("无法识别的压缩格式")
+        try {
+            when (effectiveFormat) {
+                ArchiveFormat.ZIP -> extractZip(effectiveFile, password, destDir, onProgress)
+                ArchiveFormat.SEVEN_Z -> extract7z(effectiveFile, password, destDir, onProgress)
+                ArchiveFormat.RAR -> extractRar(effectiveFile, password, destDir, volumeFiles, onProgress)
+                ArchiveFormat.TAR -> extractTar(effectiveFile, destDir, onProgress)
+                ArchiveFormat.GZIP, ArchiveFormat.BZIP2, ArchiveFormat.XZ ->
+                    extractStreamArchive(effectiveFile, displayName, destDir, onProgress)
+                ArchiveFormat.UNKNOWN -> throw IllegalStateException("无法识别的压缩格式")
+            }
+        } finally {
+            embeddedTemp?.delete()
         }
     }
 
@@ -114,90 +136,161 @@ object ArchiveExtractor {
         }
     }
 
+    private const val ZIP_TAIL_SCAN_STANDARD = 65557
+    private const val ZIP_TAIL_SCAN_EXTENDED = 1024 * 1024
+
+    private data class EocdFields(
+        val eocdAbs: Long,
+        val diskNumber: Int,
+        val cdStartDisk: Int,
+        val commentLen: Int,
+        val cdSize: Long,
+        val cdOffset: Long
+    )
+
+    private data class ZipLayout(val shift: Long, val zipEnd: Long)
+
+    private fun readU16(buf: ByteArray, off: Int): Int =
+        (buf[off].toInt() and 0xFF) or ((buf[off + 1].toInt() and 0xFF) shl 8)
+
+    private fun readU32(buf: ByteArray, off: Int): Long =
+        (buf[off].toLong() and 0xFF) or
+            ((buf[off + 1].toLong() and 0xFF) shl 8) or
+            ((buf[off + 2].toLong() and 0xFF) shl 16) or
+            ((buf[off + 3].toLong() and 0xFF) shl 24)
+
+    private fun readU64(buf: ByteArray, off: Int): Long {
+        var v = 0L
+        for (i in 0 until 8) v = v or ((buf[off + i].toLong() and 0xFF) shl (8 * i))
+        return v
+    }
+
+    private fun hasSig(buf: ByteArray, off: Int, b0: Int, b1: Int, b2: Int, b3: Int): Boolean =
+        buf[off] == b0.toByte() && buf[off + 1] == b1.toByte() &&
+            buf[off + 2] == b2.toByte() && buf[off + 3] == b3.toByte()
+
+    private fun findEocd(raf: RandomAccessFile, length: Long, tailLen: Int): EocdFields? {
+        if (tailLen < 22) return null
+        val tail = ByteArray(tailLen)
+        raf.seek(length - tailLen)
+        raf.readFully(tail)
+        for (i in tailLen - 22 downTo 0) {
+            if (hasSig(tail, i, 0x50, 0x4B, 0x05, 0x06)) {
+                return EocdFields(
+                    eocdAbs = length - tailLen + i,
+                    diskNumber = readU16(tail, i + 4),
+                    cdStartDisk = readU16(tail, i + 6),
+                    commentLen = readU16(tail, i + 20),
+                    cdSize = readU32(tail, i + 12),
+                    cdOffset = readU32(tail, i + 16)
+                )
+            }
+        }
+        return null
+    }
+
+    private fun findZipLayout(archive: File): ZipLayout? {
+        val length = archive.length()
+        if (length < 22) return null
+        try {
+            RandomAccessFile(archive, "r").use { raf ->
+                val firstTail = minOf(length, ZIP_TAIL_SCAN_STANDARD.toLong()).toInt()
+                var eocd = findEocd(raf, length, firstTail)
+                // 末尾附加了额外数据的非标准 ZIP：扩大尾部搜索范围
+                if (eocd == null && length > ZIP_TAIL_SCAN_STANDARD) {
+                    val extTail = minOf(length, ZIP_TAIL_SCAN_EXTENDED.toLong()).toInt()
+                    eocd = findEocd(raf, length, extTail)
+                }
+                if (eocd == null) return null
+                // 分卷 ZIP（EOCD 记录的分卷号 > 0）交给 zip4j 的分卷逻辑处理
+                if (eocd.diskNumber > 0 || eocd.cdStartDisk > 0) return null
+
+                val cdSize: Long
+                val cdOffset: Long
+                val cdActual: Long
+                if (eocd.cdSize == 0xFFFFFFFFL || eocd.cdOffset == 0xFFFFFFFFL) {
+                    // ZIP64：EOCD 前面依次是 zip64 EOCD locator 与 zip64 EOCD record
+                    val locatorAbs = eocd.eocdAbs - 20
+                    if (locatorAbs < 0) return null
+                    val locator = ByteArray(20)
+                    raf.seek(locatorAbs)
+                    raf.readFully(locator)
+                    if (!hasSig(locator, 0, 0x50, 0x4B, 0x06, 0x07)) return null
+                    val searchLen = minOf(locatorAbs, 64L * 1024).toInt()
+                    val before = ByteArray(searchLen)
+                    raf.seek(locatorAbs - searchLen)
+                    raf.readFully(before)
+                    var recRel = -1
+                    for (i in searchLen - 56 downTo 0) {
+                        if (hasSig(before, i, 0x50, 0x4B, 0x06, 0x06)) {
+                            val size = readU64(before, i + 4)
+                            if (size >= 44 && i + 12L + size == searchLen.toLong()) {
+                                recRel = i
+                                break
+                            }
+                        }
+                    }
+                    if (recRel < 0) return null
+                    cdSize = readU64(before, recRel + 40)
+                    cdOffset = readU64(before, recRel + 48)
+                    val recordAbs = locatorAbs - searchLen + recRel
+                    cdActual = recordAbs - cdSize
+                } else {
+                    cdSize = eocd.cdSize
+                    cdOffset = eocd.cdOffset
+                    cdActual = eocd.eocdAbs - cdSize
+                }
+                if (cdSize < 0 || cdActual < 0 || cdActual >= length) return null
+                val shift = cdActual - cdOffset
+                if (shift <= 0 || shift >= length) return null
+
+                // 校验：真实位置确实是中央目录头，移位后的 ZIP 起点确实是本地文件头
+                val check = ByteArray(4)
+                raf.seek(cdActual)
+                raf.readFully(check)
+                if (!hasSig(check, 0, 0x50, 0x4B, 0x01, 0x02)) return null
+                raf.seek(shift)
+                raf.readFully(check)
+                if (!hasSig(check, 0, 0x50, 0x4B, 0x03, 0x04)) return null
+
+                val zipEnd = minOf(length, eocd.eocdAbs + 22 + eocd.commentLen)
+                return ZipLayout(shift, zipEnd)
+            }
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
     /**
      * 检测 ZIP 前面拼接了其他数据的情况（如 MP4 视频/自解压程序后面附带的 ZIP）：
      * 根据 EOCD 里的中央目录大小与偏移量算出前置数据长度，
      * 若校验通过则把 ZIP 段复制到临时文件，返回该临时文件；否则返回 null。
      */
     internal fun normalizeZipWithPrefix(archive: File): File? {
-        val length = archive.length()
-        if (length < 22) return null
-        val tailLen = minOf(length, 65557L).toInt()
-        val tail = ByteArray(tailLen)
-        try {
-            RandomAccessFile(archive, "r").use { raf ->
-                raf.seek(length - tailLen)
-                raf.readFully(tail)
-            }
-        } catch (_: Exception) {
-            return null
-        }
-        var eocdRel = -1
-        for (i in tailLen - 22 downTo 0) {
-            if (tail[i] == 0x50.toByte() && tail[i + 1] == 0x4B.toByte() &&
-                tail[i + 2] == 0x05.toByte() && tail[i + 3] == 0x06.toByte()
-            ) {
-                eocdRel = i
-                break
-            }
-        }
-        if (eocdRel < 0) return null
-        fun u16(off: Int): Int =
-            (tail[off].toInt() and 0xFF) or ((tail[off + 1].toInt() and 0xFF) shl 8)
-        fun u32(off: Int): Long =
-            (tail[off].toLong() and 0xFF) or
-                ((tail[off + 1].toLong() and 0xFF) shl 8) or
-                ((tail[off + 2].toLong() and 0xFF) shl 16) or
-                ((tail[off + 3].toLong() and 0xFF) shl 24)
-
-        val cdSize = u32(eocdRel + 12)
-        val cdOffset = u32(eocdRel + 16)
-        if (cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL) return null // zip64 暂不处理
-        val eocdAbs = length - tailLen + eocdRel
-        val cdActual = eocdAbs - cdSize
-        if (cdActual < 0) return null
-        val shift = cdActual - cdOffset
-        if (shift <= 0 || shift >= length) return null
-
-        // 校验：真实位置确实是中央目录头，移位后的 ZIP 起点确实是本地文件头
-        try {
-            val check = ByteArray(4)
-            RandomAccessFile(archive, "r").use { raf ->
-                raf.seek(cdActual)
-                raf.readFully(check)
-                val cdOk = check[0] == 0x50.toByte() && check[1] == 0x4B.toByte() &&
-                    check[2] == 0x01.toByte() && check[3] == 0x02.toByte()
-                if (!cdOk) return null
-                raf.seek(shift)
-                raf.readFully(check)
-                val localOk = check[0] == 0x50.toByte() && check[1] == 0x4B.toByte() &&
-                    check[2] == 0x03.toByte() && check[3] == 0x04.toByte()
-                if (!localOk) return null
-            }
-        } catch (_: Exception) {
-            return null
-        }
-
-        val commentLen = u16(eocdRel + 20)
-        val zipEnd = minOf(length, eocdAbs + 22 + commentLen)
+        val layout = findZipLayout(archive) ?: return null
         val parent = archive.parentFile ?: return null
         val out = File(parent, "zip_slice_${System.nanoTime()}.tmp")
         return try {
             RandomAccessFile(archive, "r").use { src ->
-                src.seek(shift)
+                src.seek(layout.shift)
                 out.outputStream().buffered(256 * 1024).use { os ->
                     val buf = ByteArray(256 * 1024)
-                    var remaining = zipEnd - shift
+                    var remaining = layout.zipEnd - layout.shift
                     while (remaining > 0) {
                         val toRead = minOf(buf.size.toLong(), remaining).toInt()
                         val n = src.read(buf, 0, toRead)
-                        if (n < 0) break
+                        if (n <= 0) break
                         os.write(buf, 0, n)
                         remaining -= n
                     }
                 }
             }
-            out
+            if (out.length() < 22) {
+                out.delete()
+                null
+            } else {
+                out
+            }
         } catch (_: Exception) {
             out.delete()
             null

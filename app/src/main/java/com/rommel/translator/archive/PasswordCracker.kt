@@ -6,6 +6,7 @@ import java.io.File
  * 简单压缩包密码尝试（仅用于恢复自己或已获授权的压缩包）。
  *
  * 候选密码顺序：
+ * 0. preferred（如密码本里已经记住的密码，原样尝试；onlyPreferred 时只用这部分）
  * 1. 内置常见弱口令字典（英文、数字、中文、拼音），以及围绕字典词与压缩包名的常见变形
  *    （大小写、首字母大写、加 123/520/1314 等后缀或前缀）
  * 2. 纯数字穷举（默认 1~4 位，可在 Options 中调高）
@@ -30,13 +31,17 @@ object PasswordCracker {
         /** 额外优先尝试的候选（例如用户自定义提示词），同样会做常见变形 */
         val extra: List<String> = emptyList(),
         /** 最优先尝试的密码（如密码本里记住的常用密码），原样尝试、不做变形 */
-        val preferred: List<String> = emptyList()
+        val preferred: List<String> = emptyList(),
+        /** 只尝试 preferred 中已有的密码（密码本），不生成字典变形与穷举候选 */
+        val onlyPreferred: Boolean = false
     )
 
     data class Result(
         val password: String?,
         val tried: Int,
-        val totalEstimate: Int
+        val totalEstimate: Int,
+        /** 压缩包是否加密（即是否需要密码） */
+        val encrypted: Boolean = false
     ) {
         val found: Boolean get() = password != null
     }
@@ -110,6 +115,7 @@ object PasswordCracker {
         for (c in options.preferred) {
             if (c.isNotEmpty() && c.length <= MAX_PREFERRED_LENGTH && seen.add(c)) yield(c)
         }
+        if (options.onlyPreferred) return@sequence
         for (c in dictionaryAndDeformed(archiveName, options)) {
             if (seen.add(c)) yield(c)
         }
@@ -133,7 +139,11 @@ object PasswordCracker {
 
     /** 粗略估计候选总数，用于进度百分比 */
     fun estimateTotal(archiveName: String, options: Options = Options()): Int {
-        var total = options.preferred.count { it.isNotEmpty() && it.length <= MAX_PREFERRED_LENGTH }.toLong()
+        val preferredCount = options.preferred
+            .filter { it.isNotEmpty() && it.length <= MAX_PREFERRED_LENGTH }
+            .toSet().size.toLong()
+        if (options.onlyPreferred) return preferredCount.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        var total = preferredCount
         total += dictionaryAndDeformed(archiveName, options).size.toLong()
         val maxDigits = options.maxDigits.coerceIn(0, 6)
         for (len in 1..maxDigits) total += pow(10, len)
@@ -155,27 +165,40 @@ object PasswordCracker {
         isCancelled: () -> Boolean = { false },
         onProgress: (tried: Int, totalEstimate: Int, candidate: String) -> Unit = { _, _, _ -> }
     ): Result {
-        // 伪装包（MP4 等前缀拼接 ZIP）只整理一次，避免每个候选都复制一遍
-        val normalized = ArchiveExtractor.normalizeZipWithPrefix(archive)
-        val source = normalized ?: archive
-        val probeFormat = if (normalized != null) ArchiveFormat.ZIP else format
+        // 伪装包（前置数据 + ZIP / 7z / RAR）只整理一次，避免每个候选都复制一遍
+        var normalized: File? = ArchiveExtractor.normalizeZipWithPrefix(archive)
+        var probeFormat = if (normalized != null) ArchiveFormat.ZIP else format
+        var source = normalized ?: archive
+        var embeddedTemp: File? = null
+        if (normalized == null && ArchivePreparer.sniffFormat(archive) == null) {
+            val embedded = ArchivePreparer.findEmbeddedArchive(archive)
+            if (embedded != null) {
+                val slice = ArchivePreparer.sliceFrom(archive, embedded.offset)
+                if (slice != null) {
+                    embeddedTemp = slice
+                    source = slice
+                    probeFormat = embedded.format
+                }
+            }
+        }
         try {
             ArchiveProbe(source, probeFormat, volumeFiles).use { probe ->
-                if (!probe.isEncrypted()) return Result(null, 0, 0)
+                if (!probe.isEncrypted()) return Result(null, 0, 0, encrypted = false)
                 val total = estimateTotal(archiveName, options)
                 var tried = 0
                 for (candidate in candidates(archiveName, options)) {
-                    if (isCancelled()) return Result(null, tried, total)
+                    if (isCancelled()) return Result(null, tried, total, encrypted = true)
                     tried++
                     onProgress(tried, total, candidate)
                     if (probe.accepts(candidate)) {
-                        return Result(candidate, tried, total)
+                        return Result(candidate, tried, total, encrypted = true)
                     }
                 }
-                return Result(null, tried, total)
+                return Result(null, tried, total, encrypted = true)
             }
         } finally {
             normalized?.delete()
+            embeddedTemp?.delete()
         }
     }
 

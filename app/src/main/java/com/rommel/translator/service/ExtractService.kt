@@ -227,38 +227,42 @@ class ExtractService : Service() {
             var effectivePassword = req.password?.takeIf { it.isNotEmpty() }
             var usedCrack = false
             if (effectivePassword == null) {
-                ExtractStatus.update { it.copy(percent = 10, stage = "尝试常见密码", currentFile = "") }
-                updateNotification("尝试常见密码", 10)
-                updateOverlay("尝试常见密码", 10, req.archiveName)
+                // 不做字典/穷举破解，只尝试密码本中已经记住的密码
+                val savedPasswords = PasswordVault.commonPasswords(this@ExtractService)
+                ExtractStatus.update { it.copy(percent = 10, stage = "尝试密码本密码", currentFile = "") }
+                updateNotification("尝试密码本密码", 10)
+                updateOverlay("尝试密码本密码", 10, req.archiveName)
                 val crackResult = PasswordCracker.crack(
                     archive = prepared.file,
                     format = prepared.format,
                     archiveName = req.archiveName,
                     volumeFiles = prepared.volumeFiles,
                     options = PasswordCracker.Options(
-                        preferred = PasswordVault.commonPasswords(this@ExtractService)
+                        preferred = savedPasswords,
+                        onlyPreferred = true
                     ),
                     isCancelled = { job?.isActive != true },
-                    onProgress = { tried, total, candidate ->
+                    onProgress = { tried, total, _ ->
                         ensureActive()
                         waitIfPaused()
                         val mapped = 10 + ((tried.toLong() * 20) / total.coerceAtLeast(1)).toInt().coerceIn(0, 20)
-                        val cur = "已尝试 $tried 个密码，当前：$candidate"
-                        ExtractStatus.update { it.copy(percent = mapped, stage = "尝试常见密码", currentFile = cur) }
-                        updateNotification("尝试常见密码", mapped, cur)
-                        updateOverlay("尝试常见密码", mapped, cur)
+                        val cur = "正在尝试密码本中的密码（$tried/$total）"
+                        ExtractStatus.update { it.copy(percent = mapped, stage = "尝试密码本密码", currentFile = cur) }
+                        updateNotification("尝试密码本密码", mapped, cur)
+                        updateOverlay("尝试密码本密码", mapped, cur)
                     }
                 )
                 ensureActive()
                 waitIfPaused()
-                if (crackResult.tried > 0) {
-                    // 尝试过候选说明压缩包已加密
+                if (crackResult.encrypted) {
                     if (crackResult.password != null) {
                         effectivePassword = crackResult.password
                         usedCrack = true
                         ExtractStatus.update { it.copy(foundPassword = effectivePassword) }
+                    } else if (savedPasswords.isEmpty()) {
+                        throw IllegalStateException("压缩包已加密，请输入密码")
                     } else {
-                        throw IllegalStateException("未找到常见简单密码，请手动输入密码")
+                        throw IllegalStateException("压缩包已加密，密码本中没有可用密码，请手动输入密码")
                     }
                 }
             }
@@ -283,7 +287,10 @@ class ExtractService : Service() {
 
             ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "") }
             updateOverlay("写入输出目录", 80)
-            val outUri = SafOutput.publishToTree(this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName) { p ->
+            val outUri = SafOutput.publishToTree(
+                this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName,
+                req.outputParentDocId
+            ) { p ->
                 ensureActive()
                 waitIfPaused()
                 val mapped = 80 + (p * 20 / 100)
@@ -354,7 +361,10 @@ class ExtractService : Service() {
         val raw = (e.message ?: "").trim()
         val lower = raw.lowercase()
         return when {
+            raw.contains("密码本中没有可用密码") -> "压缩包已加密，密码本中没有可用密码，请手动输入密码"
             raw.contains("未找到常见简单密码") -> "未找到常见简单密码，请手动输入密码"
+            lower.contains("bad 7z signature") ->
+                "不是有效的 7z 文件（可能文件损坏、缺少分卷或实际是其他格式）"
             lower.contains("password") || lower.contains("密码") || lower.contains("encrypted") ->
                 if (hadPassword) "密码错误，请重试" else "压缩包已加密，请输入密码"
             lower.contains("checksum") || lower.contains("crc") || lower.contains("wrong") ->
@@ -713,6 +723,7 @@ class ExtractService : Service() {
         private const val EXTRA_PASSWORD = "password"
         private const val EXTRA_TREE = "output_tree"
         private const val EXTRA_FOLDER = "output_folder"
+        private const val EXTRA_PARENT = "output_parent"
 
         fun start(context: Context, request: ExtractRequest) {
             val intent = Intent(context, ExtractService::class.java).apply {
@@ -723,6 +734,7 @@ class ExtractService : Service() {
                 putExtra(EXTRA_PASSWORD, request.password)
                 putExtra(EXTRA_TREE, request.outputTreeUri)
                 putExtra(EXTRA_FOLDER, request.outputFolderName)
+                putExtra(EXTRA_PARENT, request.outputParentDocId)
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -805,7 +817,8 @@ class ExtractService : Service() {
                 volumeUris = volumes,
                 password = intent.getStringExtra(EXTRA_PASSWORD),
                 outputTreeUri = tree,
-                outputFolderName = folder
+                outputFolderName = folder,
+                outputParentDocId = intent.getStringExtra(EXTRA_PARENT)
             )
         }
     }
