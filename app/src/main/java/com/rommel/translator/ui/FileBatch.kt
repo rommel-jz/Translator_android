@@ -27,6 +27,13 @@ internal fun FileEntry.requireCurrent(actual: FileEntry?): FileEntry {
     return actual
 }
 
+/** 允许目录返回顺序变化，重复文档 ID 无法可靠核对。 */
+internal fun sameEntries(before: List<FileEntry>, after: List<FileEntry>): Boolean {
+    if (before.size != after.size) return false
+    val remaining = before.associateByTo(hashMapOf()) { it.docId }
+    return remaining.size == before.size && after.all { remaining.remove(it.docId) == it }
+}
+
 internal enum class BrowserSort(val label: String, val description: String) {
     NAME("名称 ↑", "名称升序"),
     TIME("时间 ↓", "最近修改优先"),

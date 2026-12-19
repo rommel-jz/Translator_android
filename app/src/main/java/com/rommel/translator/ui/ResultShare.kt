@@ -44,10 +44,7 @@ internal suspend fun prepareResultShare(
             // 同名文件可能被替换，目录也可能增删文件。查询返回顺序不参与比较。
             for ((id, before) in snapshots) {
                 ensureActive()
-                val after = children(id)
-                val current = after.associateBy { it.docId }
-                check(current.size == after.size && before.size == after.size &&
-                    before.associateBy { it.docId } == current) { "打包期间解压结果已变化，请重新分享" }
+                check(sameEntries(before, children(id))) { "打包期间解压结果已变化，请重新分享" }
             }
             archive
         }

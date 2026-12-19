@@ -1,10 +1,10 @@
 {
-    "versionCode":  47,
-    "versionName":  "0.22.4",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.4/Translator_android-v0.22.4-debug.apk",
+    "versionCode":  48,
+    "versionName":  "0.22.5",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.5/Translator_android-v0.22.5-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.4/Translator_android-v0.22.4-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.4/Translator_android-v0.22.4-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.5/Translator_android-v0.22.5-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.5/Translator_android-v0.22.5-debug.apk"
                 ],
-    "notes":  "分享解压结果时保留空目录，每次单独打包，支持取消。读取不完整或检测到内容变化时停止分享。修复自动解压排队后又出现下载临时文件，最终漏解的问题。曾用 v0.22.0 续解过普通 ZIP 的用户仍建议保留原包，用新版重新解压。"
+    "notes":  "修复停止粘贴或子项失败时可能连同外部新增文件一起删除目标文件夹的问题。现在会保留已复制内容，重试时另建副本。复制前后核对源目录变化，回读副本检查长度和内容。曾用 v0.22.0 续解过普通 ZIP 的用户仍建议保留原包，用新版重新解压。"
 }

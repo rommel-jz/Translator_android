@@ -71,8 +71,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rommel.translator.ExtractStatus
-import com.rommel.translator.archive.availableName
-import com.rommel.translator.archive.copyOutput
 import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
@@ -118,8 +116,10 @@ object SafBrowser {
     }
 
     /** 直接查询指定文档，避免每删除一项都重新扫描整个目录。 */
-    internal fun currentEntry(context: Context, treeUri: Uri, docId: String): FileEntry? = try {
-        queryEntries(context, docUri(treeUri, docId), requireComplete = true)
+    internal fun currentEntry(
+        context: Context, treeUri: Uri, docId: String, rejectPartial: Boolean = false
+    ): FileEntry? = try {
+        queryEntries(context, docUri(treeUri, docId), requireComplete = true, rejectPartial = rejectPartial)
             .singleOrNull()?.takeIf { it.docId == docId }
     } catch (e: CancellationException) {
         throw e
@@ -170,7 +170,7 @@ object SafBrowser {
     fun treeRootId(treeUri: Uri): String = DocumentsContract.getTreeDocumentId(treeUri)
 }
 
-/** 文件管理基础操作：新建文件夹、删除、重命名、复制粘贴（均在 SAF 目录树内） */
+/** 文件管理基础操作：新建文件夹、删除、重命名（均在 SAF 目录树内） */
 object SafOperations {
 
     fun createFolder(context: Context, treeUri: Uri, parentDocId: String, name: String): Boolean {
@@ -201,57 +201,6 @@ object SafOperations {
         // 存储服务可能自动编号，修改扩展名后 MIME 类型也可能变化。
         return SafBrowser.currentEntry(context, treeUri, newId) ?: current.copy(docId = newId, name = newName)
     }
-
-    /** 同一层共用一份文件名集合，避免每复制一个文件就重新扫描整个目录。 */
-    suspend fun copy(
-        context: Context,
-        treeUri: Uri,
-        source: FileEntry,
-        destParentDocId: String,
-        existing: MutableSet<String>,
-        copyRootId: String? = null
-    ) {
-        val coroutineContext = currentCoroutineContext()
-        coroutineContext.ensureActive()
-        val verified = if (copyRootId == null) verify(context, treeUri, source) else source
-        val resolver = context.contentResolver
-        val name = availableName(existing, source.name, source.isDir)
-        val srcUri = SafBrowser.docUri(treeUri, source.docId)
-        val destParentUri = SafBrowser.docUri(treeUri, destParentDocId)
-        if (source.isDir) {
-            // 从解压结果直接跳转时，导航栈可能不含实际的所有祖先。
-            check(source.docId != destParentDocId && source.docId != copyRootId &&
-                (copyRootId != null || !DocumentsContract.isChildDocument(resolver, srcUri, destParentUri))
-            ) { "不能复制到自身或子文件夹" }
-        }
-        val mime = if (source.isDir) DocumentsContract.Document.MIME_TYPE_DIR
-            else source.mime.ifBlank { "application/octet-stream" }
-        val created = DocumentsContract.createDocument(resolver, destParentUri, mime, name)
-            ?: error("无法创建：$name")
-        try {
-            if (source.isDir) {
-                val newDirId = DocumentsContract.getDocumentId(created)
-                val childNames = mutableSetOf<String>()
-                for (child in SafBrowser.listChildren(context, treeUri, source.docId, requireComplete = true)) {
-                    copy(context, treeUri, child, newDirId, childNames, copyRootId ?: newDirId)
-                }
-            } else {
-                val input = resolver.openInputStream(srcUri) ?: error("无法读取源文件")
-                input.use { ins ->
-                    val output = resolver.openOutputStream(created, "wt") ?: error("无法写入文件")
-                    output.use { out ->
-                        copyOutput(ins, out, verified.size.takeIf { it >= 0 }) { coroutineContext.ensureActive() }
-                    }
-                }
-            }
-            existing.add(name)
-        } catch (e: Exception) {
-            // 仅清理本次刚刚创建的未完成副本。
-            runCatching { DocumentsContract.deleteDocument(resolver, created) }
-            throw e
-        }
-    }
-
 }
 
 /** 打开文件的动作：文本在应用内查看，APK 调起安装器，其他交给系统应用 */
@@ -449,7 +398,8 @@ fun FileBrowserScreen(
             try {
                 block()
             } catch (e: CancellationException) {
-                message = "已取消$label，已完成的操作会保留"
+                message = if (label == "粘贴") "已停止粘贴。已复制的内容会保留，重试文件夹时会另建副本。"
+                    else "已取消$label，已完成的操作会保留"
                 throw e
             } catch (e: Exception) {
                 message = "${label}失败：${e.message ?: e.javaClass.simpleName}"
@@ -487,7 +437,8 @@ fun FileBrowserScreen(
             }
             val count = batch.completedCount
             message = if (batch.firstError == null) "已$label $count 项"
-                else "${label}成功 $count 项，失败 ${items.size - count} 项。\n${batch.firstError}"
+                else "${label}成功 $count 项，失败 ${items.size - count} 项。\n${batch.firstError}" +
+                    if (label == "粘贴") "\n请检查已写入的副本，重试文件夹时会另建副本。" else ""
         }
     }
 
@@ -496,10 +447,8 @@ fun FileBrowserScreen(
             message = "不能把文件夹粘贴到自身或其子文件夹"
             return
         }
-        val names = entries.mapTo(mutableSetOf()) { it.name }
-        processBatch(clipboard, "粘贴") { item ->
-            SafOperations.copy(context, treeUri, item, current.first, names)
-        }
+        val session = PasteSession(SafPasteDocuments(context, treeUri), current.first)
+        processBatch(clipboard, "粘贴", session::paste)
     }
 
     suspend fun startRequests(requests: List<ExtractRequest>) {
