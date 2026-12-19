@@ -366,6 +366,7 @@ fun FileBrowserScreen(
     val selecting = selection != null
     var actionItem by remember { mutableStateOf<FileEntry?>(null) }
     var integrityTarget by remember(current) { mutableStateOf<ArchiveFile?>(null) }
+    var checksumTarget by remember(treeUri, current) { mutableStateOf<FileEntry?>(null) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var deleteTargets by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
     var compressTargets by remember(current) { mutableStateOf<List<FileEntry>>(emptyList()) }
@@ -1086,6 +1087,9 @@ fun FileBrowserScreen(
     integrityTarget?.let { archive ->
         ZipIntegrityDialog(archive) { integrityTarget = null }
     }
+    checksumTarget?.let { item ->
+        FileChecksumDialog(treeUri, item) { checksumTarget = null }
+    }
 
     // 操作菜单
     actionItem?.let { item ->
@@ -1121,6 +1125,13 @@ fun FileBrowserScreen(
                         ) { Text("检测完整性") }
                     }
                     if (!item.isDir) {
+                        TextButton(
+                            onClick = {
+                                actionItem = null
+                                checksumTarget = item
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("计算 SHA-256") }
                         TextButton(
                             onClick = {
                                 actionItem = null

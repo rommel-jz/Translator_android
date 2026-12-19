@@ -1,11 +1,11 @@
 {
-    "versionCode":  49,
-    "versionName":  "0.22.6",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.6/Translator_android-v0.22.6-debug.apk",
+    "versionCode":  50,
+    "versionName":  "0.22.7",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.7/Translator_android-v0.22.7-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.6/Translator_android-v0.22.6-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.6/Translator_android-v0.22.6-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.7/Translator_android-v0.22.7-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.7/Translator_android-v0.22.7-debug.apk"
                 ],
-    "notes":  "更新下载可取消，切换镜像会重置进度。修复新版下载失败后可能重新安装旧包的问题，下载和重装前检查版本和文件内容。v0.22.5 已修复停止粘贴时误删整个目标文件夹的问题。",
-    "apkSha256":  "fcbfae30ea7894f518890d0b15cac00e0e33cdfa33f9c967b387b2acf79235f4"
+    "notes":  "文件页新增「计算 SHA-256」。可复制完整结果，粘贴发布方提供的值进行比对，支持 sha256: 前缀。大文件显示进度并可取消。计算只在本机进行，不上传文件。",
+    "apkSha256":  "d533b70679e5e9a7dff7303d146bbe7510826e71e1d4a5722ca006f68c8878f4"
 }
