@@ -88,7 +88,7 @@ object SafOutput {
         treeUri: Uri,
         folderName: String,
         parentDocId: String? = null,
-        onFileWritten: ((Uri) -> Unit)? = null,
+        onFileWritten: ((Uri, Long) -> Unit)? = null,
         onProgress: (Int) -> Unit
     ): Published {
         val resolver = context.contentResolver
@@ -96,12 +96,12 @@ object SafOutput {
             ?: DocumentsContract.getTreeDocumentId(treeUri)
         val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
 
-        val trackForInstall = onFileWritten != null
+        val keepSeparate = onFileWritten != null
         // 自动清理的任务独占一个新目录，避免覆盖或接管同名目录中的旧文件。
         var title = folderName
         var existing = findChild(resolver, treeUri, rootDocId, title)
         var suffix = 1
-        while (trackForInstall && existing != null) {
+        while (keepSeparate && existing != null) {
             title = "$folderName (${suffix++})"
             existing = findChild(resolver, treeUri, rootDocId, title)
         }
@@ -113,20 +113,19 @@ object SafOutput {
                 resolver, parentDocUri, DocumentsContract.Document.MIME_TYPE_DIR, title
             ) ?: throw IllegalStateException("无法在输出目录创建文件夹：$title")
         }
-        if (trackForInstall) createdDirs.add(outDocUri)
+        if (keepSeparate) createdDirs.add(outDocUri)
         val outDirId = DocumentsContract.getDocumentId(outDocUri)
 
         val files = sourceDir.walkTopDown().filter { it.isFile }
         val total = files.count().coerceAtLeast(1)
         files.forEachIndexed { idx, f ->
             val rel = f.relativeTo(sourceDir).path.replace('\\', '/')
-            val docUri = ensureChild(resolver, treeUri, outDirId, rel, if (trackForInstall) createdDirs else null)
-            val ok = resolver.openOutputStream(docUri, "wt")?.use { os ->
+            val docUri = ensureChild(resolver, treeUri, outDirId, rel, if (keepSeparate) createdDirs else null)
+            val copied = resolver.openOutputStream(docUri, "wt")?.use { os ->
                 f.inputStream().use { it.copyTo(os) }
-                true
-            } ?: false
-            if (!ok) throw IllegalStateException("无法写入文件：$rel")
-            onFileWritten?.invoke(docUri)
+            } ?: throw IllegalStateException("无法写入文件：$rel")
+            if (copied != f.length()) throw IllegalStateException("文件写入不完整：$rel")
+            onFileWritten?.invoke(docUri, copied)
             onProgress((idx + 1) * 100 / total)
         }
         return Published(outDocUri, title, createdDirs)

@@ -39,10 +39,12 @@ import com.rommel.translator.R
 import com.rommel.translator.archive.ArchiveExtractor
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ArchivePreparer
+import com.rommel.translator.archive.CleanupDocuments
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.InstallCleanup
 import com.rommel.translator.archive.PasswordCracker
 import com.rommel.translator.archive.SafOutput
+import com.rommel.translator.archive.SourceCleanup
 import com.rommel.translator.archive.isDecoderMemoryLimit
 import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
@@ -213,8 +215,9 @@ class ExtractService : Service() {
             updateOverlay("准备压缩包", 0, req.archiveName)
 
             val cleanupEnabled = InstallCleanup.enabled(this@ExtractService)
-            val sources = if (cleanupEnabled) req.volumeUris.mapNotNull {
-                InstallCleanup.snapshot(this@ExtractService, it)
+            val deleteRequested = SourceCleanup.enabled(this@ExtractService)
+            val sources = if (cleanupEnabled || deleteRequested) req.volumeUris.mapNotNull {
+                CleanupDocuments.snapshot(this@ExtractService, it)
             } else emptyList()
             val prepared = ArchivePreparer.prepare(
                 this@ExtractService, req.volumeUris, req.format, req.archiveName, workDir
@@ -295,12 +298,21 @@ class ExtractService : Service() {
             updateOverlay("写入输出目录", 80)
             val trackForInstall = cleanupEnabled && InstallCleanup.enabled(this@ExtractService) &&
                 outDir.walkTopDown().any { it.isFile && it.extension.equals("apk", ignoreCase = true) }
+            val deleteAfterExtract = deleteRequested && SourceCleanup.enabled(this@ExtractService)
             val recorder = if (trackForInstall) InstallCleanup.Recorder(this@ExtractService, workDir) else null
             var stage = "解压完成"
+            var outputVerified = true
             val published = recorder.use { log ->
+                val checkWritten: ((Uri, Long) -> Unit)? = if (deleteAfterExtract || log != null) {
+                    { uri, expectedSize ->
+                        val entry = CleanupDocuments.snapshot(this@ExtractService, uri)
+                        if (entry?.size != expectedSize) outputVerified = false
+                        log?.add(entry?.takeIf { it.size == expectedSize })
+                    }
+                } else null
                 val output = SafOutput.publishToTree(
                     this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName,
-                    req.outputParentDocId, log?.let { it::add }
+                    req.outputParentDocId, checkWritten
                 ) { p ->
                     ensureActive()
                     waitIfPaused()
@@ -310,19 +322,35 @@ class ExtractService : Service() {
                     updateOverlay("写入输出目录", mapped)
                 }
                 ensureActive()
-                if (log != null && !log.register(output, sources, req.volumeUris.size)) {
-                    stage = "解压完成，无法核对文件，已跳过自动清理"
+                val deferred = SourceCleanup.sourcesForInstall(sources, deleteAfterExtract)
+                if (log != null && !log.register(output, deferred, if (deleteAfterExtract) 0 else req.volumeUris.size)) {
+                    stage += "，无法登记安装后清理"
                 }
                 output
             }
+            waitIfPaused()
+            ensureActive()
+            // 到这里所有目标流都已关闭。清理失败单独报告，不重跑已经成功的解压任务。
+            PendingExtractStore.clear(this@ExtractService)
+            val cleanup = SourceCleanup.remove(
+                sources, req.volumeUris.size, deleteAfterExtract && SourceCleanup.enabled(this@ExtractService),
+                outputVerified,
+                snapshot = { CleanupDocuments.snapshot(this@ExtractService, Uri.parse(it)) },
+                canDelete = { CleanupDocuments.supportsDelete(this@ExtractService, Uri.parse(it)) },
+                delete = {
+                    ensureActive()
+                    SourceCleanup.enabled(this@ExtractService) && CleanupDocuments.delete(this@ExtractService, Uri.parse(it))
+                }
+            )
+            if (cleanup.notice.isNotBlank()) stage += "，${cleanup.notice}"
             val outUri = published.uri
             ExtractStatus.update {
                 it.copy(
                     running = false, paused = false, done = true, percent = 100,
-                    stage = stage, currentFile = "", outputUri = outUri, outputFolderName = published.title
+                    stage = stage, currentFile = "", outputUri = outUri, outputFolderName = published.title,
+                    sourceUris = req.volumeUris.drop(cleanup.deleted)
                 )
             }
-            PendingExtractStore.clear(this@ExtractService)
             // 记住解压成功的密码
             if (effectivePassword != null) {
                 PasswordVault.save(this@ExtractService, req.archiveName, effectivePassword)
@@ -341,9 +369,9 @@ class ExtractService : Service() {
                     )
                 )
             }
-            updateOverlay("解压完成", 100, published.title)
+            updateOverlay(stage, 100, published.title)
             postFinalNotification(
-                "解压完成", "已解压到：${published.title}（点击查看）",
+                stage, "已解压到：${published.title}（点击查看）",
                 openResultTree = req.outputTreeUri.toString(),
                 openResultDoc = outDocId,
                 openResultTitle = published.title

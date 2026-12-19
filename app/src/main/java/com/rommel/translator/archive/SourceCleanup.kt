@@ -1,0 +1,75 @@
+package com.rommel.translator.archive
+
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+
+/** 仅处理本次解压请求中记录的源文件，保留分卷顺序以便报告未删除的部分。 */
+internal object SourceCleanup {
+    private const val KEY = "delete_sources_after_extract"
+
+    fun enabled(context: Context) =
+        context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE).getBoolean(KEY, false)
+
+    fun setEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE).edit().putBoolean(KEY, enabled).apply()
+    }
+
+    data class Result(val deleted: Int, val notice: String)
+
+    fun sourcesForInstall(sources: List<TrackedFile>, deleteAfterExtract: Boolean) =
+        if (deleteAfterExtract) emptyList() else sources
+
+    fun remove(
+        sources: List<TrackedFile>, count: Int, enabled: Boolean, verified: Boolean,
+        snapshot: (String) -> TrackedFile?,
+        canDelete: (String) -> Boolean,
+        delete: (String) -> Boolean
+    ): Result {
+        if (!enabled || count == 0) return Result(0, "")
+        if (!verified) return Result(0, "无法核对输出文件大小，已保留原包")
+        if (sources.size != count || sources.distinctBy { it.uri }.size != count ||
+            sources.any { it.modified <= 0 || snapshot(it.uri) != it }
+        ) return Result(0, "原包有变化或无法核对，已保留原包")
+        if (sources.any { !canDelete(it.uri) }) return Result(0, "没有删除权限，已保留原包")
+        // 先核对整组，再逐卷复核。存储服务不提供跨文档的原子删除。
+        for ((index, source) in sources.withIndex()) {
+            if (snapshot(source.uri) != source || !delete(source.uri)) {
+                return Result(index, if (index == 0) "原包未删除，请检查文件和删除权限"
+                    else "已删除 $index 个分卷，剩余 ${count - index} 个未删除")
+            }
+        }
+        return Result(count, if (count == 1) "已删除原压缩包" else "已删除全部 $count 个分卷")
+    }
+}
+
+/** 验证 SAF 文档自身的 ID 和元数据，不依赖安装器或已安装应用列表。 */
+internal object CleanupDocuments {
+    private val projection = arrayOf(
+        Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
+        Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED
+    )
+
+    fun snapshot(context: Context, uri: Uri): TrackedFile? = runCatching {
+        if (uri.scheme != "content" || (!DocumentsContract.isTreeUri(uri) &&
+                !DocumentsContract.isDocumentUri(context, uri))) return null
+        val id = DocumentsContract.getDocumentId(uri)
+        context.contentResolver.query(uri, projection, null, null, null)?.use { c ->
+            if (!c.moveToFirst() || c.getString(0) != id) return null
+            if (c.isNull(1) || c.isNull(2) || c.getString(2) == Document.MIME_TYPE_DIR) return null
+            if (c.isNull(3) || c.getLong(3) < 0) return null
+            TrackedFile(uri.toString(), c.getString(1), c.getLong(3), if (c.isNull(4)) 0L else c.getLong(4))
+        }
+    }.getOrNull()
+
+    fun supportsDelete(context: Context, uri: Uri): Boolean = runCatching {
+        context.contentResolver.query(uri, arrayOf(Document.COLUMN_FLAGS), null, null, null)?.use { c ->
+            c.moveToFirst() && (c.getInt(0) and Document.FLAG_SUPPORTS_DELETE) != 0
+        } == true
+    }.getOrDefault(false)
+
+    fun delete(context: Context, uri: Uri): Boolean = runCatching {
+        DocumentsContract.deleteDocument(context.contentResolver, uri)
+    }.getOrDefault(false)
+}

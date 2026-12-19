@@ -78,6 +78,7 @@ import com.rommel.translator.archive.ArchivePreviewLoader
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.InstallCleanup
+import com.rommel.translator.archive.SourceCleanup
 import com.rommel.translator.archive.SafFileRepository
 import com.rommel.translator.archive.VolumeResolver
 import com.rommel.translator.prefs.FolderPrefs
@@ -162,6 +163,8 @@ fun ExtractScreen() {
 
     var cleanupEnabled by remember { mutableStateOf(InstallCleanup.enabled(context)) }
     var confirmCleanup by rememberSaveable { mutableStateOf(false) }
+    var deleteSources by remember { mutableStateOf(SourceCleanup.enabled(context)) }
+    var confirmDeleteSources by rememberSaveable { mutableStateOf(false) }
     val installApk = rememberApkInstaller {
         browserTarget = null
         selectedTab = TAB_HOME
@@ -334,6 +337,10 @@ fun ExtractScreen() {
         val groups = archiveGroupsOf(batch)
         if (groups.size != 1) return@LaunchedEffect
         startIncomingExtraction(groups.first(), targetTree)
+    }
+
+    LaunchedEffect(status.done) {
+        if (status.done) refreshKey++
     }
 
     LaunchedEffect(treeUriString, refreshKey, resumeTick, selectedTab, browserTarget) {
@@ -742,6 +749,30 @@ fun ExtractScreen() {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
+                                "解压成功后删除原压缩包",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = deleteSources,
+                                onCheckedChange = { enabled ->
+                                    if (enabled) confirmDeleteSources = true
+                                    else {
+                                        SourceCleanup.setEnabled(context, false)
+                                        deleteSources = false
+                                    }
+                                }
+                            )
+                        }
+                        Text(
+                            "解压并写入成功后立即删除原包和同组分卷，保留解出的文件。无需安装 APK，失败或取消时保留原包。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
                                 "安装成功后自动清理",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
@@ -760,17 +791,34 @@ fun ExtractScreen() {
                             )
                         }
                         Text(
-                            "只对开启后新解压的文件生效。通过译盒安装全部 APK 并收到成功确认后，删除本次解出的文件、原压缩包和同组分卷。取消、失败或未收到确认时保留文件。",
+                            if (deleteSources) "通过译盒安装本次新解出的全部 APK 后，再清理解出的文件。原包在解压成功时已单独处理。"
+                            else "通过译盒安装本次新解出的全部 APK 并收到成功确认后，删除解出的文件、原压缩包和同组分卷。取消或失败时保留文件。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
+                if (confirmDeleteSources) {
+                    AlertDialog(
+                        onDismissRequest = { confirmDeleteSources = false },
+                        title = { Text("解压后立即删除原包？") },
+                        text = { Text("从下次解压开始，文件全部写入成功后会直接删除原包和同组分卷，包括当作压缩包使用的图片或视频。即使之后没有安装 APK，原包也已删除。此操作无法撤销。") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                SourceCleanup.setEnabled(context, true)
+                                deleteSources = true
+                                confirmDeleteSources = false
+                            }) { Text("确认开启") }
+                        },
+                        dismissButton = { TextButton(onClick = { confirmDeleteSources = false }) { Text("取消") } }
+                    )
+                }
                 if (confirmCleanup) {
                     AlertDialog(
                         onDismissRequest = { confirmCleanup = false },
                         title = { Text("开启安装后自动清理？") },
-                        text = { Text("安装成功后会直接删除本次解出的 APK、说明等文件，以及原压缩包和全部分卷。用作压缩包的原图或视频也会删除。此操作无法撤销。") },
+                        text = { Text(if (deleteSources) "安装成功后还会删除本次解出的 APK、说明等文件。此操作无法撤销。"
+                            else "安装成功后会直接删除本次解出的 APK、说明等文件，以及原压缩包和全部分卷。用作压缩包的原图或视频也会删除。此操作无法撤销。") },
                         confirmButton = {
                             TextButton(onClick = {
                                 InstallCleanup.setEnabled(context, true)

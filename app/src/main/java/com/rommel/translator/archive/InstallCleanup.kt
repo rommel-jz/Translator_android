@@ -25,20 +25,19 @@ internal object InstallCleanup {
     fun batchId(context: Context, uri: Uri): String? =
         if (enabled(context)) prefs(context).getString(uri.toString(), null) else null
 
-    private val projection = arrayOf(
-        Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
-        Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED
-    )
-
-    fun snapshot(context: Context, uri: Uri): TrackedFile? = runCatching {
-        if (!DocumentsContract.isDocumentUri(context, uri)) return null
-        context.contentResolver.query(uri, projection, null, null, null)?.use { c ->
-            if (!c.moveToFirst() || c.getString(0) != DocumentsContract.getDocumentId(uri)) return null
-            if (c.isNull(1) || c.isNull(2) || c.getString(2) == Document.MIME_TYPE_DIR) return null
-            if (c.isNull(3) || c.getLong(3) < 0 || c.isNull(4) || c.getLong(4) <= 0) return null
-            TrackedFile(uri.toString(), c.getString(1), c.getLong(3), c.getLong(4))
-        }
-    }.getOrNull()
+    /** 同一 APK 从另一个已授权目录打开时，树 URI 不同，文档提供方和文档 ID 不变。 */
+    fun registeredApk(context: Context, uri: Uri): Uri? {
+        if (!enabled(context)) return null
+        if (batchId(context, uri) != null) return uri
+        val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+        return prefs(context).all.keys.asSequence()
+            .filter { it.startsWith("content://") }
+            .map(Uri::parse)
+            .firstOrNull { candidate ->
+                candidate.authority == uri.authority &&
+                    runCatching { DocumentsContract.getDocumentId(candidate) }.getOrNull() == id
+            }
+    }
 
     /** 先写入本次工作目录。仅在发布全部完成后启用清单，失败或取消时随工作目录清掉。 */
     class Recorder(private val context: Context, workDir: File) : AutoCloseable {
@@ -46,10 +45,9 @@ internal object InstallCleanup {
         private val stream = runCatching { file.outputStream().buffered() }.getOrNull()
         private var writer = stream?.let { InstallCleanupPlan.Writer(it) }
 
-        fun add(uri: Uri) {
+        fun add(entry: TrackedFile?) {
             val log = writer ?: return
-            val entry = snapshot(context, uri)
-            if (entry == null || runCatching { log.add(entry) }.isFailure) writer = null
+            if (entry == null || entry.modified <= 0 || runCatching { log.add(entry) }.isFailure) writer = null
         }
 
         fun register(published: SafOutput.Published, sources: List<TrackedFile>, sourceCount: Int): Boolean {
@@ -96,10 +94,11 @@ internal object InstallCleanup {
         fun active() = batchId(context, apk) == id && !ExtractStatus.state.value.running
         val result = plan.afterInstall(
             apk.toString(), enabled(context), confirmed, store.getStringSet(key, emptySet()).orEmpty(),
-            snapshot = { snapshot(context, Uri.parse(it)) },
+            snapshot = { CleanupDocuments.snapshot(context, Uri.parse(it)) },
             forEachOutput = { visit -> read(visit) },
             deleteFile = { active() && delete(context, Uri.parse(it)) },
-            deleteIfEmpty = { active() && deleteEmptyDirectory(context, Uri.parse(it)) }
+            deleteIfEmpty = { active() && deleteEmptyDirectory(context, Uri.parse(it)) },
+            canDeleteSource = { CleanupDocuments.supportsDelete(context, Uri.parse(it)) }
         )
         when (result) {
             CleanupResult.Keep -> Unit
@@ -120,7 +119,7 @@ internal object InstallCleanup {
 
     private fun delete(context: Context, uri: Uri): Boolean = runCatching {
         enabled(context) && !ExtractStatus.state.value.running &&
-            DocumentsContract.deleteDocument(context.contentResolver, uri)
+            CleanupDocuments.delete(context, uri)
     }.getOrDefault(false)
 
     private fun deleteEmptyDirectory(context: Context, uri: Uri): Boolean = runCatching {

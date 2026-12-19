@@ -75,7 +75,8 @@ internal data class InstallCleanupPlan(
         snapshot: (String) -> TrackedFile?,
         forEachOutput: ((TrackedFile) -> Unit) -> Unit,
         deleteFile: (String) -> Boolean,
-        deleteIfEmpty: (String) -> Boolean
+        deleteIfEmpty: (String) -> Boolean,
+        canDeleteSource: (String) -> Boolean = { true }
     ): CleanupResult {
         if (!enabled || !confirmed || apks.none { it.uri == target }) return CleanupResult.Keep
         if (apks.any { snapshot(it.uri) != it }) return CleanupResult.Keep
@@ -83,20 +84,15 @@ internal data class InstallCleanupPlan(
         val remaining = apks.count { it.uri !in completed }
         if (remaining > 0) return CleanupResult.Wait(completed, remaining)
 
-        // 只在所有源卷都能复核时清理原包，不通过文件名搜索其他文件。
-        val intact = sources.size == sourceCount && sources.all { snapshot(it.uri) == it }
         var deleted = 0
         var fileCount = 0
         forEachOutput { file ->
             fileCount++
             if (snapshot(file.uri) == file && deleteFile(file.uri)) deleted++
         }
-        if (intact) {
-            for (source in sources) {
-                if (snapshot(source.uri) != source || !deleteFile(source.uri)) break
-                deleted++
-            }
-        }
+        deleted += SourceCleanup.remove(
+            sources, sourceCount, enabled, confirmed, snapshot, canDeleteSource, deleteFile
+        ).deleted
         var removedRoot = false
         for (directory in directories.asReversed()) {
             removedRoot = deleteIfEmpty(directory)

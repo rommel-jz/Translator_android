@@ -1,10 +1,10 @@
 {
-  "versionCode": 31,
-  "versionName": "0.20",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.20/Translator_android-v0.20-debug.apk",
+  "versionCode": 32,
+  "versionName": "0.21",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.21/Translator_android-v0.21-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.20/Translator_android-v0.20-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.20/Translator_android-v0.20-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.21/Translator_android-v0.21-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.21/Translator_android-v0.21-debug.apk"
   ],
-  "notes": "自动识别 JPG、PNG、MP4 等文件中附带的压缩包，可预览和解压。设置中新增「安装成功后自动清理」，默认关闭。开启后通过译盒安装本次新解出的全部 APK，系统确认成功后清理本次解出的文件、原压缩包和同组分卷。"
+  "notes": "新增独立开关「解压成功后删除原压缩包」，默认关闭。文件全部写入并核对后立即删除原包和同组分卷，无需安装 APK。安装后清理改用 Android 安装会话确认结果，支持显示准备进度。"
 }
