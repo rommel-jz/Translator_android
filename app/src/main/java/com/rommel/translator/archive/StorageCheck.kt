@@ -17,6 +17,43 @@ internal object StorageCheck {
         return if (Long.MAX_VALUE - expanded < extra) Long.MAX_VALUE else expanded + extra
     }
 
+    /** 预览时原包尚未缓存。直写是否可用需启动时检查整个目录，不能因暂存空间不足误判直写。 */
+    data class Preview(
+        val count: Int, val output: Long, val staged: Long, val shared: Boolean, val direct: Boolean,
+        private val unknownOutput: Boolean, private val unknownCache: Boolean
+    ) {
+        private fun label(bytes: Long, lowerBound: Boolean) = when {
+            !lowerBound -> "约 ${size(bytes)}"
+            bytes > 0 -> "至少 ${size(bytes)}"
+            else -> "大小未知"
+        }
+
+        val outputLabel get() = label(output, unknownOutput)
+        val stagedLabel get() = label(staged, unknownOutput || unknownCache)
+
+        fun insufficient(phone: Long?, target: Long?): Boolean {
+            val required = when {
+                !direct -> staged
+                shared -> output
+                else -> 0L
+            }
+            return (phone != null && phone in 0 until required) ||
+                (!shared && target != null && target in 0 until output)
+        }
+    }
+
+    fun preview(
+        info: ArchivePreview, selected: Collection<PreviewEntry>, cached: Long?,
+        shared: Boolean, mayWriteDirectly: Boolean
+    ): Preview {
+        val entries = if (selected.isEmpty()) info else EntrySelection(selected.toList()).estimate()
+        val cache = cached?.takeIf { it > 0 } ?: 0L
+        val remaining = remainingNeeded(cache, entries.totalSize, shared, entries.largestFile)
+        val staged = if (remaining > Long.MAX_VALUE - cache) Long.MAX_VALUE else cache + remaining
+        return Preview(entries.totalCount, entries.totalSize, staged, shared,
+            mayWriteDirectly && selected.isEmpty(), entries.hasUnknownSize, cache == 0L)
+    }
+
     fun size(bytes: Long): String = when {
         bytes >= 1024L * 1024 * 1024 -> String.format(Locale.ROOT, "%.2f GB", bytes / 1073741824.0)
         bytes < 1024 * 1024 -> "${(bytes + 1023) / 1024} KB"
@@ -38,15 +75,18 @@ internal object StorageCheck {
 
     fun isPrimary(tree: Uri) = volumeId(tree).equals("primary", ignoreCase = true)
 
+    fun outputAvailable(context: Context, tree: Uri): Long? {
+        val id = volumeId(tree) ?: return null
+        if (isPrimary(tree)) return context.cacheDir.usableSpace
+        if (Build.VERSION.SDK_INT < 30) return null
+        val storage = context.getSystemService(StorageManager::class.java) ?: return null
+        val target = storage.storageVolumes.find { it.uuid.equals(id, true) }?.directory ?: return null
+        return target.takeIf { it.canRead() }?.usableSpace
+    }
+
     fun checkOutput(context: Context, tree: Uri, bytes: Long) {
-        val id = volumeId(tree) ?: return
-        if (isPrimary(tree)) {
-            check(bytes, context.cacheDir, "手机存储")
-        } else if (Build.VERSION.SDK_INT >= 30) {
-            val storage = context.getSystemService(StorageManager::class.java) ?: return
-            val target = storage.storageVolumes.find { it.uuid.equals(id, true) }?.directory ?: return
-            if (target.canRead()) check(bytes, target, "目标存储")
-        }
+        val free = outputAvailable(context, tree) ?: return
+        problem(bytes, free, if (isPrimary(tree)) "手机存储" else "目标存储")?.let { error(it) }
     }
 
     fun estimate(prepared: ArchivePreparer.Prepared, name: String, password: String?): Long? =

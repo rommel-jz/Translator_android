@@ -52,6 +52,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -72,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.availableName
 import com.rommel.translator.archive.copyOutput
+import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.SafFileRepository
@@ -402,6 +404,7 @@ fun FileBrowserScreen(
     val listState = key(current, sort, query) { rememberLazyListState() }
     val selecting = selection != null
     var actionItem by remember { mutableStateOf<FileEntry?>(null) }
+    var integrityTarget by remember(current) { mutableStateOf<ArchiveFile?>(null) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var deleteTargets by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
     var compressTargets by remember(current) { mutableStateOf<List<FileEntry>>(emptyList()) }
@@ -1119,8 +1122,16 @@ fun FileBrowserScreen(
         }
     }
 
+    integrityTarget?.let { archive ->
+        ZipIntegrityDialog(archive) { integrityTarget = null }
+    }
+
     // 操作菜单
     actionItem?.let { item ->
+        val directory = entries
+        val inspectable by produceState(false, item, directory) {
+            value = withContext(Dispatchers.Default) { canInspectZip(item, directory) }
+        }
         AlertDialog(
             onDismissRequest = { actionItem = null },
             title = {
@@ -1137,6 +1148,16 @@ fun FileBrowserScreen(
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) { Text(if (candidate && probedFormats[item.docId] == null) "尝试解压" else "解压") }
+                    }
+                    if (inspectable && !loading) {
+                        TextButton(
+                            onClick = {
+                                actionItem = null
+                                integrityTarget = ArchiveFile(item.name, SafBrowser.docUri(treeUri, item.docId),
+                                    item.size, ArchiveFormat.ZIP)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("检测完整性") }
                     }
                     if (!item.isDir) {
                         TextButton(

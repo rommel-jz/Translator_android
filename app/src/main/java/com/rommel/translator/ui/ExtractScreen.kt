@@ -149,6 +149,7 @@ fun ExtractScreen() {
     }
     var savingIncoming by remember { mutableStateOf(false) }
     var previewLoading by remember { mutableStateOf(false) }
+    var integrityTarget by remember { mutableStateOf<ArchiveFile?>(null) }
     var previewInfo by remember { mutableStateOf<ArchivePreview?>(null) }
     var previewSource by remember { mutableStateOf<Pair<ArchiveFile, ExtractRequest>?>(null) }
     var taskCenter by rememberSaveable { mutableStateOf(false) }
@@ -1135,6 +1136,7 @@ fun ExtractScreen() {
                                         ))
                                     },
                                     enabled = !previewLoading && target != null,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                                     shape = RoundedCornerShape(14.dp),
                                     modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                                 ) { Text("开始解压", fontWeight = FontWeight.SemiBold) }
@@ -1164,6 +1166,13 @@ fun ExtractScreen() {
                                     },
                                     enabled = !previewLoading && target != null
                                 ) { Text(if (previewLoading) "读取中…" else "预览") }
+                                if (canInspectZip(archive.volumes.singleOrNull()?.name, archive.volumeIssue)) {
+                                    TextButton(
+                                        onClick = { integrityTarget = archive },
+                                        enabled = !previewLoading,
+                                        contentPadding = PaddingValues(horizontal = 4.dp)
+                                    ) { Text("检测完整性") }
+                                }
                             }
                         }
                     }
@@ -1186,6 +1195,9 @@ fun ExtractScreen() {
         )
     }
 
+    integrityTarget?.let { archive ->
+        ZipIntegrityDialog(archive) { integrityTarget = null }
+    }
     val source = previewSource
     val info = previewInfo
     if (source != null && info != null) {
@@ -1193,7 +1205,8 @@ fun ExtractScreen() {
             previewInfo = null
             previewSource = null
         }
-        ArchiveContentsDialog(source.first, source.second.password, info, canExtract = !status.running,
+        ArchiveContentsDialog(source.first, source.second.password, info, request = source.second,
+            canExtract = !status.running,
             onExtract = { entries ->
                 taskDismissed = false
                 ensureNotifPermission()

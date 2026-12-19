@@ -26,8 +26,15 @@ internal class DirectZip private constructor(
 
     private val buffer = ByteArray(64 * 1024)
 
-    fun unchanged(current: FileChannel, check: () -> Unit) =
-        current.size() == layout.zipEnd && fingerprint(current, layout, check) == fingerprint
+    /** 可在关闭原句柄后复核当前文档，无需保留原通道和整个条目列表。 */
+    class Identity(private val layout: ArchiveExtractor.ZipLayout, private val expected: String) {
+        fun matches(current: FileChannel, check: () -> Unit) =
+            current.size() == layout.zipEnd && fingerprint(current, layout, check) == expected
+    }
+
+    val identity = Identity(layout, fingerprint)
+
+    fun unchanged(current: FileChannel, check: () -> Unit) = identity.matches(current, check)
 
     /** 只访问指定条目的本地头及数据，恢复时无需顺序解码之前的条目。 */
     fun write(item: Item, output: OutputStream, onBytes: (Long) -> Unit) {
@@ -45,17 +52,20 @@ internal class DirectZip private constructor(
         private const val MAX_ENTRIES = 20_000
         private const val MAX_CENTRAL_BYTES = 4 * 1024 * 1024
 
-        /** 不适合直写时返回 null，由调用方在创建任何输出前选择旧流程。 */
-        fun open(channel: FileChannel, check: () -> Unit): DirectZip? {
-            check()
-            val length = try { channel.size() } catch (_: IOException) { return null }
-            val layout = ArchiveExtractor.findZipLayout(length, 65_557) { offset, size ->
+        fun layout(channel: FileChannel, length: Long) =
+            ArchiveExtractor.findZipLayout(length, 65_557) { offset, size ->
                 val target = ByteBuffer.allocate(size)
                 while (target.hasRemaining()) {
                     if (channel.read(target, offset + target.position()) <= 0) throw IOException("无法定位 ZIP 目录")
                 }
                 target.array()
-            } ?: return null
+            }
+
+        /** 不适合直写时返回 null，由调用方在创建任何输出前选择旧流程。 */
+        fun open(channel: FileChannel, check: () -> Unit): DirectZip? {
+            check()
+            val length = try { channel.size() } catch (_: IOException) { return null }
+            val layout = layout(channel, length) ?: return null
             if (layout.shift != 0L || layout.zipEnd != length || layout.entryCount !in 1L..MAX_ENTRIES.toLong() ||
                 layout.centralSize > MAX_CENTRAL_BYTES) return null
 
@@ -90,7 +100,11 @@ internal class DirectZip private constructor(
                 if (entry.isDirectory) {
                     check()
                     val end = headers.getOrNull(index + 1)?.offset ?: layout.centralOffset
-                    ArchiveExtractor.verifyZipDirectory(channel, entry, end, charset)
+                    try {
+                        ArchiveExtractor.verifyZipDirectory(channel, entry, end, charset)
+                    } catch (e: IOException) {
+                        throw IOException("ZIP 目录校验失败「${items[index].path}」：${e.message}", e)
+                    }
                 }
             }
             val fingerprint = fingerprint(channel, layout, check)

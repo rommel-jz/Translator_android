@@ -26,9 +26,13 @@ import androidx.compose.ui.window.DialogProperties
 import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ArchivePreview
 import com.rommel.translator.archive.ArchivePreviewLoader
+import com.rommel.translator.archive.CleanupDocuments
 import com.rommel.translator.archive.EntrySelection
+import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.PreviewEntry
 import com.rommel.translator.archive.StorageCheck
+import com.rommel.translator.archive.VolumeResolver
+import com.rommel.translator.prefs.ExtractionOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -59,6 +63,7 @@ internal fun ArchiveContentsDialog(
     archive: ArchiveFile,
     password: String?,
     initial: ArchivePreview,
+    request: ExtractRequest,
     canExtract: Boolean,
     onExtract: (List<PreviewEntry>) -> Unit,
     onClose: () -> Unit
@@ -74,11 +79,26 @@ internal fun ArchiveContentsDialog(
     var input by remember { mutableStateOf("") }
     var apkOnly by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
-    var available by remember { mutableStateOf<Long?>(null) }
     // 同名条目可以共存，搜索和翻页都沿用全包文件序号。
     var selected by remember { mutableStateOf(emptyMap<Int, PreviewEntry>()) }
-    LaunchedEffect(Unit) {
-        available = withContext(Dispatchers.IO) { context.cacheDir.usableSpace }
+    val space by produceState<PreviewStorage?>(null, request) {
+        value = withContext(Dispatchers.IO) {
+            val tree = request.outputTreeUri
+            val shared = StorageCheck.isPrimary(tree)
+            val phone = context.cacheDir.usableSpace
+            val target = if (shared) phone else runCatching { StorageCheck.outputAvailable(context, tree) }.getOrNull()
+            val nested = ExtractionOptions.enabled(context, ExtractionOptions.NESTED)
+            // 只读取已有预览和源文件元数据。压缩方法、偏移等直写条件留到启动时确定。
+            val candidate = !nested && request.archiveName.endsWith(".zip", true) &&
+                tree.authority == "com.android.externalstorage.documents" && initial.selectable &&
+                initial.entries.all { it.zipCrc32 != null }
+            val source = request.volumeUris.singleOrNull()?.takeIf { candidate }?.let {
+                CleanupDocuments.snapshot(context, it)
+            }
+            // 图片、视频等容器可能只缓存有效区段，不能按整个容器大小判定不足。
+            val cached = (source?.size ?: archive.size).takeUnless { VolumeResolver.isProbeCandidate(archive.name) }
+            PreviewStorage(shared, phone, target, cached, source != null && source.size > 0 && source.modified > 0, nested)
+        }
     }
 
     fun notifyUser(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
@@ -145,9 +165,9 @@ internal fun ArchiveContentsDialog(
                     TextButton(onClick = onClose) { Text("关闭") }
                 }
                 if (loading) LinearProgressIndicator(Modifier.fillMaxWidth()) else HorizontalDivider()
+                PreviewSpace(info, selected.values, space)
                 LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list) {
                     item {
-                        PreviewSpace(info, available)
                         OutlinedTextField(
                             value = input, onValueChange = { input = it }, enabled = !loading,
                             modifier = Modifier.fillMaxWidth(), singleLine = true,
@@ -243,17 +263,29 @@ internal fun ArchiveContentsDialog(
     }
 }
 
+private data class PreviewStorage(
+    val shared: Boolean, val phone: Long, val target: Long?, val cached: Long?, val direct: Boolean, val nested: Boolean
+)
+
 @Composable
-private fun PreviewSpace(info: ArchivePreview, available: Long?) {
-    val warning = available?.let { StorageCheck.problem(info.totalSize, it, "整包解压时手机存储") }
-    Column(Modifier.padding(vertical = 8.dp)) {
-        Text("全包 ${info.totalCount} 个文件 · 约 ${StorageCheck.size(info.totalSize)}" +
-            if (info.hasUnknownSize) "（部分大小未知）" else "",
-            style = MaterialTheme.typography.bodyMedium)
-        if (available != null) {
-            Text(warning ?: "手机可用 ${StorageCheck.size(available)}，提取前会复查空间",
-                style = MaterialTheme.typography.bodySmall,
-                color = if (warning == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
-        }
+private fun PreviewSpace(info: ArchivePreview, selected: Collection<PreviewEntry>, space: PreviewStorage?) {
+    if (space == null) return
+    val plan = StorageCheck.preview(info, selected, space.cached, space.shared, space.direct)
+    val scope = if (selected.isEmpty()) "全包" else "已选"
+    val volume = if (space.shared) "手机" else "目标卷"
+    val available = space.target?.let { "可用 ${StorageCheck.size(it)}" } ?: "余量未知"
+    val shortage = plan.insufficient(space.phone, space.target)
+    val note = buildString {
+        if (plan.direct) append("若可直写仅需输出空间，")
+        append(if (space.shared) "含暂存峰值 " else "手机暂存峰值 ")
+        append(plan.stagedLabel)
+        if (!space.shared) append(" · 手机可用 ${StorageCheck.size(space.phone)}")
+        if (space.nested && selected.isEmpty()) append("（未计内包）")
+        if (shortage) append(" · 预计空间不足")
+    }
+    Column(Modifier.padding(vertical = 6.dp)) {
+        Text("$scope ${plan.count} 项 · ${plan.outputLabel} · $volume$available", style = MaterialTheme.typography.bodyMedium)
+        Text(note, style = MaterialTheme.typography.bodySmall,
+            color = if (shortage) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
