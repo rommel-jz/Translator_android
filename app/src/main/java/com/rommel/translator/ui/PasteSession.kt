@@ -6,13 +6,12 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.InputStream
 import java.io.OutputStream
-import java.util.zip.CRC32
-import java.util.zip.CheckedOutputStream
 
 internal interface PasteDocuments {
     fun entry(id: String): FileEntry?
     fun children(id: String): List<FileEntry>
     fun existing(id: String): List<FileEntry> = children(id)
+    fun isDirectChild(parent: String, id: String) = existing(parent).any { it.docId == id }
     fun isChild(source: String, destination: String): Boolean
     fun create(parent: String, name: String, source: FileEntry): String
     fun input(id: String): InputStream
@@ -20,8 +19,13 @@ internal interface PasteDocuments {
     fun removeFile(id: String): Boolean
 }
 
-/** 每批粘贴只读一次目标列表，新建项按存储服务实际返回的名称和 ID 登记。 */
-internal class PasteSession(private val docs: PasteDocuments, destination: String) {
+/** 每批粘贴保留目标列表，新建项按存储服务实际返回的名称和 ID 登记。 */
+internal class PasteSession(
+    private val docs: PasteDocuments,
+    destination: String,
+    private val progress: (CopyProgress) -> Unit = {}
+) {
+    private var completed = 0
     private val created = hashSetOf<String>()
     private val parents = hashSetOf<String>()
     private val snapshots = linkedMapOf<String, List<FileEntry>>()
@@ -44,7 +48,7 @@ internal class PasteSession(private val docs: PasteDocuments, destination: Strin
             val name = availableName(names, source.name, source.isDir)
             val newId = docs.create(id, name, source)
             check(newId.isNotBlank() && newId !in protectedIds && created.add(newId) &&
-                (docs.isChild(id, newId) || docs.existing(id).any { it.docId == newId })) {
+                docs.isDirectChild(id, newId)) {
                 "存储服务没有创建独立副本"
             }
             val actual = docs.entry(newId)
@@ -62,8 +66,9 @@ internal class PasteSession(private val docs: PasteDocuments, destination: Strin
         }
         protectedIds.add(source.docId)
         try {
-            copy(source, root)
+            copy(source, root, source.name)
             // 等全部子项复制完再统一核对，先完成的子目录此时也可能已经变化。
+            if (snapshots.isNotEmpty()) progress(CopyProgress(CopyPhase.RECHECK, source.name, completed))
             for ((id, before) in snapshots) {
                 currentCoroutineContext().ensureActive()
                 check(sameEntries(before, docs.children(id))) { "复制期间源目录已变化" }
@@ -73,9 +78,10 @@ internal class PasteSession(private val docs: PasteDocuments, destination: Strin
         }
     }
 
-    private suspend fun copy(source: FileEntry, folder: Folder) {
+    private suspend fun copy(source: FileEntry, folder: Folder, path: String) {
         val job = currentCoroutineContext()
         job.ensureActive()
+        progress(CopyProgress(CopyPhase.PREPARE, path, completed))
         check(source.docId !in created) { "不能复制到自身或子文件夹" }
         if (source.isDir) {
             check(parents.size < 64 && parents.add(source.docId)) { "文件夹层级过深或循环" }
@@ -86,64 +92,28 @@ internal class PasteSession(private val docs: PasteDocuments, destination: Strin
                 job.ensureActive()
                 val target = Folder(folder.create(source).docId)
                 // 失败时绝不删除目录，其他应用可能已在其中创建了文件。
-                for (child in before) copy(child, target)
+                for (child in before) copy(child, target, "$path/${child.name}")
             } finally {
                 parents.remove(source.docId)
             }
             return
         }
 
-        val crc = CRC32()
-        var written = 0L
+        val total = source.size.takeIf { it >= 0 }
         docs.input(source.docId).use { input ->
             job.ensureActive()
             val target = folder.create(source)
-            check(docs.entry(target.docId) == target) { "写入前副本已变化" }
-            try {
-                docs.output(target.docId).use { output ->
-                    copyOutput(input, CheckedOutputStream(output, crc), source.size.takeIf { it >= 0 }, buffer) {
-                        written = it
-                        job.ensureActive()
-                    }
+            checkedWrite(docs, target, progress = { phase, bytes, length ->
+                progress(CopyProgress(phase, path, completed, bytes, length))
+            }, buffer = buffer) { output ->
+                progress(CopyProgress(CopyPhase.WRITE, path, completed, total = total))
+                copyOutput(input, output, total, buffer) { bytes ->
+                    job.ensureActive()
+                    progress(CopyProgress(CopyPhase.WRITE, path, completed, bytes, total))
                 }
-            } catch (error: Exception) {
-                // 只撤回写入中失败且仍能核对的普通文件，读回核对阶段不再删除任何副本。
-                runCatching {
-                    val current = docs.entry(target.docId)
-                    if (current != null && current.sameFile(target) && current.size == written &&
-                        (written > 0 || current == target) && matchesBytes(current, written, crc.value) &&
-                        docs.entry(current.docId) == current) {
-                        docs.removeFile(current.docId)
-                    }
-                }
-                throw error
-            }
-            job.ensureActive()
-            val saved = docs.entry(target.docId)
-            check(saved != null && saved.sameFile(target) && (saved.size < 0 || saved.size == written) &&
-                matchesBytes(saved, written, crc.value) { job.ensureActive() } && docs.entry(saved.docId) == saved) {
-                "副本写入不完整或已变化"
             }
             source.requireCurrent(docs.entry(source.docId))
+            completed++
         }
-    }
-
-    private fun FileEntry.sameFile(other: FileEntry) =
-        !isDir && docId == other.docId && name == other.name && mime == other.mime
-
-    private fun matchesBytes(file: FileEntry, size: Long, expectedCrc: Long, checkActive: () -> Unit = {}): Boolean {
-        val crc = CRC32()
-        var count = 0L
-        docs.input(file.docId).use { input ->
-            while (true) {
-                checkActive()
-                val n = input.read(buffer)
-                if (n < 0) break
-                if (n == 0 || n > size - count) return false
-                crc.update(buffer, 0, n)
-                count += n
-            }
-        }
-        return count == size && crc.value == expectedCrc
     }
 }

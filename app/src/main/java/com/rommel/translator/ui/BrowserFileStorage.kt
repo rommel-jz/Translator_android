@@ -2,12 +2,12 @@ package com.rommel.translator.ui
 
 import android.content.Context
 import android.net.Uri
-import android.provider.DocumentsContract
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.CleanupDocuments
 import com.rommel.translator.archive.ManualCleanup
 import com.rommel.translator.archive.TrackedFile
 import com.rommel.translator.archive.availableName
+import com.rommel.translator.watch.ManualZipOutputs
 import com.rommel.translator.watch.WatchControl
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -22,37 +22,61 @@ internal class BrowserFileStorage(
     private fun open(file: FileEntry) = resolver.openInputStream(document(file))
         ?: error("无法读取：${file.name}")
 
-    suspend fun compress(items: List<FileEntry>, requestedName: String, speed: ZipSpeed, password: String): String {
+    suspend fun compress(
+        items: List<FileEntry>, requestedName: String, speed: ZipSpeed, password: String,
+        progress: (CopyProgress) -> Unit = {}
+    ): String {
         require(validZipName(requestedName))
+        val docs = SafPasteDocuments(context, tree)
         val existing = children(parentId)
         val byId = existing.associateBy { it.docId }
-        val inputs = items.map { it.requireCurrent(byId[it.docId]) }
+        val job = currentCoroutineContext()
+        val inputs = items.map {
+            job.ensureActive()
+            it.requireCurrent(byId[it.docId]).requireCurrent(docs.entry(it.docId))
+        }
         val names = existing.mapTo(sortedSetOf(String.CASE_INSENSITIVE_ORDER)) { it.name }
         val name = availableName(names, requestedName, false)
-        val parent = SafBrowser.docUri(tree, parentId)
-        currentCoroutineContext().ensureActive()
-        val target = DocumentsContract.createDocument(resolver, parent, "application/zip", name)
-            ?: error("无法创建：$name")
-        val id = DocumentsContract.getDocumentId(target)
-        check(id !in byId && id != parentId) { "存储服务没有创建独立文件" }
-        try {
-            val stream = resolver.openOutputStream(target, "wt") ?: error("无法写入：$name")
-            stream.use { output ->
-                writeSelectionZip(inputs, speed, password, output, children = { folder ->
-                    children(folder.docId).also { files ->
-                        check(files.none { it.docId == id }) { "无法将压缩包写入自身" }
-                    }
-                }, open = ::open)
-            }
-        } catch (e: Exception) {
-            // 不触碰任何源文档，仅撤回本次刚创建的压缩包。
-            CleanupDocuments.delete(context, target)
-            throw e
+        job.ensureActive()
+        val id = docs.createDocument(parentId, name, "application/zip")
+        check(id.isNotBlank() && id !in byId && id != parentId &&
+            docs.isDirectChild(parentId, id)) {
+            "存储服务没有创建独立文件"
         }
-        val saved = CleanupDocuments.snapshot(context, target)
-        // 自己打包生成的 ZIP 不应被下载监听再次解压或触发自动删除。
-        if (saved != null) runCatching { WatchControl.noteManual(context, listOf(saved)) }
-        return saved?.name ?: name
+        val target = docs.entry(id)
+        check(target != null && target.docId == id && target.name !in names && !target.isDir && target.size <= 0L) {
+            "无法核对新建的压缩包"
+        }
+        return ManualZipOutputs.writing(tree.authority, id) {
+            checkedWrite(docs, target, progress = { phase, bytes, total ->
+                progress(CopyProgress(phase, target.name, 0, bytes, total))
+            }, onClosed = { saved ->
+                runCatching {
+                    val file = TrackedFile(document(saved).toString(), saved.name, saved.size, saved.modified)
+                    WatchControl.noteManual(context, listOf(file))
+                }
+            }) { output ->
+                val folders = linkedMapOf<String, List<FileEntry>>()
+                writeSelectionZip(inputs, speed, password, output, children = { folder ->
+                    docs.children(folder.docId).also { files ->
+                        check(files.none { it.docId == id }) { "无法将压缩包写入自身" }
+                        folders[folder.docId] = files
+                    }
+                }, open = ::open, progress = { path ->
+                    progress(CopyProgress(CopyPhase.WRITE, path, 0))
+                })
+                progress(CopyProgress(CopyPhase.RECHECK, target.name, 0))
+                val current = children(parentId).associateBy { it.docId }
+                for (input in inputs) {
+                    job.ensureActive()
+                    input.requireCurrent(current[input.docId]).requireCurrent(docs.entry(input.docId))
+                }
+                for ((folder, before) in folders) {
+                    job.ensureActive()
+                    check(sameEntries(before, docs.children(folder))) { "压缩期间源目录已变化" }
+                }
+            }.name
+        }
     }
 
     suspend fun scan() = findDuplicates(children(parentId), ::open)

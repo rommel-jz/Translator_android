@@ -21,6 +21,24 @@ internal data class WatchScan(val groups: List<WatchGroup>, val waiting: String?
 internal class WatchLimitExceeded(message: String) : Exception(message)
 internal class WatchDownloadPending : IllegalStateException("等待下载完成")
 
+/** 写入或核对本机新建的 ZIP 时只排除该文档，其他目录和文件仍正常监听。 */
+internal object ManualZipOutputs {
+    private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<Pair<String?, String>>()
+
+    suspend fun <T> writing(authority: String?, id: String, write: suspend () -> T): T {
+        val key = authority to id
+        check(active.add(key)) { "压缩包正在写入" }
+        try {
+            return write()
+        } finally {
+            active.remove(key)
+        }
+    }
+
+    fun contains(authority: String?, group: WatchGroup) =
+        group.parts.any { (authority to it.id) in active }
+}
+
 /** 只比较元数据，等候期间不打开文件，也不保留上轮的文件列表。 */
 internal object WatchPlanner {
     private const val STABLE_MS = 30_000L

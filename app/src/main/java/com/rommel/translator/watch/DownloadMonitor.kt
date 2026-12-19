@@ -137,7 +137,7 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
             listWatchFiles(context, children, maxFiles = remaining, onDirectory = add, listen = ::listen)
         }
         scan.waiting?.let(onPendingVolume)
-        val groups = scan.groups
+        val groups = scan.groups.filterNot { ManualZipOutputs.contains(tree.authority, it) }
         val now = System.currentTimeMillis()
         currentCoroutineContext().ensureActive()
         if (WatchControl.config(context).value != config) return false

@@ -5,6 +5,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WatchPlannerTest {
+    @Test
+    fun `写入压缩包时仅跳过相同提供方的相同文件 停止后释放临时排除`() {
+        val own = groups("own.zip").single()
+        val other = groups("other.zip").single()
+        assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                ManualZipOutputs.writing("local", own.parts.single().id) {
+                    assertTrue(ManualZipOutputs.contains("local", own))
+                    assertFalse(ManualZipOutputs.contains("cloud", own))
+                    assertFalse(ManualZipOutputs.contains("local", other))
+                    throw kotlinx.coroutines.CancellationException("stop")
+                }
+            }
+        }
+        assertFalse(ManualZipOutputs.contains("local", own))
+    }
+
     private fun file(name: String) = WatchFile("dir/$name", name, 100, 1234)
     private fun groups(vararg names: String) = WatchPlanner.groups(names.map(::file))
 

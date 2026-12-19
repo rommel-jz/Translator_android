@@ -25,8 +25,8 @@ android {
         applicationId = "com.rommel.translator"
         minSdk = 26
         targetSdk = 34
-        versionCode = 50
-        versionName = "0.22.7"
+        versionCode = 51
+        versionName = "0.22.8"
     }
 
     signingConfigs {

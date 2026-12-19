@@ -374,6 +374,7 @@ fun FileBrowserScreen(
     val storage = remember(context, treeUri, current) { BrowserFileStorage(context, treeUri, current.first) }
     var showNewFolder by remember { mutableStateOf(false) }
     var busyText by remember { mutableStateOf<String?>(null) }
+    val fileProgress = remember { FileProgress() }
     val extractState by ExtractStatus.state.collectAsState()
     var hideSummary by remember(extractState.batchSummary) { mutableStateOf(false) }
 
@@ -399,12 +400,16 @@ fun FileBrowserScreen(
             try {
                 block()
             } catch (e: CancellationException) {
-                message = if (label == "粘贴") "已停止粘贴。已复制的内容会保留，重试文件夹时会另建副本。"
-                    else "已取消$label，已完成的操作会保留"
+                message = when (label) {
+                    "粘贴" -> "已停止粘贴。已复制的内容会保留，重试文件夹时会另建副本。"
+                    "压缩" -> "已停止压缩。无法确认归属的文件会保留，请检查目标目录。"
+                    else -> "已取消$label，已完成的操作会保留"
+                }
                 throw e
             } catch (e: Exception) {
                 message = "${label}失败：${e.message ?: e.javaClass.simpleName}"
             } finally {
+                fileProgress.clear()
                 busyText = null
                 if (refresh) refreshKey++
             }
@@ -427,6 +432,7 @@ fun FileBrowserScreen(
                     batch.process { item ->
                         index++
                         withContext(Dispatchers.Main) {
+                            fileProgress.clear()
                             busyText = "正在$label（$index/${items.size}）\n${item.name}"
                         }
                         action(item)
@@ -448,7 +454,7 @@ fun FileBrowserScreen(
             message = "不能把文件夹粘贴到自身或其子文件夹"
             return
         }
-        val session = PasteSession(SafPasteDocuments(context, treeUri), current.first)
+        val session = PasteSession(SafPasteDocuments(context, treeUri), current.first, fileProgress::report)
         processBatch(clipboard, "粘贴", session::paste)
     }
 
@@ -1044,18 +1050,7 @@ fun FileBrowserScreen(
     }
 
     busyText?.let { status ->
-        AlertDialog(
-            onDismissRequest = {},
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                    Text(status, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { operation?.cancel() }) { Text("停止") }
-            }
-        )
+        FileOperationDialog(status, fileProgress) { operation?.cancel() }
     }
 
     if (compressTargets.isNotEmpty()) {
@@ -1063,7 +1058,9 @@ fun FileBrowserScreen(
         CompressDialog(items, { compressTargets = emptyList() }) { name, speed, password ->
             compressTargets = emptyList()
             runOperation("压缩") {
-                val saved = withContext(Dispatchers.IO) { storage.compress(items, name, speed, password) }
+                val saved = withContext(Dispatchers.IO) {
+                    storage.compress(items, name, speed, password, fileProgress::report)
+                }
                 selection = null
                 message = "已在当前文件夹创建 $saved"
             }

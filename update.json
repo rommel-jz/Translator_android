@@ -1,11 +1,11 @@
 {
-    "versionCode":  50,
-    "versionName":  "0.22.7",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.7/Translator_android-v0.22.7-debug.apk",
+    "versionCode":  51,
+    "versionName":  "0.22.8",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.8/Translator_android-v0.22.8-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.7/Translator_android-v0.22.7-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.7/Translator_android-v0.22.7-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.8/Translator_android-v0.22.8-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.8/Translator_android-v0.22.8-debug.apk"
                 ],
-    "notes":  "文件页新增「计算 SHA-256」。可复制完整结果，粘贴发布方提供的值进行比对，支持 sha256: 前缀。大文件显示进度并可取消。计算只在本机进行，不上传文件。",
-    "apkSha256":  "d533b70679e5e9a7dff7303d146bbe7510826e71e1d4a5722ca006f68c8878f4"
+    "notes":  "修复压缩过程中 ZIP 被同名目录或文件替换后点停止可能误删内容的问题。新压缩包写完后会回读核对。粘贴文件夹可查看当前子文件、读写进度和已核对的文件数。",
+    "apkSha256":  "e7a633603b8a701229c84cdff99660c6061bc7a502efae6f6598a0b4e4e8b1c8"
 }

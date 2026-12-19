@@ -1,6 +1,7 @@
 package com.rommel.translator.ui
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -155,6 +156,18 @@ class PasteSessionTest {
         assertEquals("", docs.nodes.getValue("sibling").text)
     }
 
+    @Test fun `创建返回目标内部子目录的同名空文件时不得覆盖`() {
+        val docs = Memory()
+        val source = docs.add("", "source", "file.txt", "data")
+        docs.add("dest", "subfolder")
+        docs.add("subfolder", "nested", "file.txt", "")
+        docs.createAs = { "nested" }
+        docs.failure(source)
+        assertTrue(docs.writes.isEmpty())
+        assertTrue(docs.removals.isEmpty())
+        assertEquals("", docs.nodes.getValue("nested").text)
+    }
+
     @Test fun `创建返回同一授权树其他目录的同名空文件时保留它`() {
         val docs = Memory()
         val source = docs.add("", "source", "file.txt", "data")
@@ -205,5 +218,103 @@ class PasteSessionTest {
         val id = docs.writes.single()
         assertFalse(id in docs.removals)
         assertEquals("mine", docs.nodes.getValue(id).text)
+    }
+
+    @Test fun `单个目录内分别报告子文件复制和读回字节 复查源目录时显示已核对的文件数`() = runBlocking {
+        val docs = Memory()
+        val folder = docs.add("", "dir-id", "folder")
+        val source = docs.add(folder.docId, "doc-id", "file.txt", "甲".repeat(50_000))
+        docs.add(folder.docId, "empty", "empty.txt", "")
+        val events = mutableListOf<CopyProgress>()
+        PasteSession(docs, "dest") { events += it }.paste(folder)
+
+        val path = "folder/file.txt"
+        val updates = events.filter { it.path == path }
+        assertTrue(events.any { it.phase == CopyPhase.PREPARE })
+        for (phase in listOf(CopyPhase.WRITE, CopyPhase.VERIFY)) {
+            val samples = updates.filter { it.phase == phase }
+            assertTrue("缺少 $phase 分块进度", samples.any { it.bytes in 1L until source.size })
+            assertTrue(samples.zipWithNext().all { (previous, next) -> previous.bytes <= next.bytes })
+            assertEquals(source.size, samples.last().bytes)
+            assertEquals(source.size, samples.last().total ?: -1L)
+        }
+        assertTrue(updates.indexOfLast { it.phase == CopyPhase.WRITE } <
+            updates.indexOfFirst { it.phase == CopyPhase.VERIFY })
+        assertTrue(events.any { it.phase == CopyPhase.RECHECK && it.completed == 2 })
+        assertTrue(events.none { it.phase == CopyPhase.CLEANUP })
+    }
+
+    @Test fun `未知源大小时复制不报假总量 读回按实际写入的字节数核对`() = runBlocking {
+        val docs = Memory()
+        val file = docs.add("", "source", "file.txt", "中文和 bytes")
+        val node = docs.nodes.getValue(file.docId)
+        docs.nodes[file.docId] = node.copy(entry = file.copy(size = -1L))
+        val events = mutableListOf<CopyProgress>()
+        // 浏览器列表中未知大小显示为零，直接查文档时才会返回 -1。
+        PasteSession(docs, "dest") { events += it }.paste(file.copy(size = 0L))
+        val copied = events.last { it.phase == CopyPhase.WRITE }
+        assertNull(copied.total)
+        assertEquals(file.size, copied.bytes)
+        val checked = events.last { it.phase == CopyPhase.VERIFY }
+        assertEquals(file.size, checked.total ?: -1L)
+        assertEquals(file.size, checked.bytes)
+    }
+
+    @Test fun `第二次核对目标时点停止 不得打开输出流或清理用户刚写入的文件`() {
+        for (replaced in listOf(false, true)) {
+            val docs = Memory()
+            val source = docs.add("", "source", text = "data")
+            var reads = 0
+            assertThrows(CancellationException::class.java) {
+                runBlocking {
+                    val operation = coroutineContext.job
+                    docs.afterEntry = { entry ->
+                        if (docs.nodes.getValue(entry.docId).parent == "dest" && ++reads == 2) {
+                            if (replaced) docs.replace(entry.docId, "mine")
+                            operation.cancel()
+                        }
+                    }
+                    PasteSession(docs, "dest").paste(source)
+                }
+            }
+            assertTrue(reads >= 2)
+            assertTrue(docs.writes.isEmpty())
+            if (replaced) {
+                assertTrue(docs.removals.isEmpty())
+                assertEquals("mine", docs.nodes.getValue(docs.children("dest").single().docId).text)
+            }
+        }
+    }
+
+    @Test fun `写入流关闭失败时报告清理 读回核对完整后只撤回本次副本`() {
+        val docs = Memory()
+        val source = docs.add("", "source", "file.txt", "data")
+        docs.afterWrite = { throw IOException("写入失败") }
+        val events = mutableListOf<CopyProgress>()
+        assertThrows(IOException::class.java) {
+            runBlocking { PasteSession(docs, "dest") { events += it }.paste(source) }
+        }
+        assertTrue(events.any { it.phase == CopyPhase.CLEANUP && it.path == source.name })
+        assertEquals(listOf(docs.writes.single()), docs.removals)
+        assertEquals("data", docs.nodes.getValue(source.docId).text)
+    }
+
+    @Test fun `读回过程中点停止时保留已写完的副本 不进入清理`() {
+        val docs = Memory()
+        val data = "a".repeat(150_000)
+        val source = docs.add("", "source", "file.txt", data)
+        val events = mutableListOf<CopyProgress>()
+        assertThrows(CancellationException::class.java) {
+            runBlocking {
+                val operation = coroutineContext.job
+                PasteSession(docs, "dest") { progress ->
+                    events += progress
+                    if (progress.phase == CopyPhase.VERIFY && progress.bytes > 0) operation.cancel()
+                }.paste(source)
+            }
+        }
+        assertTrue(events.none { it.phase == CopyPhase.CLEANUP })
+        assertTrue(docs.removals.isEmpty())
+        assertEquals(data, docs.nodes.getValue(docs.writes.single()).text)
     }
 }
