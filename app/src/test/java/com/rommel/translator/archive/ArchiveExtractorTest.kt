@@ -350,6 +350,26 @@ class ArchiveExtractorTest {
         assertArrayEquals(payload, File(dest, "data.bin").readBytes())
     }
 
+    @Test
+    fun `首卷带删的四卷 7z 从目录筛选到解压均使用原文件`() {
+        val dir = temp.newFolder("marked-volumes")
+        val payload = ByteArray(100_000).also { java.util.Random(18).nextBytes(it) }
+        val source = temp.newFile("source.7z")
+        ArchiveFixtures.write7z(source, mapOf("data.bin" to payload))
+        val parts = ArchiveFixtures.splitToNumberedVolumes(source, File(dir, "AZ.7z(1)(1)").path, 30_000)
+        assertEquals(4, parts.size)
+        val first = File(dir, "AZ.7z(1)(1).001删")
+        assertTrue(parts.first().renameTo(first))
+
+        val names = dir.list()!!.sortedDescending().filter(VolumeResolver::isArchiveName)
+        val group = VolumeResolver.groupNames(names).single()
+        val prepared = prepareFiles(group.names.map { File(dir, it) }, group.format, group.displayName, temp.newFolder())
+        val dest = temp.newFolder()
+        extract(prepared.file, prepared.format, dest, group.displayName)
+        assertArrayEquals(payload, File(dest, "data.bin").readBytes())
+        assertEquals(listOf(first.name) + parts.drop(1).map { it.name }, dir.list()!!.sorted())
+    }
+
     // ---------- TAR / 单文件压缩流 ----------
 
     @Test

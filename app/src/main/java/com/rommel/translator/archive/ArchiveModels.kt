@@ -27,7 +27,8 @@ data class ArchiveFile(
     val uri: Uri,
     val size: Long,
     val format: ArchiveFormat,
-    val volumes: List<VolumePart> = emptyList()
+    val volumes: List<VolumePart> = emptyList(),
+    val volumeIssue: String? = null
 ) {
     val isMultiVolume: Boolean get() = volumes.size > 1
     /** 分卷 zip（.z01+.zip）需要按顺序拼接：第一分卷是显示名的来源 */

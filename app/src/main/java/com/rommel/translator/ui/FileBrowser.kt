@@ -450,6 +450,10 @@ fun FileBrowserScreen(
     }
 
     fun startExtraction(target: ArchiveFile, password: String?) {
+        target.volumeIssue?.let {
+            message = it
+            return
+        }
         if (ExtractStatus.state.value.running) {
             message = "已有解压任务在进行中"
             return

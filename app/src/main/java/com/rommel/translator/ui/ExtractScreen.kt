@@ -266,6 +266,7 @@ fun ExtractScreen() {
     }
 
     fun startIncomingExtraction(archive: ArchiveFile, targetTree: String) {
+        if (archive.volumeIssue != null) return
         ensureNotifPermission()
         ExtractStatus.reset()
         ExtractService.start(
@@ -340,10 +341,9 @@ fun ExtractScreen() {
         }
         archives = list
         folderName = name
-        // 当前选中的压缩包如果已被删除/重命名，清空选择
-        val sel = selected
-        if (sel != null && list.none { it.name == sel.name && it.uri == sel.uri }) {
-            selected = null
+        // 目录刷新后同步已补齐的分卷，首卷后来加入时也保留选择。
+        selected = selected?.let { previous ->
+            list.firstOrNull { it.name == previous.name && it.volumes.any { part -> part.uri == previous.uri } }
         }
         loading = false
         message = if (list.isEmpty()) "该文件夹里没有找到可解压的文件" else null
@@ -1156,6 +1156,9 @@ fun ExtractScreen() {
                                 )
                             }
                             incomingGroups.forEach { group ->
+                                group.volumeIssue?.let {
+                                    Text(it, color = MaterialTheme.colorScheme.error)
+                                }
                                 Button(
                                     onClick = {
                                         val target = FolderPrefs.defaultFolder(context) ?: treeUriString
@@ -1165,7 +1168,7 @@ fun ExtractScreen() {
                                             startIncomingExtraction(group, target)
                                         }
                                     },
-                                    enabled = !status.running && targetFolder != null,
+                                    enabled = !status.running && targetFolder != null && group.volumeIssue == null,
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.fillMaxWidth().height(44.dp)
                                 ) {
@@ -1276,7 +1279,7 @@ fun ExtractScreen() {
 
                 // 压缩包列表
                 archives.forEach { archive ->
-                    val isSelected = selected?.name == archive.name
+                    val isSelected = selected?.uri == archive.uri
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1409,6 +1412,9 @@ fun ExtractScreen() {
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text("压缩包：${archive.name}", style = MaterialTheme.typography.bodySmall)
+                                archive.volumeIssue?.let {
+                                    Text(it, color = MaterialTheme.colorScheme.error)
+                                }
                                 Text(
                                     "输出到：$targetName / $outFolder",
                                     style = MaterialTheme.typography.bodySmall,
@@ -1437,7 +1443,7 @@ fun ExtractScreen() {
                                         }
                                     }
                                 },
-                                enabled = !previewLoading && !status.running,
+                                enabled = !previewLoading && !status.running && archive.volumeIssue == null,
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.fillMaxWidth().height(44.dp)
                             ) {
@@ -1474,7 +1480,7 @@ fun ExtractScreen() {
                                     )
                                     ExtractService.start(context, request)
                                 },
-                                enabled = !status.running && outputTree != null,
+                                enabled = !status.running && outputTree != null && archive.volumeIssue == null,
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.fillMaxWidth().height(50.dp)
                             ) {

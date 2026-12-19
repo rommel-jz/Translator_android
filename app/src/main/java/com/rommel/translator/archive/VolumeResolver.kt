@@ -15,11 +15,12 @@ object VolumeResolver {
     private val NUM_EXT = Regex("""^(.*)\.(\d{3,})$""")
     private val OLD_RAR = Regex("""^(.*)\.r(\d{2,})$""", RegexOption.IGNORE_CASE)
     private val SPLIT_Z = Regex("""^(.*)\.z(\d{2,})$""", RegexOption.IGNORE_CASE)
+    private val DELETE_MARKER = Regex("""[. _-]?(?:请?删[除掉]?|\(删\)|（删）|【删】|\[删])\s*$""")
+    private val COPY_NUMBERS = Regex("""(?: *(?:\(\d+\)|（\d+）))+$""")
 
     private val ARCHIVE_SUFFIXES = listOf(
         ".tar.gz", ".tar.bz2", ".tar.xz",
-        ".zip", ".rar", ".7z", ".tar", ".tgz", ".gz", ".bz2", ".tbz2", ".xz", ".txz",
-        ".mp4", ".mkv", ".avi", ".mov", ".webm"
+        ".zip", ".rar", ".7z", ".tar", ".tgz", ".gz", ".bz2", ".tbz2", ".xz", ".txz"
     )
 
     private val VIDEO_SUFFIXES = listOf(".mp4", ".mkv", ".avi", ".mov", ".webm")
@@ -30,7 +31,7 @@ object VolumeResolver {
         return VIDEO_SUFFIXES.any { lower.endsWith(it) }
     }
 
-    private data class Key(val group: String, val display: String, val order: Int)
+    private data class Key(val group: String, val display: String, val order: Int, val numberWidth: Int = 0)
 
     private fun keyOf(name: String): Key {
         PART_RAR.matchEntire(name)?.let { m ->
@@ -52,7 +53,7 @@ object VolumeResolver {
             val base = m.groupValues[1]
             if (base.isEmpty()) return@let
             val n = m.groupValues[2].toIntOrNull() ?: return@let
-            return Key("num:" + base.lowercase(), base, n)
+            return Key("num:" + base.lowercase(), base, n, m.groupValues[2].length)
         }
         val lower = name.lowercase()
         if (lower.endsWith(".rar")) {
@@ -67,19 +68,49 @@ object VolumeResolver {
         return Key("single:" + lower, name, 0)
     }
 
-    fun isArchiveName(name: String): Boolean {
+    private fun isArchiveOrPart(name: String): Boolean {
         val lower = name.lowercase()
         if (ARCHIVE_SUFFIXES.any { lower.endsWith(it) }) return true
         val g = keyOf(name).group
         return g.startsWith("num:") || g.startsWith("rar:") || g.startsWith("zip:")
     }
 
+    // 只在标记前确实是压缩包或卷号时忽略它。读取、分享和删除仍使用原始文件名和 URI。
+    private fun logicalName(name: String): String {
+        val candidate = name.replaceFirst(DELETE_MARKER, "")
+        return if (candidate != name && isArchiveOrPart(candidate)) candidate else name
+    }
+
+    fun isArchiveName(name: String): Boolean =
+        isVideoLikeName(name) || isArchiveOrPart(logicalName(name))
+
     /** 分组结果（纯文件名，不含 Uri，便于在 JVM 单元测试中直接验证） */
     data class VolumeGroup(
         val displayName: String,
         val format: ArchiveFormat,
-        val names: List<String>
+        val names: List<String>,
+        val volumeIssue: String? = null
     )
+
+    /** 在按卷号排好序的组内检查，避免缺卷或同一卷被拼接两次。无法仅凭文件名判断末卷是否缺失。 */
+    private fun volumeIssue(keys: List<Key>, format: ArchiveFormat): String? {
+        val first = keys.first()
+        val width = first.numberWidth
+        // 单个未知后缀（如 报告.2024）仍允许按内容识别。
+        if (keys.size == 1 && format == ArchiveFormat.UNKNOWN) return null
+        var expected = if (first.order == 0) 0 else 1
+        for ((index, key) in keys.withIndex()) {
+            if (index > 0 && key.order == keys[index - 1].order) {
+                val label = if (width > 0) "分卷 ." + key.order.toString().padStart(width, '0') else "文件"
+                return "${label}重复，请把不同副本分开放置"
+            }
+            if (width > 0 && key.order > expected) {
+                return "缺少分卷 .${expected.toString().padStart(width, '0')}，请将同组分卷放在一起"
+            }
+            expected++
+        }
+        return null
+    }
 
     private fun <T> groupInternal(
         items: List<T>,
@@ -87,16 +118,18 @@ object VolumeResolver {
     ): List<Pair<VolumeGroup, List<T>>> {
         val map = LinkedHashMap<String, MutableList<Pair<T, Key>>>()
         items.forEach { item ->
-            val k = keyOf(nameOf(item))
+            val k = keyOf(logicalName(nameOf(item)))
             map.getOrPut(k.group) { mutableListOf() }.add(item to k)
         }
         return map.values.map { pairs ->
             val sorted = pairs.sortedWith(compareBy({ it.second.order }, { nameOf(it.first).lowercase() }))
             val displayName = sorted.first().second.display
+            val format = formatFromName(displayName)
             val group = VolumeGroup(
                 displayName = displayName,
-                format = formatFromName(displayName),
-                names = sorted.map { nameOf(it.first) }
+                format = format,
+                names = sorted.map { nameOf(it.first) },
+                volumeIssue = volumeIssue(sorted.map { it.second }, format)
             )
             group to sorted.map { it.first }
         }.sortedBy { it.first.displayName.lowercase() }
@@ -117,13 +150,15 @@ object VolumeResolver {
                 uri = volumes.first().uri,
                 size = members.sumOf { it.size },
                 format = group.format,
-                volumes = volumes
+                volumes = volumes,
+                volumeIssue = group.volumeIssue
             )
         }
     }
 
     fun formatFromName(name: String): ArchiveFormat {
-        val l = name.lowercase()
+        // 下载器可能在扩展名和卷号之间加入 (1)(1)。分组时保留编号，只在判断格式时跳过。
+        val l = keyOf(logicalName(name)).display.replaceFirst(COPY_NUMBERS, "").lowercase()
         return when {
             l.endsWith(".zip") || l.endsWith(".z01") -> ArchiveFormat.ZIP
             l.endsWith(".rar") -> ArchiveFormat.RAR
@@ -138,13 +173,10 @@ object VolumeResolver {
 
     /** 去掉压缩包后缀，用于生成输出文件夹名 */
     fun baseName(name: String): String {
-        val lower = name.lowercase()
-        for (s in ARCHIVE_SUFFIXES) {
-            if (lower.endsWith(s)) {
-                val base = name.dropLast(s.length)
-                return base.ifBlank { name }
-            }
-        }
-        return name
+        val display = keyOf(logicalName(name)).display
+        val plain = display.replaceFirst(COPY_NUMBERS, "")
+        val suffix = (ARCHIVE_SUFFIXES + VIDEO_SUFFIXES).firstOrNull { plain.endsWith(it, ignoreCase = true) }
+            ?: return display
+        return display.removeRange(plain.length - suffix.length, plain.length).ifBlank { name }
     }
 }

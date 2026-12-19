@@ -2,6 +2,7 @@ package com.rommel.translator.archive
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -44,6 +45,57 @@ class VolumeResolverTest {
         assertEquals("game.7z", g.displayName)
         assertEquals(ArchiveFormat.SEVEN_Z, g.format)
         assertEquals(listOf("game.7z.001", "game.7z.002", "game.7z.010"), g.names)
+    }
+
+    @Test
+    fun `首卷末尾的删不影响识别且保留原始分卷名`() {
+        val names = listOf("AZ.7z(1)(1).001删", "AZ.7z(1)(1).002", "AZ.7z(1)(1).003", "AZ.7z(1)(1).004")
+        assertTrue(names.all(VolumeResolver::isArchiveName))
+        val group = VolumeResolver.groupNames(names.reversed()).single()
+        assertEquals(names, group.names)
+        assertEquals("AZ.7z(1)(1)", group.displayName)
+        assertNull(group.volumeIssue)
+        assertEquals(ArchiveFormat.SEVEN_Z, group.format)
+        assertEquals(ArchiveFormat.SEVEN_Z, VolumeResolver.formatFromName(names.first()))
+        assertEquals("AZ(1)(1)", VolumeResolver.baseName(group.displayName))
+    }
+
+    @Test
+    fun `同名下载副本各自分组且末卷也能带删除标记`() {
+        val originals = listOf("AZ.7z.001", "AZ.7z.002")
+        val copies = listOf("AZ.7z（2）.001", "AZ.7z（2）.002（删）")
+        val groups = VolumeResolver.groupNames((originals + copies).reversed())
+        assertEquals(listOf(originals, copies), groups.map { it.names })
+        assertTrue(groups.all { it.format == ArchiveFormat.SEVEN_Z })
+    }
+
+    @Test
+    fun `只忽略压缩包和分卷后明确的删除标记`() {
+        assertEquals(ArchiveFormat.ZIP, VolumeResolver.formatFromName("待删.ZIP删"))
+        assertEquals("待删", VolumeResolver.baseName("待删.ZIP删"))
+        assertTrue(VolumeResolver.isArchiveName("a.7z.001删除"))
+        assertTrue(VolumeResolver.isArchiveName("a.zip.002.删"))
+        assertTrue(VolumeResolver.isArchiveName("a.rar【删】"))
+        for (name in listOf("说明.txt删", "视频.mp4删", "a.7z.001下载中", "a.7z.001.tmp", "a.zip请勿删除")) {
+            assertFalse(name, VolumeResolver.isArchiveName(name))
+        }
+    }
+
+    @Test
+    fun `正常卷和带删的同号卷同时存在时提示重复`() {
+        val group = VolumeResolver.groupNames(listOf("AZ.7z.002", "AZ.7z.001删", "AZ.7z.001")).single()
+        assertTrue(group.volumeIssue.orEmpty().contains("重复"))
+        assertTrue(group.volumeIssue.orEmpty().contains(".001"))
+        assertEquals(3, group.names.size)
+    }
+
+    @Test
+    fun `提示最早缺少的数字卷且允许从零开始`() {
+        fun issue(vararg names: String) = VolumeResolver.groupNames(names.toList()).single().volumeIssue
+        assertTrue(issue("AZ.7z(1).002", "AZ.7z(1).003").orEmpty().contains("缺少分卷 .001"))
+        assertTrue(issue("AZ.7z.001删", "AZ.7z.004").orEmpty().contains("缺少分卷 .002"))
+        assertNull(issue("AZ.7z.000", "AZ.7z.001"))
+        assertNull(issue("报告.2024"))
     }
 
     @Test
