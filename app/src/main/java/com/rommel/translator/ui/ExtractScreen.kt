@@ -159,6 +159,16 @@ fun ExtractScreen() {
     var downloadBytes by remember { mutableStateOf(0L) }
     var downloadedApk by remember { mutableStateOf<File?>(null) }
 
+    val installApk = rememberApkInstaller()
+
+    fun installUpdate(file: File) {
+        try {
+            installApk(FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file))
+        } catch (e: IllegalArgumentException) {
+            updateError = "无法读取更新包：${e.message}"
+        }
+    }
+
     fun startDownload(info: UpdateInfo) {
         if (downloading) return
         if (!UpdateManager.isNetworkAvailable(context)) {
@@ -182,10 +192,8 @@ fun ExtractScreen() {
             downloading = false
             res.onSuccess { file ->
                 downloadedApk = file
-                updateMessage = "v${info.versionName} 下载完成，正在调起安装…"
-                if (!UpdateManager.installApk(context, file)) {
-                    updateError = "无法调起系统安装器"
-                }
+                updateMessage = "v${info.versionName} 下载完成，请在系统安装器中确认"
+                installUpdate(file)
             }.onFailure { e ->
                 updateMessage = null
                 updateError = "更新下载失败：${e.message ?: e.javaClass.simpleName}"
@@ -343,6 +351,12 @@ fun ExtractScreen() {
 
     // 启动时：初始化默认文件夹、恢复未完成任务、自动检查更新
     LaunchedEffect(Unit) {
+        // 旧版打开过的 APK 可能仍占用数 GB 缓存。
+        launch(Dispatchers.IO) {
+            File(context.cacheDir, "open_tmp").listFiles()?.forEach {
+                if (it.extension.equals("apk", ignoreCase = true)) it.delete()
+            }
+        }
         // 兼容旧版本：已有上次使用的文件夹但还没有默认文件夹时，自动设为默认
         if (FolderPrefs.defaultFolder(context) == null) {
             FolderPrefs.lastFolder(context)?.let { last ->
@@ -423,6 +437,7 @@ fun ExtractScreen() {
                         treeUri = filesTarget.treeUri,
                         startDocId = filesTarget.docId,
                         startTitle = filesTarget.title,
+                        onInstallApk = installApk,
                         onExit = {
                             browserTarget = null
                             if (selectedTab == TAB_FILES) selectedTab = TAB_HOME
@@ -967,9 +982,7 @@ fun ExtractScreen() {
                                         onClick = {
                                             val file = downloadedApk
                                             if (file != null && file.exists()) {
-                                                if (!UpdateManager.installApk(context, file)) {
-                                                    updateError = "无法调起系统安装器"
-                                                }
+                                                installUpdate(file)
                                             } else {
                                                 startDownload(info)
                                             }

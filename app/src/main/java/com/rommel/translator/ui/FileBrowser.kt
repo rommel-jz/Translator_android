@@ -1,6 +1,7 @@
 package com.rommel.translator.ui
 
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -14,6 +15,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,6 +24,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -30,6 +35,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +47,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -51,22 +58,26 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.VolumeResolver
 import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.service.ExtractService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
-import java.io.File
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -107,7 +118,7 @@ object SafBrowser {
                 val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
                 result.add(FileEntry(id, name, mime, size, isDir))
             }
-        }
+        } ?: error("无法读取文件夹")
         return result.sortedWith(compareBy({ !it.isDir }, { it.name.lowercase() }))
     }
 
@@ -117,66 +128,80 @@ object SafBrowser {
     fun treeRootId(treeUri: Uri): String = DocumentsContract.getTreeDocumentId(treeUri)
 }
 
-/** 剪贴板中的待复制项 */
-private data class ClipboardItem(val docId: String, val name: String, val isDir: Boolean)
-
 /** 文件管理基础操作：新建文件夹、删除、重命名、复制粘贴（均在 SAF 目录树内） */
 object SafOperations {
 
     fun createFolder(context: Context, treeUri: Uri, parentDocId: String, name: String): Boolean {
         val parentUri = SafBrowser.docUri(treeUri, parentDocId)
-        val created = DocumentsContract.createDocument(
+        return DocumentsContract.createDocument(
             context.contentResolver, parentUri,
             DocumentsContract.Document.MIME_TYPE_DIR, name
-        ) ?: return false
-        return true
+        ) != null
     }
 
     fun delete(context: Context, treeUri: Uri, docId: String): Boolean {
         return DocumentsContract.deleteDocument(context.contentResolver, SafBrowser.docUri(treeUri, docId))
     }
 
-    fun rename(context: Context, treeUri: Uri, docId: String, newName: String): Boolean {
-        return DocumentsContract.renameDocument(
+    fun rename(context: Context, treeUri: Uri, docId: String, newName: String): String {
+        val renamed = DocumentsContract.renameDocument(
             context.contentResolver, SafBrowser.docUri(treeUri, docId), newName
-        ) != null
+        ) ?: error("无法重命名文件")
+        return DocumentsContract.getDocumentId(renamed)
     }
 
-    /** 把 srcDocId 复制到目标目录 destParentDocId 下；重名自动加 (1)(2)... */
-    fun copy(
+    /** 同一层共用一份文件名集合，避免每复制一个文件就重新扫描整个目录。 */
+    suspend fun copy(
         context: Context,
         treeUri: Uri,
-        srcDocId: String,
+        source: FileEntry,
         destParentDocId: String,
-        desiredName: String,
-        isDir: Boolean
+        existing: MutableSet<String>,
+        copyRootId: String? = null
     ) {
+        val coroutineContext = currentCoroutineContext()
+        coroutineContext.ensureActive()
         val resolver = context.contentResolver
-        val existing = SafBrowser.listChildren(context, treeUri, destParentDocId)
-            .map { it.name }.toMutableSet()
-        val name = uniqueName(existing, desiredName, isDir)
+        val name = uniqueName(existing, source.name, source.isDir)
+        val srcUri = SafBrowser.docUri(treeUri, source.docId)
         val destParentUri = SafBrowser.docUri(treeUri, destParentDocId)
-        if (isDir) {
-            val created = DocumentsContract.createDocument(
-                resolver, destParentUri, DocumentsContract.Document.MIME_TYPE_DIR, name
-            ) ?: throw IllegalStateException("无法创建文件夹：$name")
-            val newDirId = DocumentsContract.getDocumentId(created)
-            for (child in SafBrowser.listChildren(context, treeUri, srcDocId)) {
-                copy(context, treeUri, child.docId, newDirId, child.name, child.isDir)
-            }
-        } else {
-            val srcUri = SafBrowser.docUri(treeUri, srcDocId)
-            val mime = resolver.getType(srcUri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
-            val created = DocumentsContract.createDocument(resolver, destParentUri, mime, name)
-                ?: throw IllegalStateException("无法创建文件：$name")
-            val input = resolver.openInputStream(srcUri)
-                ?: throw IllegalStateException("无法读取源文件：$desiredName")
-            val output = resolver.openOutputStream(created, "wt")
-                ?: run {
-                    input.close()
-                    throw IllegalStateException("无法写入文件：$name")
+        if (source.isDir) {
+            // 从解压结果直接跳转时，导航栈可能不含实际的所有祖先。
+            check(source.docId != destParentDocId && source.docId != copyRootId &&
+                (copyRootId != null || !DocumentsContract.isChildDocument(resolver, srcUri, destParentUri))
+            ) { "不能复制到自身或子文件夹" }
+        }
+        val mime = if (source.isDir) DocumentsContract.Document.MIME_TYPE_DIR
+            else source.mime.ifBlank { "application/octet-stream" }
+        val created = DocumentsContract.createDocument(resolver, destParentUri, mime, name)
+            ?: error("无法创建：$name")
+        try {
+            if (source.isDir) {
+                val newDirId = DocumentsContract.getDocumentId(created)
+                val childNames = mutableSetOf<String>()
+                for (child in SafBrowser.listChildren(context, treeUri, source.docId)) {
+                    copy(context, treeUri, child, newDirId, childNames, copyRootId ?: newDirId)
                 }
-            input.use { ins -> output.use { out -> ins.copyTo(out) } }
+            } else {
+                val input = resolver.openInputStream(srcUri) ?: error("无法读取源文件")
+                input.use { ins ->
+                    val output = resolver.openOutputStream(created, "wt") ?: error("无法写入文件")
+                    output.use { out ->
+                        val buffer = ByteArray(128 * 1024)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val n = ins.read(buffer)
+                            if (n < 0) break
+                            out.write(buffer, 0, n)
+                        }
+                    }
+                }
+            }
+            existing.add(name)
+        } catch (e: Exception) {
+            // 仅清理本次刚刚创建的未完成副本。
+            runCatching { DocumentsContract.deleteDocument(resolver, created) }
+            throw e
         }
     }
 
@@ -208,6 +233,7 @@ object FileActions {
     sealed class Result {
         data class Text(val name: String, val content: String, val truncated: Boolean) : Result()
         data class Message(val text: String) : Result()
+        data class Install(val uri: Uri) : Result()
         data class Launch(val intent: Intent) : Result()
     }
 
@@ -221,7 +247,7 @@ object FileActions {
             val uri = SafBrowser.docUri(treeUri, entry.docId)
             val ext = extension(entry.name)
             when {
-                ext == "apk" -> prepareApkInstall(context, uri, entry.name)
+                ext == "apk" -> Result.Install(uri)
                 ext in textExtensions -> {
                     val text = runCatching { readText(context, uri) }.getOrNull()
                     if (text == null) {
@@ -261,28 +287,6 @@ object FileActions {
             }
         } catch (e: Exception) {
             Result.Message("无法打开文件：${e.message ?: e.javaClass.simpleName}")
-        }
-    }
-
-    private fun prepareApkInstall(context: Context, uri: Uri, name: String): Result {
-        return try {
-            val dir = File(context.cacheDir, "open_tmp").apply { mkdirs() }
-            dir.listFiles()?.forEach { it.delete() }
-            val safeName = name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            val outFile = File(dir, if (safeName.endsWith(".apk", true)) safeName else "$safeName.apk")
-            val input = context.contentResolver.openInputStream(uri)
-                ?: return Result.Message("无法读取安装包：$name")
-            input.use { ins -> outFile.outputStream().use { outs -> ins.copyTo(outs) } }
-            val apkUri = FileProvider.getUriForFile(
-                context, context.packageName + ".fileprovider", outFile
-            )
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(apkUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            Result.Launch(intent)
-        } catch (e: Exception) {
-            Result.Message("准备安装失败：${e.message ?: e.javaClass.simpleName}")
         }
     }
 
@@ -347,46 +351,101 @@ fun FileBrowserScreen(
     treeUri: Uri,
     startDocId: String,
     startTitle: String,
+    onInstallApk: (Uri) -> Unit,
     onExit: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var stack by remember(treeUri, startDocId) { mutableStateOf(listOf(startDocId to startTitle)) }
-    var entries by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var message by remember { mutableStateOf<String?>(null) }
+    val current = stack.last()
+    var entries by remember(current) { mutableStateOf<List<FileEntry>>(emptyList()) }
+    var loading by remember(current) { mutableStateOf(true) }
+    var message by remember(current) { mutableStateOf<String?>(null) }
     var textView by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
     var refreshKey by remember { mutableStateOf(0) }
-    var clipboard by remember { mutableStateOf<ClipboardItem?>(null) }
+    var clipboard by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
+    var selection by remember(current) { mutableStateOf<FileSelection?>(null) }
+    val selectedItems = selection?.items(entries).orEmpty()
+    val listState = key(current) { rememberLazyListState() }
+    val selecting = selection != null
     var actionItem by remember { mutableStateOf<FileEntry?>(null) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
-    var deleteTarget by remember { mutableStateOf<FileEntry?>(null) }
+    var deleteTargets by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
     var showNewFolder by remember { mutableStateOf(false) }
     var busyText by remember { mutableStateOf<String?>(null) }
     val extractState by ExtractStatus.state.collectAsState()
     var lastExtractTarget by remember { mutableStateOf<ArchiveFile?>(null) }
     var passwordPromptTarget by remember { mutableStateOf<ArchiveFile?>(null) }
 
-    val current = stack.last()
+    var operation by remember { mutableStateOf<Job?>(null) }
 
-    fun runOperation(failurePrefix: String, block: () -> Unit) {
-        scope.launch {
-            busyText = "正在处理…"
-            message = null
-            val err = withContext(Dispatchers.IO) { runCatching { block() }.exceptionOrNull() }
-            busyText = null
-            refreshKey++
-            if (err != null) {
-                message = "$failurePrefix：${err.message ?: err.javaClass.simpleName}"
+    fun goBack() {
+        when {
+            selection != null -> selection = null
+            stack.size > 1 -> stack = stack.dropLast(1)
+            else -> onExit()
+        }
+    }
+
+    fun runOperation(label: String, block: suspend () -> Unit) {
+        if (busyText != null) return
+        busyText = "正在$label…"
+        message = null
+        operation = scope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                message = "已取消$label，已完成的操作会保留"
+                throw e
+            } catch (e: Exception) {
+                message = "${label}失败：${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                busyText = null
+                refreshKey++
             }
         }
     }
 
+    fun copyToClipboard(items: List<FileEntry>) {
+        selection = null
+        clipboard = items
+        message = null
+    }
+
+    fun processBatch(items: List<FileEntry>, label: String, action: suspend (FileEntry) -> Unit) {
+        if (items.isEmpty()) return
+        runOperation(label) {
+            val batch = FileBatch(items)
+            try {
+                withContext(Dispatchers.IO) {
+                    var index = 0
+                    batch.process { item ->
+                        index++
+                        withContext(Dispatchers.Main) {
+                            busyText = "正在$label（$index/${items.size}）\n${item.name}"
+                        }
+                        action(item)
+                    }
+                }
+            } finally {
+                selection = null
+                clipboard = batch.remaining(clipboard)
+            }
+            val count = batch.completedCount
+            message = if (batch.firstError == null) "已$label $count 项"
+                else "${label}成功 $count 项，失败 ${items.size - count} 项。\n${batch.firstError}"
+        }
+    }
+
     fun pasteIntoCurrent() {
-        val clip = clipboard ?: return
-        runOperation("粘贴失败") {
-            SafOperations.copy(context, treeUri, clip.docId, current.first, clip.name, clip.isDir)
+        if (!canPaste(clipboard, stack.map { it.first })) {
+            message = "不能把文件夹粘贴到自身或其子文件夹"
+            return
+        }
+        val names = entries.mapTo(mutableSetOf()) { it.name }
+        processBatch(clipboard, "粘贴") { item ->
+            SafOperations.copy(context, treeUri, item, current.first, names)
         }
     }
 
@@ -410,7 +469,8 @@ fun FileBrowserScreen(
                 outputParentDocId = parentDocId
             )
         )
-        message = "已开始解压：${target.name}"
+        message = null
+        scope.launch { listState.scrollToItem(0) }
     }
 
     fun extractFromBrowser(item: FileEntry) {
@@ -435,17 +495,22 @@ fun FileBrowserScreen(
         startExtraction(target, PasswordVault.passwordFor(context, target.name))
     }
 
-    fun shareEntry(item: FileEntry) {
+    fun shareEntries(items: List<FileEntry>) {
+        val mime = shareMime(items) ?: return
         runCatching {
-            val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, item.docId)
-            val mime = item.mime.ifBlank { "application/octet-stream" }
-            val send = Intent(Intent.ACTION_SEND).apply {
-                type = mime
-                putExtra(Intent.EXTRA_STREAM, uri)
-                clipData = android.content.ClipData.newRawUri(item.name, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val uris = items.mapTo(ArrayList()) { SafBrowser.docUri(treeUri, it.docId) }
+            val send = if (uris.size == 1) {
+                Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris.first())
+            } else {
+                Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
             }
+            send.type = mime
+            send.clipData = ClipData.newRawUri(items.first().name, uris.first()).apply {
+                for (i in 1 until uris.size) addItem(ClipData.Item(uris[i]))
+            }
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             context.startActivity(Intent.createChooser(send, "分享文件"))
+            selection = null
         }.onFailure {
             message = "分享失败：${it.message ?: it.javaClass.simpleName}"
         }
@@ -453,13 +518,15 @@ fun FileBrowserScreen(
 
     LaunchedEffect(current, refreshKey) {
         loading = true
-        message = null
         val result = withContext(Dispatchers.IO) {
             runCatching { SafBrowser.listChildren(context, treeUri, current.first) }
         }
         entries = result.getOrDefault(emptyList())
-        message = result.exceptionOrNull()?.let {
-            "读取目录失败：${it.message ?: it.javaClass.simpleName}"
+        result.exceptionOrNull()?.let {
+            message = "读取目录失败：${it.message ?: it.javaClass.simpleName}"
+        }
+        selection = selection?.let { selected ->
+            FileSelection(selected.items(entries).mapTo(mutableSetOf()) { it.docId })
         }
         loading = false
     }
@@ -481,9 +548,7 @@ fun FileBrowserScreen(
         return
     }
 
-    BackHandler {
-        if (stack.size > 1) stack = stack.dropLast(1) else onExit()
-    }
+    BackHandler { goBack() }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Box(
@@ -494,29 +559,27 @@ fun FileBrowserScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "← 返回",
+                    if (selecting) "取消" else "← 返回",
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable {
-                            if (stack.size > 1) stack = stack.dropLast(1) else onExit()
-                        }
+                        .clickable { goBack() }
                         .padding(horizontal = 6.dp, vertical = 6.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        current.second,
+                        if (selecting) "已选 ${selectedItems.size} 项" else current.second,
                         color = Color.White,
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (stack.size > 1) {
+                    if (selecting || stack.size > 1) {
                         Text(
-                            "上一级：${stack[stack.size - 2].second}",
+                            if (selecting) current.second else "上一级：${stack[stack.size - 2].second}",
                             color = Color.White.copy(alpha = 0.8f),
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
@@ -524,203 +587,251 @@ fun FileBrowserScreen(
                         )
                     }
                 }
+                if (entries.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            selection = selection?.toggleAll(entries) ?: FileSelection()
+                            message = null
+                        },
+                        enabled = !loading
+                    ) {
+                        Text(
+                            when {
+                                !selecting -> "多选"
+                                selectedItems.size == entries.size -> "取消全选"
+                                else -> "全选"
+                            },
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
         }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
+        if (selecting) {
+            val hasItems = selectedItems.isNotEmpty() && !loading
+            Row(
+                modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = { copyToClipboard(selectedItems) },
+                    enabled = hasItems,
+                    modifier = Modifier.weight(1f)
+                ) { Text("复制") }
+                val hasFolder = selectedItems.any { it.isDir }
+                TextButton(
+                    onClick = { shareEntries(selectedItems) },
+                    enabled = hasItems && !hasFolder,
+                    modifier = Modifier.weight(1f)
+                ) { Text(if (hasFolder) "仅分享文件" else "分享") }
+                TextButton(
+                    onClick = { deleteTargets = selectedItems },
+                    enabled = hasItems,
+                    modifier = Modifier.weight(1f)
+                ) { Text("删除", color = if (hasItems) MaterialTheme.colorScheme.error else Color.Unspecified) }
+            }
+        } else if (clipboard.isNotEmpty()) {
+            val clip = clipboard
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (clip.size == 1) "已复制：${clip.first().name}" else "已复制 ${clip.size} 项",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(enabled = !loading, onClick = { pasteIntoCurrent() }) { Text("粘贴到此处") }
+                    TextButton(onClick = { clipboard = emptyList() }) { Text("取消") }
+                }
+            }
+        }
+
+        message?.let { notice ->
+            Row(
+                modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.secondaryContainer)
+                    .padding(start = 16.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    notice,
+                    modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis
+                )
+                TextButton(onClick = { message = null }) { Text("关闭") }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            state = listState,
+            contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            clipboard?.let { clip ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "已复制：${clip.name}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = { pasteIntoCurrent() }) { Text("粘贴到此处") }
-                        TextButton(onClick = { clipboard = null }) { Text("取消") }
-                    }
-                }
-            }
-
             val st = extractState
-            if (st.running || st.done || st.error != null || st.stage == "已取消") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (st.error != null) MaterialTheme.colorScheme.errorContainer
-                        else MaterialTheme.colorScheme.secondaryContainer
-                    ),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+            val outDocId = st.outputUri?.let { uri ->
+                runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+            }
+            val showDone = st.done && st.outputTreeUri == treeUri && entries.any { it.docId == outDocId }
+            if (!selecting && (st.running || showDone || st.error != null || st.stage == "已取消")) {
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (st.error != null) MaterialTheme.colorScheme.errorContainer
+                            else MaterialTheme.colorScheme.secondaryContainer
+                        ),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                st.stage,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (st.running) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    "${st.percent}%",
+                                    st.stage,
                                     style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (st.running) {
+                                    Text(
+                                        "${st.percent}%",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                            if (st.running) {
+                                LinearProgressIndicator(
+                                    progress = { st.percent / 100f },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(3.dp)),
                                     color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Bold
+                                    trackColor = MaterialTheme.colorScheme.primaryContainer
                                 )
                             }
-                        }
-                        if (st.running) {
-                            LinearProgressIndicator(
-                                progress = { st.percent / 100f },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp)),
-                                color = MaterialTheme.colorScheme.primary,
-                                trackColor = MaterialTheme.colorScheme.primaryContainer
-                            )
-                        }
-                        if (st.running && st.currentFile.isNotEmpty()) {
-                            Text(
-                                st.currentFile,
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        st.error?.let { err ->
-                            Text(
-                                err,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer
-                            )
-                            if (err.contains("密码") || err.contains("password", ignoreCase = true)) {
-                                TextButton(onClick = {
-                                    val target = lastExtractTarget
-                                    if (target != null) {
-                                        passwordPromptTarget = target
-                                    } else {
-                                        message = "请返回首页重新选择压缩包并输入密码"
-                                    }
-                                }) { Text("输入密码重试") }
+                            if (st.running && st.currentFile.isNotEmpty()) {
+                                Text(
+                                    st.currentFile,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
-                        }
-                        if (st.done) {
-                            Text(
-                                "已输出到：${st.outputFolderName}",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            val outDocId = st.outputUri?.let { uri ->
-                                runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+                            st.error?.let { err ->
+                                Text(
+                                    err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                if (err.contains("密码") || err.contains("password", ignoreCase = true)) {
+                                    TextButton(onClick = {
+                                        val target = lastExtractTarget
+                                        if (target != null) {
+                                            passwordPromptTarget = target
+                                        } else {
+                                            message = "请返回首页重新选择压缩包并输入密码"
+                                        }
+                                    }) { Text("输入密码重试") }
+                                }
                             }
-                            if (outDocId != null) {
-                                Button(
-                                    onClick = {
-                                        stack = stack + (
-                                            outDocId to st.outputFolderName.ifBlank { "解压结果" }
-                                        )
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.height(38.dp)
-                                ) { Text("打开解压结果") }
+                            if (st.done) {
+                                Text(
+                                    "已输出到：${st.outputFolderName}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                if (outDocId != null) {
+                                    Button(
+                                        onClick = {
+                                            stack = stack + (
+                                                outDocId to st.outputFolderName.ifBlank { "解压结果" }
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.height(38.dp)
+                                    ) { Text("打开解压结果") }
+                                }
                             }
-                        }
-                        if (st.running) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
-                                    onClick = { ExtractService.togglePause(context) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.weight(1f).height(38.dp)
-                                ) { Text(if (st.paused) "继续解压" else "暂停解压") }
-                                OutlinedButton(
-                                    onClick = { ExtractService.cancel(context) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.weight(1f).height(38.dp)
-                                ) { Text("取消解压") }
+                            if (st.running) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { ExtractService.togglePause(context) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f).height(38.dp)
+                                    ) { Text(if (st.paused) "继续解压" else "暂停解压") }
+                                    OutlinedButton(
+                                        onClick = { ExtractService.cancel(context) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f).height(38.dp)
+                                    ) { Text("取消解压") }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                OutlinedButton(
-                    onClick = { showNewFolder = true },
-                    shape = RoundedCornerShape(12.dp),
-                    enabled = busyText == null,
-                    modifier = Modifier.height(40.dp)
-                ) {
-                    Text("新建文件夹")
-                }
-                busyText?.let { bt ->
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Text(bt, style = MaterialTheme.typography.bodySmall)
+            if (!selecting) {
+                item {
+                    OutlinedButton(
+                        onClick = { showNewFolder = true },
+                        enabled = !loading,
+                        shape = RoundedCornerShape(12.dp)
+                    ) { Text("新建文件夹") }
                 }
             }
-
             if (loading) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(10.dp))
-                    Text("正在读取目录…", style = MaterialTheme.typography.bodySmall)
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text("正在读取目录…", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            } else if (entries.isEmpty()) {
+                item {
+                    Text(
+                        "这个文件夹是空的",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(4.dp)
+                    )
                 }
             }
-            message?.let {
-                Text(
-                    it,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.errorContainer)
-                        .padding(12.dp)
-                )
-            }
-            if (!loading && entries.isEmpty()) {
-                Text(
-                    "这个文件夹是空的",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(4.dp)
-                )
-            }
 
-            entries.forEach { entry ->
+            items(entries, key = { it.docId }) { entry ->
+                val checked = selection?.ids?.contains(entry.docId) == true
                 val canExtract = !entry.isDir &&
                     VolumeResolver.isArchiveName(entry.name) &&
                     !VolumeResolver.isVideoLikeName(entry.name)
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .semantics { if (selecting) selected = checked }
                         .combinedClickable(
+                            enabled = !loading,
                             onClick = {
-                                if (entry.isDir) {
+                                if (selecting) {
+                                    selection = selection?.toggle(entry.docId)
+                                } else if (entry.isDir) {
                                     stack = stack + (entry.docId to entry.name)
                                 } else {
                                     scope.launch {
@@ -730,6 +841,7 @@ fun FileBrowserScreen(
                                                 textView = Triple(r.name, r.content, r.truncated)
                                             is FileActions.Result.Message ->
                                                 message = r.text
+                                            is FileActions.Result.Install -> onInstallApk(r.uri)
                                             is FileActions.Result.Launch -> {
                                                 val err = FileActions.launch(context, r.intent)
                                                 if (err != null) message = err.text
@@ -738,11 +850,21 @@ fun FileBrowserScreen(
                                     }
                                 }
                             },
-                            onLongClick = { actionItem = entry }
+                            onLongClickLabel = "多选",
+                            onLongClick = {
+                                message = null
+                                selection = (selection ?: FileSelection()).toggle(entry.docId)
+                            }
                         ),
                     shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (checked) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surface
+                    ),
+                    border = BorderStroke(
+                        1.dp, if (checked) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                    ),
                     elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp)
                 ) {
                     Row(
@@ -774,13 +896,17 @@ fun FileBrowserScreen(
                             )
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                if (entry.isDir) "文件夹 · 点击进入"
+                                if (selecting) {
+                                    if (entry.isDir) "文件夹" else formatFileSize(entry.size)
+                                } else if (entry.isDir) "文件夹 · 点击进入"
                                 else "${formatFileSize(entry.size)} · ${fileHint(entry)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (selecting) {
+                            Checkbox(checked = checked, onCheckedChange = null)
+                        } else Row(verticalAlignment = Alignment.CenterVertically) {
                             if (canExtract) {
                                 Text(
                                     "解压",
@@ -813,8 +939,22 @@ fun FileBrowserScreen(
                     }
                 }
             }
-            Spacer(Modifier.height(8.dp))
         }
+    }
+
+    busyText?.let { status ->
+        AlertDialog(
+            onDismissRequest = {},
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    Text(status, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { operation?.cancel() }) { Text("停止") }
+            }
+        )
     }
 
     // 操作菜单
@@ -841,16 +981,15 @@ fun FileBrowserScreen(
                         TextButton(
                             onClick = {
                                 actionItem = null
-                                shareEntry(item)
+                                shareEntries(listOf(item))
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("分享") }
                     }
                     TextButton(
                         onClick = {
-                            clipboard = ClipboardItem(item.docId, item.name, item.isDir)
+                            copyToClipboard(listOf(item))
                             actionItem = null
-                            message = "已复制「${item.name}」，进入目标文件夹后点“粘贴到此处”"
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("复制") }
@@ -864,7 +1003,7 @@ fun FileBrowserScreen(
                     TextButton(
                         onClick = {
                             actionItem = null
-                            deleteTarget = item
+                            deleteTargets = listOf(item)
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("删除", color = MaterialTheme.colorScheme.error) }
@@ -896,10 +1035,14 @@ fun FileBrowserScreen(
                     val n = newName.trim()
                     renameTarget = null
                     if (n.isEmpty() || n == target.name) return@TextButton
-                    runOperation("重命名失败") {
-                        SafOperations.rename(context, treeUri, target.docId, n)
+                    runOperation("重命名") {
+                        val newId = withContext(Dispatchers.IO) {
+                            SafOperations.rename(context, treeUri, target.docId, n)
+                        }
+                        clipboard = clipboard.map {
+                            if (it.docId == target.docId) it.copy(docId = newId, name = n) else it
+                        }
                     }
-                    if (clipboard?.docId == target.docId) clipboard = clipboard?.copy(name = n)
                 }) { Text("确定") }
             },
             dismissButton = {
@@ -909,27 +1052,33 @@ fun FileBrowserScreen(
     }
 
     // 删除确认对话框
-    deleteTarget?.let { target ->
+    if (deleteTargets.isNotEmpty()) {
+        val targets = deleteTargets
         AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            title = { Text("删除") },
+            onDismissRequest = { deleteTargets = emptyList() },
+            title = { Text("删除 ${targets.size} 项？") },
             text = {
-                Text(
-                    "确定删除「${target.name}」吗？" +
-                        if (target.isDir) "文件夹内的所有内容也会一并删除。" else ""
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        targets.joinToString("、", limit = 3, truncated = "…") { it.name },
+                        maxLines = 4, overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        if (targets.any { it.isDir }) "文件夹内的所有内容也会一并删除。此操作无法撤销。"
+                        else "此操作无法撤销。"
+                    )
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    deleteTarget = null
-                    if (clipboard?.docId == target.docId) clipboard = null
-                    runOperation("删除失败") {
-                        SafOperations.delete(context, treeUri, target.docId)
+                    deleteTargets = emptyList()
+                    processBatch(targets, "删除") { item ->
+                        check(SafOperations.delete(context, treeUri, item.docId)) { "文档提供方未能删除此项" }
                     }
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                }) { Text("确认删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+                TextButton(onClick = { deleteTargets = emptyList() }) { Text("取消") }
             }
         )
     }
@@ -954,8 +1103,12 @@ fun FileBrowserScreen(
                     val n = folderName.trim()
                     showNewFolder = false
                     if (n.isNotEmpty()) {
-                        runOperation("新建失败") {
-                            SafOperations.createFolder(context, treeUri, current.first, n)
+                        runOperation("新建文件夹") {
+                            withContext(Dispatchers.IO) {
+                                check(SafOperations.createFolder(context, treeUri, current.first, n)) {
+                                    "文档提供方无法创建文件夹"
+                                }
+                            }
                         }
                     }
                 }) { Text("创建") }

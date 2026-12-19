@@ -144,7 +144,7 @@
 
 - [ ] **M1 可行性验证**：拿到 MTool 导出样例，完成读取并原样导出，确认字段结构与编码；同时验证 7-Zip 原生二进制在手机上的解压（zip/rar/7z/分卷/加密）
 - [ ] **M2 最小可用**：选择文件 → DeepSeek 翻译 → 导出 MTool 可导入的中文文件
-- [x] **M3 解压功能（已实现并在真机验证解压成功，当前 v0.18.3）**：多格式解压、分卷识别、密码输入、后台解压通知与进度、可调整大小的悬浮窗进度、暂停/继续解压、默认文件夹、内置文件浏览器与基础文件管理
+- [x] **M3 解压功能（已实现并在真机验证解压成功，当前 v0.19）**：多格式解压、分卷识别、密码输入、后台解压通知与进度、可调整大小的悬浮窗进度、暂停/继续解压、默认文件夹、内置文件浏览器与基础文件管理
 - [x] **M3.6 自动更新（v0.8）**：启动时自动检查 `update.json`，发现新版本自动下载（GitHub 直连 + 国内镜像回退）并调起系统安装器
 - [ ] **M3.5 解压增强（持续）**：RAR5/特殊压缩包适配、文件名编码（GBK）处理、弱口令字典（已实现基础版）
 - [ ] **M4 体验完善**：翻译分批并发、失败重试、断点续译、缓存、术语表、占位符保护；解压弱口令字典扩展/编码处理
@@ -167,11 +167,15 @@
 - 密码尝试仅限自有/授权文件，不得用于未授权访问
 - 汉化仅限个人自用，涉及版权的内容不得分发、传播
 
-## 七、当前实现进度（v0.18.3 第一阶段：解压、文件管理、默认文件夹与自动更新）
+## 七、当前实现进度（v0.19 第一阶段：解压、文件管理、默认文件夹与自动更新）
 
 ### 已实现功能
 
 - **应用名称与外观**：显示名「译盒」；紫蓝渐变应用图标（v0.12 起改为各分辨率 PNG，避免部分 ROM 无法渲染自适应图标而显示系统默认机器人图标）；渐变标题栏 + 卡片式 Compose 界面，支持浅色/深色模式
+- **v0.19 大型 APK 安装和文件多选**
+  - 点击 APK 时先检查安装授权，允许后自动继续，由系统安装器显示准备进度并请求确认。译盒只授予单个文件的临时读取权限，升级时会清理旧版为安装生成的 APK 缓存。
+  - 文件页右上角点「多选」或长按条目，可全选、取消全选、批量复制和确认删除。选择多个文件可一起分享。勾选文件夹时分享按钮不可用。
+  - 列表按需加载。仅在解压结果的上级目录显示完成卡片。批量操作可以停止，支持查看失败项数和首个错误。
 - **v0.18.3 健壮性增强（举一反三）**：
   - 解压/预览/密码探测统一以文件头嗅探结果为准，扩展名改错（`.zip` 实为 7z、`.7z` 实为 ZIP 等）也能正确识别
   - 前置数据伪装包支持 ZIP（Zip64、尾部附加数据）、7z、RAR、XZ、TAR；7z/XZ/TAR 起始头均带校验和防止误报；分卷 RAR 首卷带前置数据也能处理
@@ -191,7 +195,7 @@
 - **解压完成快捷操作**（v0.17 起）：完成通知可点击直达结果文件夹；完成卡片提供「打开解压结果 / 分享结果（打包为 ZIP 分享）/ 删除压缩包（二次确认）」；首页显示「最近解压」列表（最多 5 条）
 - **解压前预览**（v0.17 起）：解压设置中点击「预览压缩包内容」，列出文件数量、解压后总大小与文件清单；解压后超过 2 GB 会提示确认空间
 - **文件名编码修复**（v0.17 起）：自动检测老 ZIP 的 GBK / Shift_JIS / Big5 文件名编码并正确显示和解压（RAR / 7Z 暂未处理）
-- **文件浏览器直接解压/分享**（v0.17 起，v0.18 增强）：长按压缩包、点「⋯」菜单或行内「解压」按钮可直接「解压」或「分享」；解压到压缩包所在子文件夹，页内显示进度/结果/错误，支持输入密码重试并打开解压结果
+- **文件浏览器直接解压/分享**（v0.17 起，v0.18 增强）：点「⋯」菜单可解压或分享，也可点行内「解压」按钮；解压到压缩包所在子文件夹，页内显示进度/结果/错误，支持输入密码重试并打开解压结果
 - **三页分层导航**（v0.15 起，v0.16 修复）：底部导航分为「首页 / 文件 / 设置」，首页只保留核心解压功能，界面更简洁
   - v0.16 修复底部导航页索引与按钮顺序错位（此前点「设置」进入文件页、点「文件」进入设置页），并精简各卡片提示文案为一两句话
   - **首页**：当前文件夹简要卡片（浏览 / 更换按钮）、收到文件卡片、压缩包列表、解压设置与进度卡片；顶部提供「刷新」按钮
@@ -202,7 +206,7 @@
   - ZIP 分卷按 zip4j 约定命名（`base.z01…base.zip`）后由 zip4j 跨卷解压
   - RAR 分卷保留为独立分卷文件，由 junrar 按卷顺序读取
   - 其他格式分卷（7z.001 等）按顺序合并为单个临时文件
-- **本地 JVM 单元测试**：共 56 个 JUnit 4 用例，不需要模拟器或真机，覆盖格式嗅探、分卷分组排序、ZIP（含 AES/ZipCrypto 加密与分卷）、7Z、TAR、GZ/BZ2/XZ、RAR4/RAR5（含加密与分卷）、伪装包（含前置数据 ZIP/7z/XZ/TAR、ZIP64+XZ、扩展名不符、ZIP 方法 14 LZMA 的预览与解压）、Zip Slip 防护，以及密码尝试（候选生成、仅密码本模式、AES/ZipCrypto ZIP、RAR4/RAR5、未加密跳过）
+- **本地 JVM 单元测试**：共 63 个 JUnit 4 用例，不需要模拟器或真机，覆盖文件多选与批量操作、格式嗅探、分卷分组排序、ZIP（含 AES/ZipCrypto 加密与分卷）、7Z、TAR、GZ/BZ2/XZ、RAR4/RAR5（含加密与分卷）、伪装包（含前置数据 ZIP/7z/XZ/TAR、ZIP64+XZ、扩展名不符、ZIP 方法 14 LZMA 的预览与解压）、Zip Slip 防护，以及密码尝试（候选生成、仅密码本模式、AES/ZipCrypto ZIP、RAR4/RAR5、未加密跳过）
   - 测试样本放在 `app/src/test/resources/samples/rar/`（RAR4/RAR5 普通、加密与分卷小型样本，来自 junrar 仓库测试资源）；其余样本在运行时用 zip4j / Commons Compress 生成到 `TemporaryFolder`，不写入仓库
 - **加密压缩包**：界面输入密码，密码错误给出提示
 - **自动尝试密码**（v0.17 起，v0.18 调整）：密码留空直接开始解压时，若压缩包已加密，只尝试密码本中已记住的密码（原样尝试），找到后自动继续解压并在进度卡片显示识别出的密码；不再跑弱口令字典/变形/数字字母穷举，找不到会直接提示手动输入密码
@@ -243,13 +247,14 @@
 - **记住文件夹**：自动保存上次选择的文件夹（SAF 持久授权），下次打开直接加载
 - **内置文件浏览器**（v0.4 起）：
   - 可「浏览当前文件夹的内容」，也可进入子文件夹逐级查看、返回上级
-  - **APK**：点击后复制到应用缓存，经 FileProvider 调用系统安装器安装
+  - **APK** 点击后直接交给系统安装器。首次安装点「去设置」，[允许译盒安装未知应用](https://developer.android.com/reference/android/content/pm/PackageManager#canRequestPackageInstalls())后返回。只安装来源可信的文件，系统准备和安装仍需要可用空间。
   - **文本文件**（txt/log/json/xml/csv/md/srt/ini/cfg/lua/rpy 等）：应用内查看，支持滚动、长按选择复制，自动识别 UTF-8 / UTF-16 / GBK 编码，超过 2 MB 只显示前 2 MB
   - **其他文件**（图片/视频/音频等）：交给系统其他应用打开
   - **文件管理操作**（v0.7 起）：
     - 「新建文件夹」
     - 每个条目右侧「⋯」菜单：**复制**、**重命名**、**删除**（删除前二次确认；文件夹连同内部内容一起处理）
-    - 复制后顶部显示“已复制：xxx”条，进入目标文件夹点「粘贴到此处」；文件夹递归复制，重名自动加 ` (1)`、` (2)` 后缀
+    - 在多选模式下点条目只会切换勾选。点「取消」或按系统返回键可以退出多选。单项重命名等操作仍在「⋯」菜单中。
+    - 复制后在同一授权目录树内进入目标文件夹，点「粘贴到此处」。重名时自动加 ` (1)`、` (2)` 后缀。禁止把文件夹粘贴到自身或子目录。停止粘贴后保留已完成的副本，重试时只处理余下项目。
     - 操作在后台线程执行，完成后自动刷新目录，失败显示具体原因
 - **ZIP 增强**（v0.5/v0.6，v0.18 扩展）：
   - 五种解压引擎依次回退，前一种失败或“解出 0 个文件”自动换下一种
@@ -280,6 +285,7 @@
 - v0.18 发布时误用了本机新生成的 debug 签名导致手机覆盖安装失败；v0.18.1 已恢复原固定 keystore 并重新构建发布
 - v0.18.2 的 ZIP64+XZ 伪装包修复已用真实 2.6GB 样本（`AZ.7z`，JPEG+ZIP64+XZ）在本地 JVM 验证预览与完整解压，并通过 52 个单元测试
 - v0.18.3 的格式嗅探/前置数据伪装包/LZMA 解压增强通过 56 个单元测试，并再次用真实 `AZ.7z` 验证预览与完整解压
+- v0.19 在 Linux 上的 Android 14 AOSP x86_64 独立模拟器中验证了从 v0.18.3 覆盖升级、从 ZIP 解出并安装 2.57 GB 的本地签名测试 APK、拒绝和允许安装授权、全选和取消、跨目录粘贴、禁止递归复制、中止粘贴、分享面板接收两个文件、删除确认与取消。测试包仅含清单和填充数据，未使用第三方 APK。厂商定制系统仍需真机验证。
 - 本次单元测试发现并修复的问题：
   - 7Z / XZ 补上 `org.tukaani:xz:1.10` 依赖（此前解压 7Z 会因缺少类而失败）
   - junrar 从 7.5.5 升级到 8.1.2，支持 RAR5（含加密）
@@ -298,7 +304,9 @@
 | `.../archive/SafRepository.kt` | SAF 目录扫描、输出回写（支持目录树内子文件夹作为输出父目录） |
 | `.../service/ExtractService.kt` | 前台服务后台解压、通知 |
 | `.../ui/ExtractScreen.kt` | 主界面 |
-| `.../ui/FileBrowser.kt` | 文件浏览器、文本查看、APK 安装、外部打开 |
+| `.../ui/FileBrowser.kt` | 文件浏览器、文本查看、复制粘贴、分享和外部打开 |
+| `.../ui/FileBatch.kt` | 目录内选择、批量操作和部分失败处理 |
+| `.../ui/ApkInstaller.kt` | 文件页和更新包共用的安装授权与系统安装器调用 |
 | `.../ui/Theme.kt` | 自定义配色与主题 |
 | `.../prefs/FolderPrefs.kt` | 默认文件夹、上次文件夹、收藏文件夹存储 |
 | `.../prefs/PendingExtractStore.kt` | 未完成解压任务持久化与断点恢复 |
@@ -311,14 +319,16 @@
 | `res/xml/shortcuts.xml` | 静态桌面快捷方式定义 |
 | `.../MainActivity.kt` | 处理 ACTION_VIEW / ACTION_SEND 入口 |
 | `.../service/ExtractService.kt` | 前台服务、通知、悬浮窗进度、断点任务 |
-| `.../update/UpdateManager.kt` | 检查更新、镜像下载、调起安装 |
+| `.../update/UpdateManager.kt` | 检查更新、镜像下载、校验安装包 |
 | `update.json`（仓库根目录） | 更新清单（版本号、APK 地址、国内镜像、更新说明） |
 | `res/drawable/ic_launcher_*.xml` | 自适应图标矢量定义（当前版本实际使用 PNG mipmap 图标） |
 | `res/drawable-*dpi/ic_stat_extract.png` | 通知栏小图标（各分辨率 PNG） |
 | `res/mipmap-*dpi/ic_launcher*.png` | 桌面/通知应用图标（各分辨率 PNG） |
+| `scripts/emulator-linux.sh` | 使用独立的 AVD 和 ADB 服务启动 Android 14 并安装当前调试包 |
 | `scripts/env.sh` | Linux 隔离构建环境变量脚本（`~/dev-env` 下的 JDK 17 / SDK 34 / Gradle 8.7，不改系统环境） |
 | `keystore/README.md` | 固定 debug 签名 keystore 说明（私钥文件放在仓库外 `~/dev-env/keystore/`，`keystore.properties` 已 gitignore） |
 | `app/src/test/java/com/rommel/translator/archive/` | 本地 JVM 单元测试（`ArchiveExtractorTest`、`ArchivePreparerSniffTest`、`VolumeResolverTest`、`PasswordCrackerTest`、`ZipNameEncodingTest`、`ArchivePreviewTest`）与样本生成工具 `ArchiveFixtures` |
+| `app/src/test/java/com/rommel/translator/ui/FileBatchTest.kt` | 文件多选、分享类型、递归复制保护、部分失败与取消测试 |
 | `app/src/test/resources/samples/rar/` | RAR4/RAR5 普通、加密与分卷测试样本 |
 
 ### 已知限制（后续迭代处理）
@@ -391,6 +401,29 @@ source scripts/env.sh
 测试报告位于 `app/build/reports/tests/testDebugUnitTest/index.html`。
 
 ### 在电脑模拟器上运行（不需要真机）
+
+#### Linux 独立测试机
+
+使用 x86_64 主机、KVM 和 JDK 17。测试 SDK、虚拟设备和 ADB 密钥都放在 `~/tmp_pip/yibox-android-34/`，可用 `YIBOX_LAB` 更换目录。本机已备好 SDK。其他机器首次使用时，先用已有的 Android 命令行工具安装以下组件。
+
+```bash
+source scripts/env.sh
+"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="${YIBOX_LAB:-$HOME/tmp_pip/yibox-android-34}/sdk" \
+  "cmdline-tools;latest" "platform-tools" "emulator" "system-images;android-34;default;x86_64"
+```
+
+在项目根目录先构建再启动。模拟器会在安装 APK 前打开飞行模式，关闭 Wi-Fi 和移动数据。脚本使用独立的 ADB 端口 5057 和设备 `emulator-5584`。按 Ctrl+C 停止，本次会话对虚拟手机的更改会被丢弃。
+
+```bash
+source scripts/env.sh
+./gradlew --no-daemon assembleDebug
+scripts/emulator-linux.sh            # 桌面窗口
+# 没有桌面时用 scripts/emulator-linux.sh --headless
+# 在另一个终端截图
+~/tmp_pip/yibox-android-34/sdk/platform-tools/adb -P 5057 -s emulator-5584 exec-out screencap -p > /tmp/yibox-screen.png
+```
+
+#### Windows
 
 本机已安装 Android 14 x86_64 模拟器与虚拟设备 `yibox34`（位于 `C:\Users\jzy\dev-env\android-home\avd`），可用以下命令启动并安装最新 APK：
 

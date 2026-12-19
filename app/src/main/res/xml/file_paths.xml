@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <!-- 用于把缓存目录里的 APK 通过 FileProvider 交给系统安装器 -->
+    <!-- 测试默认打开方式用的 ZIP、更新包和主动分享的文件 -->
     <cache-path name="open_cache" path="open_tmp/" />
     <cache-path name="update_cache" path="update/" />
     <cache-path name="share_cache" path="share_tmp/" />

@@ -1,10 +1,10 @@
 {
-  "versionCode": 28,
-  "versionName": "0.18.3",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.18.3/Translator_android-v0.18.3-debug.apk",
+  "versionCode": 29,
+  "versionName": "0.19",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.19/Translator_android-v0.19-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.3/Translator_android-v0.18.3-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.18.3/Translator_android-v0.18.3-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.19/Translator_android-v0.19-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.19/Translator_android-v0.19-debug.apk"
   ],
-  "notes": "举一反三健壮性修复：扩展名与实际格式不符（如 .zip 实为 7z）也能按文件头识别解压；支持前置数据 + ZIP/7z/RAR/XZ/TAR 伪装包（ZIP 含 Zip64/尾部附加数据）；ZIP 新增方法 14（LZMA）解压；视频+ZIP 伪装包识别支持 Zip64"
+  "notes": "点击 APK 直接打开系统安装器，首次授权后自动继续，省去大文件的额外缓存。文件页新增多选、全选、批量复制、分享文件和确认删除，支持停止操作，防止文件夹被复制到自身或子目录。"
 }
