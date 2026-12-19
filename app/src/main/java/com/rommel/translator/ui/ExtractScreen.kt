@@ -803,7 +803,9 @@ fun ExtractScreen() {
                         cleanupFromWatch = true
                         settingsPage = SettingsPage.CLEANUP
                     }
-                    SettingsPage.CLEANUP -> CleanupSettings()
+                    SettingsPage.CLEANUP -> CleanupSettings { tree, id, title ->
+                        browserTarget = BrowserTarget(tree, id, title)
+                    }
                     SettingsPage.PASSWORDS -> PasswordSettings(vaultEntries) { vaultEntries = it }
                     SettingsPage.OPENING -> OpeningSettings(autoExtractIncoming) { autoExtractIncoming = it }
                     SettingsPage.BACKGROUND -> BackgroundSettings(overlayEnabled) { overlayEnabled = it }

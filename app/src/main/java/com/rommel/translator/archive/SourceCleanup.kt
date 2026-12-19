@@ -82,6 +82,14 @@ internal object CleanupDocuments {
         }
     }.getOrNull()
 
+    /** 文档移动后可能保持原 ID。无法核实时跳过本次删除，保留重试机会。 */
+    fun isDescendant(context: Context, root: String, child: String): Boolean? {
+        if (root == child) return false
+        return runCatching {
+            DocumentsContract.isChildDocument(context.contentResolver, Uri.parse(root), Uri.parse(child))
+        }.getOrNull()
+    }
+
     fun supportsDelete(context: Context, uri: Uri): Boolean = runCatching {
         context.contentResolver.query(uri, arrayOf(Document.COLUMN_FLAGS), null, null, null)?.use { c ->
             c.moveToFirst() && (c.getInt(0) and Document.FLAG_SUPPORTS_DELETE) != 0

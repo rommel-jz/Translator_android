@@ -2,6 +2,7 @@ package com.rommel.translator.archive
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.prefs.RecentExtractStore
@@ -70,6 +71,25 @@ internal object ManualCleanup {
         }
     }
 
+    /** 枚举直接子项。非空目录中可能有允许单独清理的空子目录。 */
+    private fun directoryChildren(context: Context, parent: Uri, checkActive: () -> Unit): List<String>? {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(parent, DocumentsContract.getDocumentId(parent))
+        val projection = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE)
+        return context.contentResolver.query(children, projection, null, null, null)?.use { cursor ->
+            if (cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING) ||
+                cursor.extras.containsKey(DocumentsContract.EXTRA_ERROR)) return null
+            val id = cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
+            val type = cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
+            val results = mutableListOf<String>()
+            while (cursor.moveToNext()) {
+                checkActive()
+                if (cursor.isNull(id) || cursor.isNull(type)) return null
+                results.add(DocumentsContract.buildDocumentUriUsingTree(parent, cursor.getString(id)).toString())
+            }
+            results
+        }
+    }
+
     suspend fun scan(context: Context): Inventory {
         val coroutine = currentCoroutineContext()
         // 重复解压同一份原包时只展示一次原包大小。
@@ -80,11 +100,13 @@ internal object ManualCleanup {
                 ManualPlan.inspect(file, seenSources, directoryExists = { uri ->
                     coroutine.ensureActive()
                     context.contentResolver.getType(Uri.parse(uri)) == Document.MIME_TYPE_DIR
+                }, directoryChildren = { uri ->
+                    directoryChildren(context, Uri.parse(uri)) { coroutine.ensureActive() }
                 }) { uri ->
                     coroutine.ensureActive()
                     CleanupDocuments.snapshot(context, Uri.parse(uri))
                 }
-            }.getOrNull()?.takeIf { it.hasOutput || it.source.count > 0 }
+            }.getOrNull()?.takeIf { it.hasOutput || it.reviewRequired || it.source.count > 0 }
         }
         coroutine.ensureActive()
         return Inventory(plans, idleCache(context.cacheDir, System.currentTimeMillis()))
@@ -133,6 +155,9 @@ internal object ManualCleanup {
                         snapshot = { CleanupDocuments.snapshot(context, Uri.parse(it)) },
                         canDelete = { safe() && CleanupDocuments.supportsDelete(context, Uri.parse(it)) },
                         delete = { safe() && CleanupDocuments.delete(context, Uri.parse(it)) },
+                        hasDescendant = { root, child ->
+                            if (safe()) CleanupDocuments.isDescendant(context, root, child) else null
+                        },
                         deleteEmpty = { safe() && InstallCleanup.deleteEmptyDirectory(context, Uri.parse(it), true) == true }
                     )
                 }.getOrNull() ?: continue

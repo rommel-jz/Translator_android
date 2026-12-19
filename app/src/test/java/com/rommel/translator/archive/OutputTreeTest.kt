@@ -52,7 +52,9 @@ class OutputTreeTest {
     }
 
     private fun onlyPlan(current: Map<String, TrackedFile>) =
-        ManualPlan.inspect(records.listFiles()!!.single(), snapshot = current::get)
+        ManualPlan.inspect(records.listFiles()!!.single(), directoryChildren = {
+            if (it == "out") listOf("out/empty") else emptyList()
+        }, snapshot = current::get)
 
     @Test fun `保留续解进度的中断不能把待复用的文件登记为残留`() {
         var interrupted = false
@@ -85,7 +87,8 @@ class OutputTreeTest {
         assertEquals(31L, plan.output.size)
         files[second.uri] = second.copy(modified = 500)
         files["out/new"] = first.copy(uri = "out/new")
-        val result = plan.run(true, true, files::get, { true }, { files.remove(it) != null }, { files.isEmpty() })
+        val result = plan.run(true, true, files::get, { true }, { files.remove(it) != null },
+            { root, file -> file.startsWith("$root/") }, { files.isEmpty() })
         assertFalse(result.removedRoot)
         assertEquals(13L, result.bytes)
         assertEquals(setOf("out/2", "out/new"), files.keys)
@@ -106,7 +109,7 @@ class OutputTreeTest {
         val files = listOf(first, second).associateBy { it.uri }
         val plan = onlyPlan(files)
         assertEquals(2, plan.output.count)
-        plan.run(true, false, files::get, { true }, { it == first.uri }, { false })
+        plan.run(true, false, files::get, { true }, { it == first.uri }, { _, _ -> true }, { false })
         val retry = onlyPlan(files)
         assertTrue(retry.incomplete)
         assertEquals(listOf("2"), retry.output.names)
@@ -121,7 +124,7 @@ class OutputTreeTest {
         val plan = onlyPlan(emptyMap())
         assertEquals(2, plan.folderCount)
         val deleted = mutableListOf<String>()
-        val result = plan.run(true, false, { null }, { false }, { false }) { deleted.add(it) }
+        val result = plan.run(true, false, { null }, { false }, { false }, { _, _ -> true }) { deleted.add(it) }
         assertEquals(listOf("out/empty", "out"), deleted)
         assertTrue(result.removedRoot)
     }

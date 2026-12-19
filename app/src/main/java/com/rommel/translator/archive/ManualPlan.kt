@@ -14,6 +14,7 @@ internal class ManualPlan private constructor(
     val output: Summary,
     val source: Summary,
     val folderCount: Int,
+    val reviewRequired: Boolean,
     private val included: BitSet
 ) {
     val incomplete = file.name.endsWith(".partial.list")
@@ -40,9 +41,18 @@ internal class ManualPlan private constructor(
             return File(dir, "${UUID.randomUUID()}$suffix")
         }
 
+        private inline fun <T> query(block: () -> T): T? = try {
+            block()
+        } catch (error: java.util.concurrent.CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+
         fun inspect(
             file: File, seenSources: MutableSet<String> = mutableSetOf(),
             directoryExists: (String) -> Boolean = { true },
+            directoryChildren: (String) -> List<String>? = { null },
             snapshot: (String) -> TrackedFile?
         ): ManualPlan {
             val output = Summary()
@@ -61,16 +71,49 @@ internal class ManualPlan private constructor(
                 if (plan.sourceCount == plan.sources.size &&
                     plan.sources.all { it.uri !in seenSources && it.modified > 0 && snapshot(it.uri) == it }) {
                     plan.sources.forEach(source::add)
-                    plan.sources.mapTo(seenSources) { it.uri }
                 }
-                // 纯目录包和写首个文件前中断的记录也能在清理中心选择。
                 val title = input.readUTF()
-                val directoryOnly = index == 0 && input.read() == 1
-                if (directoryOnly) plan.directories.forEachIndexed { i, uri ->
-                    if (directoryExists(uri)) included.set(i)
+                val marker = input.read()
+                // 旧版普通清单有时仅保留根 URI 作为原卷的批次标识，不能据此清理同名新目录。
+                val partial = file.name.endsWith(".partial.list")
+                val directoryOnly = index == 0 && (marker == 1 ||
+                    marker == 0 && partial && plan.sourceCount == 0 && plan.sources.isEmpty())
+                val root = plan.directories.first()
+                val exists = if (directoryOnly || output.count < index) query { directoryExists(root) } else false
+                var review = exists == null || output.count < index && exists == true
+                if (directoryOnly && exists == true) {
+                    // 清单按父目录优先排列。仅检查从根目录仍能到达的已登记目录，绝不跟随陌生目录。
+                    val known = plan.directories.toHashSet()
+                    val reachable = hashSetOf(root)
+                    val edges = hashMapOf<String, List<String>>()
+                    for (uri in plan.directories) {
+                        if (uri !in reachable) continue
+                        if (uri != root && query { directoryExists(uri) } != true) {
+                            review = true
+                            continue
+                        }
+                        val children = query { directoryChildren(uri) }
+                        if (children == null) {
+                            review = true
+                            continue
+                        }
+                        for (child in children) if (child in known) reachable.add(child)
+                        if (children.all { it in known }) edges[uri] = children else review = true
+                    }
+                    // 本层为空，或其中全部子目录都能先清空，才可勾选。
+                    val empty = hashSetOf<String>()
+                    for (i in plan.directories.indices.reversed()) {
+                        val uri = plan.directories[i]
+                        val children = edges[uri] ?: continue
+                        if (children.all { it in empty }) {
+                            included.set(i)
+                            empty.add(uri)
+                        } else review = true
+                    }
                 }
+                if (source.count > 0) plan.sources.mapTo(seenSources) { it.uri }
                 val folders = if (directoryOnly) included.cardinality() else 0
-                ManualPlan(file, title, plan.directories.first(), output, source, folders, included)
+                ManualPlan(file, title, plan.directories.first(), output, source, folders, review, included)
             }
         }
     }
@@ -82,6 +125,7 @@ internal class ManualPlan private constructor(
         snapshot: (String) -> TrackedFile?,
         canDelete: (String) -> Boolean,
         delete: (String) -> Boolean,
+        hasDescendant: (root: String, id: String) -> Boolean?,
         deleteEmpty: (String) -> Boolean
     ): Result {
         val outputSelected = cleanOutput && hasOutput
@@ -102,10 +146,11 @@ internal class ManualPlan private constructor(
                     InstallCleanupPlan.readFrom(input) { item ->
                         val selected = included[index++] && outputSelected
                         val actual = if (selected) snapshot(item.uri) else null
-                        if (selected && actual == item && canDelete(item.uri) && delete(item.uri)) {
+                        val belongs = if (selected && actual == item) hasDescendant(rootUri, item.uri) else null
+                        if (belongs == true && canDelete(item.uri) && delete(item.uri)) {
                             bytes += item.size
                             count++
-                        } else if (actual == null || actual == item) {
+                        } else if (actual == null || actual == item && belongs != false) {
                             writer.add(item)
                             retained++
                         }
@@ -118,19 +163,22 @@ internal class ManualPlan private constructor(
                 bytes += plan.sources.take(removed).sumOf { it.size }
                 val directories = plan.directories.toMutableList()
                 val root = directories.first()
-                if (outputSelected && (count > removed || folderCount > 0)) {
+                if (outputSelected && retained == 0 && (count > removed || folderCount > 0)) {
                     for (i in directories.indices.reversed()) {
                         if (folderCount > 0 && !included[i]) continue
+                        if (i != 0 && hasDescendant(root, directories[i]) != true) continue
                         if (deleteEmpty(directories[i])) directories.removeAt(i)
                     }
                 }
                 val rootRemoved = root !in directories
                 val remaining = plan.sources.drop(removed)
-                if (retained > 0 || remaining.isNotEmpty()) {
+                // 扫描后可能新增内容，保留仍需检查的目录，下一次扫描再决定是否允许勾选。
+                val keepDirectories = !rootRemoved && (hasOutput || reviewRequired)
+                if (retained > 0 || remaining.isNotEmpty() || keepDirectories) {
                     // 即使已删除结果目录也保留根 URI 作为批次标识，后续仅处理余下原卷。
                     writer.finish(if (rootRemoved) listOf(root) else directories, remaining, plan.sourceCount - removed)
                     stream.writeUTF(title)
-                    stream.writeBoolean(folderCount > 0 && !rootRemoved)
+                    stream.writeBoolean(keepDirectories)
                     keepPlan = true
                 }
                 val folders = if (folderCount > 0) plan.directories.size - directories.size else 0

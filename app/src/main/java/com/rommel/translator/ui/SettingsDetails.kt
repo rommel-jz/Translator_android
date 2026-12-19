@@ -30,7 +30,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 @Composable
-internal fun CleanupSettings() {
+internal fun CleanupSettings(onOpenOutput: (Uri, String, String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var cleanupEnabled by remember { mutableStateOf(InstallCleanup.enabled(context)) }
@@ -99,7 +99,7 @@ internal fun CleanupSettings() {
             dismissButton = { TextButton(onClick = { confirmCleanup = false }) { Text("取消") } }
         )
     }
-    CleanupCenter()
+    CleanupCenter(onOpenOutput)
 }
 
 @Composable

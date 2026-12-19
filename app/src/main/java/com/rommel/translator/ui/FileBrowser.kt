@@ -839,6 +839,7 @@ fun FileBrowserScreen(
                     }
                 }
                 val detected = probedFormats[entry.docId]
+                val archiveBadge = detected?.label ?: remember(entry) { entry.archiveBadge() }
                 val apkInfo = if (!entry.isDir && entry.name.endsWith(".apk", true)) {
                     rememberApkDetails(SafBrowser.docUri(treeUri, entry.docId), entry)
                 } else null
@@ -897,11 +898,11 @@ fun FileBrowserScreen(
                             modifier = Modifier
                                 .size(42.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(badgeColor(entry)),
+                                .background(if (archiveBadge != null) Color(0xFFFF8A3D) else badgeColor(entry)),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                badgeText(entry),
+                                archiveBadge ?: badgeText(entry),
                                 color = Color.White,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold
@@ -1333,7 +1334,6 @@ private fun badgeText(entry: FileEntry): String {
         ext == "apk" -> "APK"
         ext in FileActions.textExtensions -> if (ext.length <= 4) ext.uppercase(Locale.US) else "TXT"
         ext in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg") -> "IMG"
-        ext in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz") -> "ZIP"
         ext in setOf("mp4", "mkv", "avi", "mov", "webm") -> "VID"
         ext in setOf("mp3", "wav", "flac", "ogg", "m4a", "aac") -> "音频"
         ext.isEmpty() -> "文件"
@@ -1347,7 +1347,6 @@ private fun badgeColor(entry: FileEntry): Color {
         "apk" -> Color(0xFF22A06B)
         in FileActions.textExtensions -> Color(0xFF3B82F6)
         "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg" -> Color(0xFFDB2777)
-        "zip", "rar", "7z", "tar", "gz", "bz2", "xz" -> Color(0xFFFF8A3D)
         "mp4", "mkv", "avi", "mov", "webm" -> Color(0xFF8B5CF6)
         "mp3", "wav", "flac", "ogg", "m4a", "aac" -> Color(0xFF0EA5A5)
         else -> Color(0xFF6B7280)

@@ -26,6 +26,10 @@ internal fun sameEntries(before: List<FileEntry>, after: List<FileEntry>): Boole
     return remaining.size == before.size && after.all { remaining.remove(it.docId) == it }
 }
 
+/** 文件徽标沿用分卷识别规则。无法凭名称判断的格式由文件页的内容探测补充。 */
+internal fun FileEntry.archiveBadge(): String? =
+    if (isDir) null else VolumeResolver.formatFromName(name).takeUnless { it == ArchiveFormat.UNKNOWN }?.label
+
 internal enum class BrowserSort(val label: String, val description: String) {
     NAME("名称 ↑", "名称升序"),
     TIME("时间 ↓", "最近修改优先"),
