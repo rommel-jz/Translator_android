@@ -63,10 +63,21 @@ if ($Matches[1] -cne $package -or $Matches[2] -cne $versionCode -or $Matches[3] 
 
 # 固定证书指纹见 keystore/README.md。签名不匹配时禁止覆盖发布包。
 $expectedCert = '7cd44dadd2826276233d0bf67fbd9bab3d3759bd38d629d625448fb2137e06fc'
-$signatures = & $apksigner verify --print-certs $apkPath
+$signatures = & $apksigner verify --print-certs-pem $apkPath
 if ($LASTEXITCODE -ne 0) { throw 'APK 签名验证失败' }
-$certs = @($signatures | Select-String -Pattern '^Signer #\d+ certificate SHA-256 digest: ([0-9a-f]{64})$')
-if ($certs.Count -ne 1 -or $certs[0].Matches[0].Groups[1].Value -ne $expectedCert) {
+# Build-Tools 34 和 37 的签名者标签不同，直接对 PEM 中的 DER 证书计算指纹。
+$certs = [regex]::Matches(($signatures -join "`n"), '(?m)^-----BEGIN CERTIFICATE-----\s+([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----$')
+if ($certs.Count -ne 1) {
+    throw "Build-Tools $($tools.Name) 应返回唯一签名证书，实际读取到 $($certs.Count) 个"
+}
+$der = [Convert]::FromBase64String($certs[0].Groups[1].Value)
+$sha256 = [Security.Cryptography.SHA256]::Create()
+try {
+    $actualCert = [BitConverter]::ToString($sha256.ComputeHash($der)).Replace('-', '')
+} finally {
+    $sha256.Dispose()
+}
+if ($actualCert -ne $expectedCert) {
     throw 'APK 签名证书不匹配，请按 keystore/README.md 配置原签名后重新编译'
 }
 Write-Host "已验证 APK 包名、版本和签名。$package v$versionName ($versionCode)"
