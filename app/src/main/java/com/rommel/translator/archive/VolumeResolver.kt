@@ -41,17 +41,17 @@ object VolumeResolver {
         PART_RAR.matchEntire(name)?.let { m ->
             val base = m.groupValues[1]
             val n = m.groupValues[2].toIntOrNull() ?: return@let
-            return Key("part:" + base.lowercase(), "$base.rar", n)
+            return Key("part:" + base.lowercase(), "$base.rar", n, m.groupValues[2].length)
         }
         OLD_RAR.matchEntire(name)?.let { m ->
             val base = m.groupValues[1]
             val n = m.groupValues[2].toIntOrNull() ?: return@let
-            return Key("rar:" + base.lowercase(), "$base.rar", 100 + n)
+            return Key("rar:" + base.lowercase(), "$base.rar", n + 1, m.groupValues[2].length)
         }
         SPLIT_Z.matchEntire(name)?.let { m ->
             val base = m.groupValues[1]
             val n = m.groupValues[2].toIntOrNull() ?: return@let
-            return Key("zip:" + base.lowercase(), "$base.zip", n)
+            return Key("zip:" + base.lowercase(), "$base.zip", n, m.groupValues[2].length)
         }
         NUM_EXT.matchEntire(name)?.let { m ->
             val base = m.groupValues[1]
@@ -67,7 +67,7 @@ object VolumeResolver {
         if (lower.endsWith(".zip")) {
             val base = name.dropLast(4)
             // .zip 是 .z01/.z02 分卷 zip 的最后一卷
-            return Key("zip:" + base.lowercase(), name, 99999)
+            return Key("zip:" + base.lowercase(), name, Int.MAX_VALUE)
         }
         return Key("single:" + lower, name, 0)
     }
@@ -98,19 +98,37 @@ object VolumeResolver {
     /** 在按卷号排好序的组内检查，避免缺卷或同一卷被拼接两次。无法仅凭文件名判断末卷是否缺失。 */
     private fun volumeIssue(keys: List<Key>, format: ArchiveFormat): String? {
         val first = keys.first()
-        val width = first.numberWidth
+        val kind = first.group.substringBefore(':')
         // 单个未知后缀（如 报告.2024）仍允许按内容识别。
         if (keys.size == 1 && format == ArchiveFormat.UNKNOWN) return null
-        var expected = if (first.order == 0) 0 else 1
+        val width = keys.firstOrNull { it.numberWidth > 0 }?.numberWidth ?: 0
+        fun label(n: Int): String {
+            fun digits(i: Int) = i.toString().padStart(width, '0')
+            return when (kind) {
+                "part" -> ".part${digits(n)}.rar"
+                "rar" -> if (n == 0) ".rar" else ".r${digits(n - 1)}"
+                "zip" -> if (n == Int.MAX_VALUE) ".zip" else ".z${digits(n)}"
+                else -> ".${digits(n)}"
+            }
+        }
+        var expected = when (kind) {
+            "rar" -> 0 // 主卷 .rar 占第 0 位，下一卷为 .r00
+            "zip" -> 1
+            else -> if (first.order == 0) 0 else 1
+        }
         for ((index, key) in keys.withIndex()) {
             if (index > 0 && key.order == keys[index - 1].order) {
-                val label = if (width > 0) "分卷 ." + key.order.toString().padStart(width, '0') else "文件"
-                return "${label}重复，请把不同副本分开放置"
+                val item = if (width > 0) "分卷 ${label(key.order)}" else "文件"
+                return "${item}重复，请把不同副本分开放置"
             }
-            if (width > 0 && key.order > expected) {
-                return "缺少分卷 .${expected.toString().padStart(width, '0')}，请将同组分卷放在一起"
+            if (kind == "zip" && key.order == Int.MAX_VALUE) continue
+            if (key.order != expected) {
+                return "缺少分卷 ${label(expected)}，请将同组分卷放在一起"
             }
             expected++
+        }
+        if (kind == "zip" && keys.last().order != Int.MAX_VALUE) {
+            return "缺少分卷 .zip，请将最后一卷放在一起"
         }
         return null
     }

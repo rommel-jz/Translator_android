@@ -1,15 +1,19 @@
 package com.rommel.translator.archive
 
+import org.apache.commons.compress.archivers.zip.Zip64Mode
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
 import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class ArchivePreviewTest {
 
@@ -47,6 +51,86 @@ class ArchivePreviewTest {
         assertEquals(2, preview.totalCount)
         assertEquals(1, preview.entries.size)
         assertTrue(preview.truncated)
+    }
+
+    @Test
+    fun `十万条 ZIP64 记录只保留前两百条并完整统计全包`() {
+        val file = folder.newFile("many.zip")
+        ZipOutputStream(file.outputStream().buffered()).use { zip ->
+            repeat(100_000) { index ->
+                zip.putNextEntry(ZipEntry("$index.txt").apply {
+                    method = ZipEntry.STORED
+                    size = 0L
+                    crc = 0L
+                })
+                zip.closeEntry()
+            }
+            zip.putNextEntry(ZipEntry("end.txt"))
+            zip.write("tail".toByteArray())
+            zip.closeEntry()
+        }
+        val result = ArchivePreviewer.list(file, ArchiveFormat.ZIP, file.name, null)
+        assertEquals(100_001, result.totalCount)
+        assertEquals(4L, result.totalSize)
+        assertEquals(200, result.entries.size)
+        assertEquals("199.txt", result.entries.last().name)
+        assertTrue(result.truncated)
+        ArchiveProbe(file, ArchiveFormat.ZIP, emptyList()).use { assertFalse(it.isEncrypted()) }
+    }
+
+    @Test
+    fun `仅读统计时跳过目录并从 ZIP64 扩展字段读取大小`() {
+        val file = folder.newFile("sizes.zip")
+        ZipArchiveOutputStream(file).use { zip ->
+            zip.setUseZip64(Zip64Mode.Always)
+            zip.putArchiveEntry(ZipArchiveEntry("docs/"))
+            zip.closeArchiveEntry()
+            zip.putArchiveEntry(ZipArchiveEntry("docs/说明.txt").apply { comment = "有注释" })
+            zip.write(ByteArray(37))
+            zip.closeArchiveEntry()
+        }
+        val result = ArchivePreviewer.list(file, ArchiveFormat.ZIP, file.name, null, limit = 0)
+        assertEquals(1, result.totalCount)
+        assertEquals(37L, result.totalSize)
+        assertTrue(result.entries.isEmpty())
+        assertTrue(result.truncated)
+    }
+
+    @Test
+    fun `从 ZIP 目录保留加密标记`() {
+        val file = File(folder.root, "encrypted.zip")
+        ArchiveFixtures.writeEncryptedZip(file, "test.txt", ByteArray(5), "sample")
+        val result = ArchivePreviewer.list(file, ArchiveFormat.ZIP, file.name, null)
+        assertEquals(5L, result.totalSize)
+        assertTrue(result.entries.single().encrypted)
+    }
+
+    @Test
+    fun `原生分卷 ZIP 仍使用完整卷组预览`() {
+        val dir = folder.newFolder("split")
+        val file = File(dir, "split.zip")
+        val payload = ByteArray(160_000)
+        ArchiveFixtures.writeSplitZip(file, mapOf("app.apk" to payload), 65_536)
+        val volumes = dir.listFiles()!!.sortedBy { it.name }
+        assertTrue(volumes.size > 1)
+        val result = ArchivePreviewer.list(file, ArchiveFormat.ZIP, file.name, null, volumes)
+        assertEquals("app.apk", result.entries.single().name)
+        assertEquals(payload.size.toLong(), result.totalSize)
+    }
+
+    @Test
+    fun `从 Unicode 路径扩展读取文件名并跳过编码猜测`() {
+        val file = folder.newFile("names.zip")
+        ZipArchiveOutputStream(file).use { zip ->
+            zip.setEncoding("GBK")
+            zip.setCreateUnicodeExtraFields(ZipArchiveOutputStream.UnicodeExtraFieldPolicy.ALWAYS)
+            zip.putArchiveEntry(ZipArchiveEntry("中文说明.txt"))
+            zip.write(byteArrayOf(1))
+            zip.closeArchiveEntry()
+        }
+        assertNull(ZipNameEncoding.detect(file))
+        val result = ArchivePreviewer.list(file, ArchiveFormat.ZIP, file.name, null)
+        assertEquals("中文说明.txt", result.entries.single().name)
     }
 
     @Test

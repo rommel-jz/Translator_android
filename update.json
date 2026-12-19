@@ -1,10 +1,10 @@
 {
-  "versionCode": 32,
-  "versionName": "0.21",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.21/Translator_android-v0.21-debug.apk",
+  "versionCode": 33,
+  "versionName": "0.21.1",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.21.1/Translator_android-v0.21.1-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.21/Translator_android-v0.21-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.21/Translator_android-v0.21-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.1/Translator_android-v0.21.1-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.1/Translator_android-v0.21.1-debug.apk"
   ],
-  "notes": "新增独立开关「解压成功后删除原压缩包」，默认关闭。文件全部写入并核对后立即删除原包和同组分卷，无需安装 APK。安装后清理改用 Android 安装会话确认结果，支持显示准备进度。"
+  "notes": "修复损坏 ZIP 误报成功、同名文件覆盖和进度停滞。安装后清理失败可在设置中重试。改进分卷缺失提示，减少合并时的磁盘占用，降低大目录预览的内存用量。"
 }

@@ -1,6 +1,5 @@
 package com.rommel.translator.archive
 
-import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZipFile
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
@@ -17,18 +16,15 @@ object ZipNameEncoding {
         .mapNotNull { name -> runCatching { Charset.forName(name) }.getOrNull() }
 
     /** 对 ZIP 文件检测：只检查没有 UTF-8 标志位、也没有 Unicode 扩展字段的条目 */
-    fun detect(file: File): Charset? {
+    fun detect(file: File): Charset? = ArchiveExtractor.findZipLayout(file)?.let { detect(file, it) }
+
+    internal fun detect(file: File, layout: ArchiveExtractor.ZipLayout): Charset? {
         val rawNames = ArrayList<ByteArray>()
+        var sampled = 0
         try {
-            CommonsZipFile(file).use { zf ->
-                for (entry in zf.entries) {
-                    if (entry.nameSource != org.apache.commons.compress.archivers.zip.ZipArchiveEntry.NameSource.NAME) {
-                        continue
-                    }
-                    val raw = entry.rawName ?: continue
-                    if (raw.isNotEmpty()) rawNames.add(raw)
-                    if (rawNames.size >= 30) break
-                }
+            ZipCentralDirectory.visit(file, layout) { entry ->
+                if (entry.needsCharset) rawNames.add(entry.rawName)
+                ++sampled < 30
             }
         } catch (_: Exception) {
             return null

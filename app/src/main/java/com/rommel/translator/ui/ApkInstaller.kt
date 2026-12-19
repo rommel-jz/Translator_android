@@ -24,12 +24,67 @@ import androidx.compose.ui.platform.LocalContext
 import com.rommel.translator.AppEvents
 import com.rommel.translator.AppForegroundState
 import com.rommel.translator.ExtractStatus
+import com.rommel.translator.archive.CleanupResult
 import com.rommel.translator.archive.InstallCleanup
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+@Composable
+internal fun RetryInstallCleanupButton() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pending by remember(context) { InstallCleanup.pendingRetries(context) }
+        .collectAsState(initial = emptyList())
+    val extraction by ExtractStatus.state.collectAsState()
+    var targets by remember { mutableStateOf(emptyList<String>()) }
+    var busy by remember { mutableStateOf(false) }
+    if (pending.isNotEmpty() || busy) {
+        TextButton(enabled = !busy && !extraction.running, onClick = { targets = pending }) {
+            Text(if (busy) "正在清理…" else "重试安装后清理（${pending.size} 批）")
+        }
+    }
+    if (targets.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { targets = emptyList() },
+            title = { Text("重试清理 ${targets.size} 批文件？") },
+            text = { Text("请先恢复原文件夹的读写权限。将按原清单重试删除安装后未清理的文件，可能包括原压缩包及分卷。已删除或已修改的文件会跳过。此操作无法撤销。") },
+            confirmButton = {
+                TextButton(enabled = !extraction.running, onClick = {
+                    val batches = targets
+                    targets = emptyList()
+                    busy = true
+                    scope.launch {
+                        try {
+                            val result = withContext(Dispatchers.IO) {
+                                var deleted = 0
+                                var kept = 0
+                                var pendingBatches = 0
+                                for (id in batches) {
+                                    val outcome = runCatching { InstallCleanup.retry(context, id) }.getOrNull()
+                                    if (outcome is CleanupResult.Done) {
+                                        deleted += outcome.deleted
+                                        kept += outcome.kept
+                                        if (outcome.retryState != null) pendingBatches++
+                                    } else pendingBatches++
+                                }
+                                "已清理 $deleted 个文件" +
+                                    (if (kept > 0) "，保留 $kept 个文件" else "") +
+                                    (if (pendingBatches > 0) "，有 $pendingBatches 批未完全清理" else "")
+                            }
+                            Toast.makeText(context, result, Toast.LENGTH_LONG).show()
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }) { Text("重试清理") }
+            },
+            dismissButton = { TextButton(onClick = { targets = emptyList() }) { Text("取消") } }
+        )
+    }
+}
 
 /** 文件页和应用更新共用。只授予安装器读取单个文档的权限，大包也无需在译盒里再复制一份。 */
 @Composable

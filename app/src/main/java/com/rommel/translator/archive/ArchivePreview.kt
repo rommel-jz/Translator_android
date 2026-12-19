@@ -7,7 +7,6 @@ import net.lingala.zip4j.ZipFile
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
-import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZipFile
 import java.io.BufferedInputStream
 import java.io.File
 
@@ -42,27 +41,39 @@ object ArchivePreviewer {
         volumeFiles: List<File> = emptyList(),
         limit: Int = 200
     ): ArchivePreview {
+        require(limit >= 0)
+        val result = Collector(limit)
+        if (format == ArchiveFormat.ZIP && volumeFiles.size > 1) {
+            // 原生 ZIP 分卷的末卷可从任意数据开始，不凭它的文件头推断格式。
+            listSplitZip(file, result)
+            return result.build()
+        }
         var tempFile: File? = null
         try {
             var source = file
-            var actualFormat = format
-            val sniffed = ArchivePreparer.sniffFormat(file)
-            if (sniffed == null && volumeFiles.isEmpty()) {
-                // 前置数据伪装包（视频+ZIP、SFX+7z/RAR 等）：切出真正的压缩包再预览
-                val normalized = ArchivePreparer.normalizeEmbedded(file)
-                if (normalized != null) {
+            var actualFormat = ArchivePreparer.sniffFormat(file)
+            if (actualFormat == null && volumeFiles.isEmpty()) {
+                // 带前缀的 ZIP 可直接按中央目录的绝对位置预览，无需复制整个压缩包。
+                val layout = ArchiveExtractor.findZipLayout(file)
+                if (layout != null) {
+                    listZip(file, layout, result)
+                    return result.build()
+                }
+                ArchivePreparer.normalizeEmbedded(file)?.let { normalized ->
                     source = normalized.file
                     actualFormat = normalized.format
                     tempFile = normalized.file
                 }
-            } else if (sniffed != null) {
-                actualFormat = sniffed
             }
-            val all: List<PreviewEntry> = when (actualFormat) {
-                ArchiveFormat.ZIP -> listZip(source)
-                ArchiveFormat.RAR -> listRar(source, volumeFiles)
+            when (actualFormat ?: format) {
+                ArchiveFormat.ZIP -> {
+                    val layout = ArchiveExtractor.findZipLayout(source)
+                    if (layout != null) listZip(source, layout, result)
+                    else listZipStream(source, result)
+                }
+                ArchiveFormat.RAR -> listRar(source, volumeFiles, result)
                 ArchiveFormat.SEVEN_Z -> try {
-                    list7z(source, password)
+                    list7z(source, password, result)
                 } catch (e: Exception) {
                     if ((e.message ?: "").contains("Bad 7z signature", ignoreCase = true)) {
                         throw IllegalStateException(
@@ -71,142 +82,97 @@ object ArchivePreviewer {
                     }
                     throw e
                 }
-                ArchiveFormat.TAR -> listTar(source)
+                ArchiveFormat.TAR -> listTar(source, result)
                 ArchiveFormat.GZIP, ArchiveFormat.BZIP2, ArchiveFormat.XZ ->
-                    listOf(PreviewEntry(VolumeResolver.baseName(displayName), -1L))
+                    result.add(-1L) { VolumeResolver.baseName(displayName) }
                 ArchiveFormat.UNKNOWN ->
                     throw IllegalStateException("无法识别的压缩格式（文件头不是常见压缩格式，可能已损坏或为特殊伪装包）")
             }
-            return buildResult(all, limit)
+            return result.build()
         } finally {
             tempFile?.delete()
         }
     }
 
-    private fun buildResult(entries: List<PreviewEntry>, limit: Int): ArchivePreview {
-        val files = entries.filter { !it.isDirectory }
-        val totalSize = files.sumOf { if (it.size > 0) it.size else 0L }
-        val hasUnknown = files.any { it.size < 0 }
-        return ArchivePreview(
-            entries = files.take(limit),
-            totalCount = files.size,
-            totalSize = totalSize,
-            truncated = files.size > limit,
-            hasUnknownSize = hasUnknown
-        )
+    /** 所有格式都只保留显示范围内的文件名，之后仅更新统计值。 */
+    private class Collector(private val limit: Int) {
+        private val entries = ArrayList<PreviewEntry>()
+        private var count = 0
+        private var totalSize = 0L
+        private var hasUnknownSize = false
+
+        inline fun add(size: Long, encrypted: Boolean = false, name: () -> String) {
+            count++
+            if (size < 0) hasUnknownSize = true else totalSize = Math.addExact(totalSize, size)
+            if (entries.size < limit) {
+                entries.add(PreviewEntry(name(), size.coerceAtLeast(-1), encrypted = encrypted))
+            }
+        }
+
+        fun build() = ArchivePreview(entries, count, totalSize, count > limit, hasUnknownSize)
     }
 
-    private fun listZip(file: File): List<PreviewEntry> {
-        // 直接调用时也要兼容“前置数据 + ZIP”（zip4j 只会按 EOCD 的原始偏移找中央目录）
-        val normalized = ArchiveExtractor.normalizeZipWithPrefix(file)
-        val source = normalized ?: file
-        try {
-            val charset = ZipNameEncoding.detect(source)
-            val errors = ArrayList<Exception>()
-
-            // 1. zip4j 中央目录（信息最全）
-            try {
-                val zf = ZipFile(source)
-                if (charset != null) zf.setCharset(charset)
-                val headers = zf.fileHeaders
-                return headers.map { h ->
-                    PreviewEntry(
-                        name = h.fileName,
-                        size = h.uncompressedSize,
-                        isDirectory = h.isDirectory,
-                        encrypted = runCatching { h.isEncrypted }.getOrDefault(false)
-                    )
-                }
-            } catch (e: Exception) {
-                errors.add(e)
-            }
-
-            // 2. Commons Compress 随机读取中央目录（兼容 zip64 / 偏移异常）
-            try {
-                CommonsZipFile(source, charset?.name() ?: "UTF-8").use { zf ->
-                    return zf.entries.asSequence().map { e ->
-                        PreviewEntry(
-                            name = e.name,
-                            size = if (e.size >= 0) e.size else -1L,
-                            isDirectory = e.isDirectory
-                        )
-                    }.toList()
-                }
-            } catch (e: Exception) {
-                errors.add(e)
-            }
-
-            // 3. 流式读取本地文件头（中央目录损坏时兜底）
-            try {
-                val out = ArrayList<PreviewEntry>()
-                val stream = BufferedInputStream(source.inputStream())
-                ZipArchiveInputStream(stream, charset?.name() ?: "UTF-8").use { zis ->
-                    while (true) {
-                        val e = zis.nextZipEntry ?: break
-                        out.add(
-                            PreviewEntry(
-                                name = e.name,
-                                size = if (e.size >= 0) e.size else -1L,
-                                isDirectory = e.isDirectory
-                            )
-                        )
-                    }
-                }
-                if (out.isNotEmpty() || errors.isEmpty()) return out
-            } catch (e: Exception) {
-                errors.add(e)
-            }
-
-            throw IllegalStateException(
-                errors.lastOrNull()?.message ?: errors.lastOrNull()?.javaClass?.simpleName
-                    ?: "无法读取 ZIP 目录"
-            )
-        } finally {
-            if (normalized != null && normalized != file) normalized.delete()
+    private fun listZip(file: File, layout: ArchiveExtractor.ZipLayout, result: Collector) {
+        val charset = ZipNameEncoding.detect(file, layout)
+        ZipCentralDirectory.visit(file, layout) { entry ->
+            if (!entry.isDirectory) result.add(entry.size, entry.encrypted) { entry.name(charset) }
+            true
         }
     }
 
-    private fun listRar(file: File, volumeFiles: List<File>): List<PreviewEntry> {
+    /** .z01 + .zip 等原生分卷的中央目录可能跨盘，需要 zip4j 处理。 */
+    private fun listSplitZip(file: File, result: Collector) {
+        ZipFile(file).use { zip ->
+            for (entry in zip.fileHeaders) {
+                if (!entry.isDirectory) result.add(entry.uncompressedSize, entry.isEncrypted) { entry.fileName }
+            }
+        }
+    }
+
+    /** 没有可用中央目录时，仅用于预览本地文件头。 */
+    private fun listZipStream(file: File, result: Collector) {
+        ZipArchiveInputStream(file.inputStream().buffered()).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                if (!entry.isDirectory) {
+                    result.add(entry.size, entry.generalPurposeBit.usesEncryption()) { entry.name }
+                }
+            }
+        }
+    }
+
+    private fun listRar(file: File, volumeFiles: List<File>, result: Collector) {
         val archive = if (volumeFiles.size > 1) {
             Archive(OrderedVolumeManager(volumeFiles), ArchiveOptions.builder().build())
         } else {
             Archive(file)
         }
         archive.use { rar ->
-            return rar.fileHeaders.map { h ->
-                PreviewEntry(
-                    name = h.fileName,
-                    size = if (h.isUnpSizeUnknown) -1L else h.fullUnpackSize,
-                    isDirectory = h.isDirectory,
-                    encrypted = h.isEncrypted
-                )
+            for (entry in rar.fileHeaders) {
+                if (entry.isDirectory) continue
+                val size = if (entry.isUnpSizeUnknown) -1L else entry.fullUnpackSize
+                result.add(size, entry.isEncrypted) { entry.fileName }
             }
         }
     }
 
-    private fun list7z(file: File, password: String?): List<PreviewEntry> {
+    private fun list7z(file: File, password: String?, result: Collector) {
         val builder = SevenZFile.builder().setMaxMemoryLimitKb(decoderMemoryLimitKiB).setFile(file)
         if (!password.isNullOrEmpty()) builder.setPassword(password.toCharArray())
         builder.get().use { sz ->
-            return sz.entries.map { e ->
-                PreviewEntry(
-                    name = e.name,
-                    size = if (e.size >= 0) e.size else -1L,
-                    isDirectory = e.isDirectory
-                )
+            for (entry in sz.entries) {
+                if (!entry.isDirectory) result.add(entry.size) { entry.name }
             }
         }
     }
 
-    private fun listTar(file: File): List<PreviewEntry> {
-        val out = ArrayList<PreviewEntry>()
+    private fun listTar(file: File, result: Collector) {
         TarArchiveInputStream(BufferedInputStream(file.inputStream())).use { tar ->
             while (true) {
-                val e = tar.nextEntry ?: break
-                out.add(PreviewEntry(e.name, if (e.size >= 0) e.size else -1L, e.isDirectory))
+                val entry = tar.nextEntry ?: break
+                if (!entry.isDirectory) result.add(entry.size) { entry.name }
             }
         }
-        return out
     }
 }
 

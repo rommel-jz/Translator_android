@@ -110,5 +110,98 @@ class InstallCleanupTest {
         val result = finish() as CleanupResult.Done
         assertEquals(listOf(apk.uri), deleted)
         assertEquals(3, result.kept)
+        assertEquals(null, result.retryState)
+    }
+
+    private fun attempt(
+        retryState: String? = null,
+        denied: Set<String> = emptySet(),
+        confirmed: Boolean = true,
+        installed: Set<String> = if (retryState == null) emptySet() else setOf(apk.uri)
+    ) = plan.afterInstall(
+        apk.uri, true, confirmed, installed, current::get,
+        forEachOutput = { visit -> listOf(apk, note).forEach(visit) },
+        deleteFile = { path ->
+            if (path in denied) false else {
+                deleted.add(path)
+                current.remove(path) != null
+            }
+        },
+        deleteIfEmpty = { dir -> current.keys.none { it.startsWith("$dir/") } },
+        retryState = retryState
+    )
+
+    @Test
+    fun `部分删除后重试只处理尚未删除的条目和剩余分卷`() {
+        val first = attempt(denied = setOf(note.uri, parts.last().uri)) as CleanupResult.Done
+        assertEquals(2, first.deleted)
+        val state = requireNotNull(first.retryState)
+        // 用户放回完全相同的副本，连修改时间都未变，已删除的记录仍不能再次使用。
+        current[apk.uri] = apk
+        current[parts.first().uri] = parts.first()
+        deleted.clear()
+        val retry = attempt(state) as CleanupResult.Done
+        assertEquals(listOf(note.uri, parts.last().uri), deleted)
+        assertEquals(2, retry.deleted)
+        assertEquals(0, retry.kept)
+        assertEquals(null, retry.retryState)
+    }
+
+    @Test
+    fun `无权限时保留重试信息 缺少回执不能重试`() {
+        val first = attempt(denied = current.keys.toSet()) as CleanupResult.Done
+        val state = requireNotNull(first.retryState)
+        assertEquals(0, first.deleted)
+        assertEquals(CleanupResult.Keep, attempt(state, confirmed = false))
+        assertEquals(CleanupResult.Keep, attempt(state, installed = emptySet()))
+        assertTrue(deleted.isEmpty())
+        val retry = attempt(state) as CleanupResult.Done
+        assertEquals(4, retry.deleted)
+        assertEquals(null, retry.retryState)
+    }
+
+    @Test
+    fun `安装后失去读取权限 重新授权仍需先核对全部安装包`() {
+        current.remove(apk.uri)
+        assertEquals(CleanupResult.Unavailable, attempt())
+        assertTrue(deleted.isEmpty())
+        current[apk.uri] = apk.copy(modified = apk.modified + 1)
+        assertEquals(CleanupResult.Keep, attempt(retryState = ""))
+        assertTrue(deleted.isEmpty())
+    }
+
+    @Test
+    fun `仅空目录删除失败时重试不会再清理文件或已删除目录`() {
+        fun clean(retryState: String?) = plan.afterInstall(
+            apk.uri, true, true, setOf(apk.uri), current::get,
+            forEachOutput = { visit -> listOf(apk, note).forEach(visit) },
+            deleteFile = { deleted.add(it) },
+            deleteIfEmpty = { dir ->
+                directories.add(dir)
+                if (dir == "out" && retryState == null) null else true
+            },
+            retryState = retryState
+        ) as CleanupResult.Done
+        val first = clean(null)
+        assertEquals(4, first.deleted)
+        directories.clear()
+        deleted.clear()
+        val last = clean(requireNotNull(first.retryState))
+        assertEquals(listOf("out"), directories)
+        assertTrue(deleted.isEmpty())
+        assertTrue(last.rootRemoved)
+        assertEquals(null, last.retryState)
+    }
+
+    @Test
+    fun `重试跳过有改动的文件 再次失败仍可重试`() {
+        val first = attempt(denied = setOf(apk.uri, note.uri)) as CleanupResult.Done
+        current[note.uri] = note.copy(modified = 5678)
+        val second = attempt(requireNotNull(first.retryState), setOf(apk.uri)) as CleanupResult.Done
+        current[note.uri] = note
+        deleted.clear()
+        val last = attempt(requireNotNull(second.retryState)) as CleanupResult.Done
+        assertEquals(listOf(apk.uri), deleted)
+        assertEquals(null, last.retryState)
     }
 }

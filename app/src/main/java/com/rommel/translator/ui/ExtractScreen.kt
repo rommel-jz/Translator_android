@@ -72,6 +72,7 @@ import com.rommel.translator.IncomingBatch
 import com.rommel.translator.IncomingFileBus
 import com.rommel.translator.UiCommand
 import com.rommel.translator.UiCommandBus
+import com.rommel.translator.archive.SafOutput
 import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ArchivePreview
 import com.rommel.translator.archive.ArchivePreviewLoader
@@ -299,18 +300,7 @@ fun ExtractScreen() {
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    val tree = DocumentFile.fromTreeUri(context, Uri.parse(targetTree))
-                        ?: throw IllegalStateException("无法访问保存位置")
-                    batch.files.forEach { f ->
-                        val existing = tree.findFile(f.name)?.takeIf { it.isFile }
-                        val doc = existing ?: tree.createFile("application/octet-stream", f.name)
-                            ?: throw IllegalStateException("无法创建文件：${f.name}")
-                        context.contentResolver.openInputStream(f.uri)?.use { ins ->
-                            context.contentResolver.openOutputStream(doc.uri, "wt")?.use { out ->
-                                ins.copyTo(out)
-                            } ?: throw IllegalStateException("无法写入文件：${f.name}")
-                        } ?: throw IllegalStateException("无法读取文件：${f.name}")
-                    }
+                    SafOutput.saveIncoming(context, Uri.parse(targetTree), batch.files)
                 }
             }
             savingIncoming = false
@@ -796,6 +786,7 @@ fun ExtractScreen() {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (cleanupEnabled) RetryInstallCleanupButton()
                     }
                 }
                 if (confirmDeleteSources) {

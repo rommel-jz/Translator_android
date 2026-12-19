@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.util.zip.CRC32
@@ -62,127 +63,99 @@ object ArchivePreparer {
         require(openers.isNotEmpty()) { "没有可读取的压缩包文件" }
         workDir.mkdirs()
 
+        require(sizes.size == openers.size)
+        val buf = ByteArray(BUF)
         var totalBytes = sizes.sum().coerceAtLeast(1L)
         var copied = 0L
         var lastPercent = -1
-        val partFiles = ArrayList<File>()
-        try {
-            val buf = ByteArray(BUF)
-            openers.forEachIndexed { index, open ->
-                val part = File(workDir, "vol_$index.tmp")
-                open().use { ins ->
-                    // 可定位的单文件直接跳到压缩包，避免先缓存整个视频再复制一份。
-                    val match = if (openers.size == 1 && ins is FileInputStream && VolumeResolver.isMediaName(archiveName)) {
-                        runCatching {
-                            val channel = ins.channel
-                            if (channel.position() != 0L || (sizes[0] > 0 && sizes[0] != channel.size())) null
-                            else MediaArchiveDetector.detect(channel)?.also { channel.position(it.start) }
-                        }.getOrNull()
-                    } else null
-                    if (match != null) totalBytes = match.endExclusive - match.start
-                    part.outputStream().buffered(BUF).use { out ->
-                        while (true) {
-                            val want = if (match == null) buf.size else minOf(buf.size.toLong(), totalBytes - copied).toInt()
-                            if (want == 0) break
-                            val n = ins.read(buf, 0, want)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            copied += n
-                            val p = (copied * 100 / totalBytes).toInt().coerceIn(0, 100)
-                            if (p != lastPercent) {
-                                lastPercent = p
-                                onProgress(p)
-                            }
+        val parts = ArrayList<File>()
+
+        fun copyPart(index: Int, target: File, append: Boolean = false) {
+            if (!append) parts.add(target)
+            val before = copied
+            openers[index]().use { ins ->
+                // 可定位的单文件直接跳到压缩包，避免先缓存整个视频再复制一份。
+                val match = if (openers.size == 1 && ins is FileInputStream && VolumeResolver.isMediaName(archiveName)) {
+                    runCatching {
+                        val channel = ins.channel
+                        if (channel.position() != 0L || (sizes[0] > 0 && sizes[0] != channel.size())) null
+                        else MediaArchiveDetector.detect(channel)?.also { channel.position(it.start) }
+                    }.getOrNull()
+                } else null
+                if (match != null) totalBytes = match.endExclusive - match.start
+                FileOutputStream(target, append).use { out ->
+                    while (true) {
+                        val want = if (match == null) buf.size else minOf(buf.size.toLong(), totalBytes - copied).toInt()
+                        if (want == 0) break
+                        val n = ins.read(buf, 0, want)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        copied += n
+                        val p = (copied * 100 / totalBytes).toInt().coerceIn(0, 100)
+                        if (p != lastPercent) {
+                            lastPercent = p
+                            onProgress(p)
                         }
                     }
-                    if (match != null && copied != totalBytes) throw IllegalStateException("压缩包读取不完整")
                 }
-                partFiles.add(part)
+                val expected = if (match != null) totalBytes else sizes[index]
+                if (expected > 0 && copied - before != expected) {
+                    throw IllegalStateException("第 ${index + 1} 卷读取不完整，请检查源文件")
+                }
             }
-        } catch (e: Exception) {
-            partFiles.forEach { it.delete() }
-            throw e
         }
 
-        if (partFiles.size == 1) {
-            val single = partFiles[0]
-            val sniffed = sniffFormat(single)
-            if (sniffed != null) return Prepared(single, sniffed)
-            // 文件头不是标准压缩包：尝试识别前置数据伪装包（SFX / 视频+压缩包等）
-            normalizeEmbedded(single)?.let { normalized ->
-                single.delete()
+        try {
+            val first = File(workDir, "archive.tmp")
+            copyPart(0, first)
+            val firstFormat = sniffFormat(first) ?: fallbackFormat
+            val zip = firstFormat == ArchiveFormat.ZIP && archiveName.endsWith(".zip", true)
+            // 原生 ZIP 分卷通常有跨盘标记。数字切片则直接顺序追加，避免先缓存每卷再合并。
+            val nativeZip = openers.size > 1 && zip && first.length() >= 4 &&
+                RandomAccessFile(first, "r").use { it.readInt() == 0x504b0708 }
+            val separate = nativeZip || firstFormat == ArchiveFormat.RAR
+            for (i in 1 until openers.size) {
+                if (separate) copyPart(i, File(workDir, "vol_$i.tmp"))
+                else copyPart(i, first, append = true)
+            }
+            if (zip) {
+                val disks = zipDiskCount(parts.last())
+                if (nativeZip || disks > 1) {
+                    check(disks == openers.size) {
+                        if (disks == 0) "分卷 ZIP 缺少有效的 .zip 尾卷"
+                        else "分卷 ZIP 需要 $disks 卷，当前只有 ${openers.size} 卷"
+                    }
+                    // 少数工具省略首卷跨盘标记，仅在尾卷确认为多盘时才重读为独立文件。
+                    if (!nativeZip) {
+                        check(first.delete()) { "无法整理 ZIP 分卷" }
+                        parts.clear()
+                        copied = 0L
+                        for (i in openers.indices) copyPart(i, File(workDir, "vol_$i.tmp"))
+                    }
+                    val base = File(archiveName.dropLast(4)).name.ifBlank { "archive" }
+                    for (i in parts.indices) {
+                        val ext = if (i == parts.lastIndex) "zip" else "z" + (i + 1).toString().padStart(2, '0')
+                        val target = File(workDir, "$base.$ext")
+                        check(parts[i].renameTo(target)) { "无法整理分卷文件：${parts[i].name}" }
+                        parts[i] = target
+                    }
+                    return Prepared(parts.last(), ArchiveFormat.ZIP, parts)
+                }
+            }
+            if (parts.size > 1) {
+                // OrderedVolumeManager 按清单读取，保留 RAR 的物理卷边界。
+                return Prepared(first, ArchiveFormat.RAR, parts)
+            }
+            sniffFormat(first)?.let { return Prepared(first, it) }
+            normalizeEmbedded(first)?.let { normalized ->
+                first.delete()
                 return normalized
             }
-            return Prepared(single, fallbackFormat)
-        }
-
-        val firstFormat = sniffFormat(partFiles[0]) ?: fallbackFormat
-
-        // ZIP 分卷（.z01/.z02/.../.zip）：按 zip4j 约定命名，由 zip4j 分卷读取。
-        // 仅当最后一卷的 EOCD 标明这是多卷 ZIP 时才走此分支，避免误判 .zip.001 这类字节切片。
-        if (firstFormat == ArchiveFormat.ZIP &&
-            archiveName.lowercase().endsWith(".zip") &&
-            partFiles.size in 2..99 &&
-            isSplitZipLastVolume(partFiles.last())
-        ) {
-            val base = File(archiveName.dropLast(4)).name
-                .replace(Regex("""[\\/:*?"<>|]"""), "_")
-                .ifBlank { "archive" }
-            val renamed = ArrayList<File>()
-            val n = partFiles.size
-            for (i in 0 until n) {
-                val target = if (i == n - 1) {
-                    File(workDir, "$base.zip")
-                } else {
-                    File(workDir, "$base.z" + (i + 1).toString().padStart(2, '0'))
-                }
-                if (target.exists()) target.delete()
-                if (!partFiles[i].renameTo(target)) {
-                    throw IllegalStateException("无法整理分卷文件：${partFiles[i].name}")
-                }
-                renamed.add(target)
-            }
-            onProgress(100)
-            return Prepared(file = renamed.last(), format = ArchiveFormat.ZIP, volumeFiles = renamed)
-        }
-
-        // RAR 分卷：保留独立文件，交给 junrar 的分卷读取
-        if (firstFormat == ArchiveFormat.RAR) {
-            val renamed = ArrayList<File>()
-            partFiles.forEachIndexed { i, part ->
-                val target = File(workDir, "vol_${i + 1}.rar")
-                if (target.exists()) target.delete()
-                if (!part.renameTo(target)) {
-                    throw IllegalStateException("无法整理分卷文件：${part.name}")
-                }
-                renamed.add(target)
-            }
-            onProgress(100)
-            return Prepared(file = renamed.first(), format = ArchiveFormat.RAR, volumeFiles = renamed)
-        }
-
-        // 其他分卷（7z.001 等）按顺序拼接为单个文件
-        val tempFile = File(workDir, "archive.tmp")
-        if (tempFile.exists()) tempFile.delete()
-        try {
-            tempFile.outputStream().buffered(BUF).use { out ->
-                partFiles.forEach { part ->
-                    part.inputStream().use { it.copyTo(out) }
-                }
-            }
+            return Prepared(first, fallbackFormat)
         } catch (e: Exception) {
-            tempFile.delete()
+            parts.forEach { it.delete() }
             throw e
-        } finally {
-            partFiles.forEach { it.delete() }
         }
-        val sniffedMerged = sniffFormat(tempFile)
-        if (sniffedMerged != null) return Prepared(tempFile, sniffedMerged)
-        normalizeEmbedded(tempFile)?.let { normalized ->
-            tempFile.delete()
-            return normalized
-        }
-        return Prepared(tempFile, fallbackFormat)
     }
 
     /** 文件中检测到的内嵌压缩包（前置数据 / 自解压伪装包） */
@@ -392,29 +365,22 @@ object ArchivePreparer {
         0L
     }
 
-    /** 读取 ZIP 末尾 EOCD，判断是否为多卷 ZIP（numberOfThisDisk > 0） */
-    private fun isSplitZipLastVolume(file: File): Boolean {
+    /** 末卷标号从 0 开始。只有结束记录与注释长度相符时才使用卷数。 */
+    private fun zipDiskCount(file: File): Int {
         val length = file.length()
-        if (length < 22) return false
-        val tailLen = minOf(length, 65557L).toInt()
-        val tail = ByteArray(tailLen)
-        try {
-            java.io.RandomAccessFile(file, "r").use { raf ->
-                raf.seek(length - tailLen)
-                raf.readFully(tail)
-            }
-        } catch (_: Exception) {
-            return false
+        if (length < 22) return 0
+        val tail = ByteArray(minOf(length, 65557L).toInt())
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(length - tail.size)
+            raf.readFully(tail)
         }
-        for (i in tailLen - 22 downTo 0) {
-            if (tail[i] == 0x50.toByte() && tail[i + 1] == 0x4B.toByte() &&
-                tail[i + 2] == 0x05.toByte() && tail[i + 3] == 0x06.toByte()
-            ) {
-                val disk = (tail[i + 4].toInt() and 0xFF) or ((tail[i + 5].toInt() and 0xFF) shl 8)
-                return disk > 0
+        fun u16(i: Int) = (tail[i].toInt() and 255) or ((tail[i + 1].toInt() and 255) shl 8)
+        for (i in tail.size - 22 downTo 0) {
+            if (u16(i) == 0x4b50 && u16(i + 2) == 0x0605 && i + 22 + u16(i + 20) == tail.size) {
+                return u16(i + 4) + 1
             }
         }
-        return false
+        return 0
     }
 
     /** 根据文件头识别压缩格式；无法识别返回 null */

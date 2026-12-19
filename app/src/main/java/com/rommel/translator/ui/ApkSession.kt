@@ -116,10 +116,15 @@ internal object ApkSession {
                 notice.value = when (outcome) {
                     null -> Notice("自动清理中断，请检查剩余文件")
                     CleanupResult.Keep -> Notice("安装成功，但无法核对清单或文件已变化，已保留文件")
+                    CleanupResult.Unavailable -> Notice("暂时无法读取安装包，请恢复文件夹权限后到设置中重试清理")
                     is CleanupResult.Wait -> Notice("还有 ${outcome.remaining} 个 APK 待安装，暂不清理")
                     is CleanupResult.Done -> Notice(
-                        if (outcome.kept == 0) "安装成功，已清理 ${outcome.deleted} 个文件"
-                        else "已清理 ${outcome.deleted} 个文件，另有 ${outcome.kept} 个文件保留或无法删除",
+                        when {
+                            outcome.retryState != null && outcome.kept == 0 -> "文件已清理，剩余空目录可到设置中重试清理"
+                            outcome.retryState != null -> "已清理 ${outcome.deleted} 个，保留 ${outcome.kept} 个，可到设置中重试清理"
+                            outcome.kept > 0 -> "已清理 ${outcome.deleted} 个文件，另有 ${outcome.kept} 个文件保留"
+                            else -> "安装成功，已清理 ${outcome.deleted} 个文件"
+                        },
                         refresh = true
                     )
                 }

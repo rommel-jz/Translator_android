@@ -45,6 +45,7 @@ import com.rommel.translator.archive.InstallCleanup
 import com.rommel.translator.archive.PasswordCracker
 import com.rommel.translator.archive.SafOutput
 import com.rommel.translator.archive.SourceCleanup
+import com.rommel.translator.archive.extractionProgress
 import com.rommel.translator.archive.isDecoderMemoryLimit
 import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
@@ -280,10 +281,10 @@ class ExtractService : Service() {
             ExtractStatus.update { it.copy(percent = extractBase, stage = "解压中", currentFile = "") }
             updateNotification("解压中", extractBase)
             updateOverlay("解压中", extractBase, req.archiveName)
-            ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, effectivePassword, outDir, prepared.volumeFiles) { p, file ->
+            val complete = ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, effectivePassword, outDir, prepared.volumeFiles) { p, file ->
                 ensureActive()
                 waitIfPaused()
-                val mapped = extractBase + (p * ((80 - extractBase) / 100))
+                val mapped = extractionProgress(extractBase, p)
                 ExtractStatus.update { it.copy(percent = mapped, stage = "解压中", currentFile = file) }
                 updateNotification("解压中", mapped, file)
                 updateOverlay("解压中", mapped, file)
@@ -293,14 +294,18 @@ class ExtractService : Service() {
             if (outDir.walkTopDown().none { it.isFile }) {
                 throw IllegalStateException("压缩包内没有可解压的文件，可能已损坏、不完整或格式特殊")
             }
+            // 解码器已关闭，先释放本次准备阶段的私有副本，为写入目标目录腾出空间。
+            prepared.volumeFiles.ifEmpty { listOf(prepared.file) }
+                .filter { it.parentFile == workDir }.forEach { it.delete() }
 
             ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "") }
             updateOverlay("写入输出目录", 80)
-            val trackForInstall = cleanupEnabled && InstallCleanup.enabled(this@ExtractService) &&
+            val trackForInstall = complete && cleanupEnabled && InstallCleanup.enabled(this@ExtractService) &&
                 outDir.walkTopDown().any { it.isFile && it.extension.equals("apk", ignoreCase = true) }
-            val deleteAfterExtract = deleteRequested && SourceCleanup.enabled(this@ExtractService)
+            val deleteAfterExtract = complete && deleteRequested && SourceCleanup.enabled(this@ExtractService)
             val recorder = if (trackForInstall) InstallCleanup.Recorder(this@ExtractService, workDir) else null
-            var stage = "解压完成"
+            var stage = if (complete) "解压完成" else "未能确认全部内容完整，已保留原包并跳过自动清理"
+            var lastWritePercent = -1
             var outputVerified = true
             val published = recorder.use { log ->
                 val checkWritten: ((Uri, Long) -> Unit)? = if (deleteAfterExtract || log != null) {
@@ -316,7 +321,9 @@ class ExtractService : Service() {
                 ) { p ->
                     ensureActive()
                     waitIfPaused()
-                    val mapped = 80 + (p * 20 / 100)
+                    val mapped = 80 + (p * 19 / 100)
+                    if (mapped == lastWritePercent) return@publishToTree
+                    lastWritePercent = mapped
                     ExtractStatus.update { it.copy(percent = mapped, stage = "写入输出目录", currentFile = "") }
                     updateNotification("写入输出目录", mapped)
                     updateOverlay("写入输出目录", mapped)

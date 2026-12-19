@@ -9,6 +9,30 @@ import org.junit.Test
 class VolumeResolverTest {
 
     @Test
+    fun `分卷 RAR 和 ZIP 缺首卷 中间卷或 ZIP 尾卷时指出文件名`() {
+        fun missing(expected: String, vararg names: String) {
+            val issue = VolumeResolver.groupNames(names.toList()).single().volumeIssue
+            assertTrue("$names -> $issue", issue.orEmpty().contains(expected))
+        }
+        missing(".part02.rar", "AZ.part01.rar", "AZ.part03.rar")
+        missing(".part1.rar", "AZ.part2.rar删")
+        missing(".rar", "AZ.r00", "AZ.r01")
+        missing(".r00", "AZ.rar", "AZ.r01")
+        missing(".r01", "AZ.rar", "AZ.r00", "AZ.r02")
+        missing(".z01", "AZ.z02", "AZ.zip")
+        missing(".z02", "AZ.z01", "AZ.z03", "AZ.zip")
+        missing(".zip", "AZ.z01", "AZ.z02")
+    }
+
+    @Test
+    fun `普通压缩包和完整分卷允许解压`() {
+        for (names in listOf(
+            listOf("AZ.zip"), listOf("AZ.rar"), listOf("AZ.Z01删", "AZ.ZIP"),
+            listOf("AZ.part01.rar", "AZ.part02.rar"), listOf("AZ.rar", "AZ.r00", "AZ.r01")
+        )) assertNull(names.toString(), VolumeResolver.groupNames(names).single().volumeIssue)
+    }
+
+    @Test
     fun `part 分卷按数字顺序归为一组`() {
         val groups = VolumeResolver.groupNames(
             listOf("game.part2.rar", "game.part10.rar", "game.part1.rar")

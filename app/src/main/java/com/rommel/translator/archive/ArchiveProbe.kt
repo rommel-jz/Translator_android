@@ -29,16 +29,29 @@ internal class ArchiveProbe(
         var encrypted = false
         if (format == ArchiveFormat.ZIP) {
             try {
-                val zf = ZipFile(archive)
-                zipFile = zf
-                val files = zf.fileHeaders.filter { !it.isDirectory }
-                encrypted = files.any { it.isEncrypted }
-                zipHeader = files.firstOrNull { it.isEncrypted } ?: files.firstOrNull()
+                // 普通 ZIP 逐条检查目录，避免正式解压前就把数万个文件头载入内存。
+                if (volumeFiles.size > 1 || needsZipReader()) {
+                    val zf = ZipFile(archive)
+                    zipFile = zf
+                    val files = zf.fileHeaders.filter { !it.isDirectory }
+                    encrypted = files.any { it.isEncrypted }
+                    zipHeader = files.firstOrNull { it.isEncrypted } ?: files.firstOrNull()
+                }
             } catch (_: Exception) {
                 // 压缩包损坏时无法探测，按未加密处理，交给正式解压报错
             }
         }
         zipEncrypted = encrypted
+    }
+
+    private fun needsZipReader(): Boolean {
+        val layout = ArchiveExtractor.findZipLayout(archive) ?: return false
+        var encrypted = false
+        ZipCentralDirectory.visit(archive, layout) { entry ->
+            encrypted = !entry.isDirectory && entry.encrypted
+            !encrypted
+        }
+        return encrypted
     }
 
     /** 压缩包是否加密；探测失败时按未加密处理，避免无意义地尝试全部密码 */

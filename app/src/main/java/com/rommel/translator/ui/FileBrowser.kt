@@ -66,6 +66,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rommel.translator.ExtractStatus
+import com.rommel.translator.archive.availableName
 import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
@@ -165,7 +166,7 @@ object SafOperations {
         val coroutineContext = currentCoroutineContext()
         coroutineContext.ensureActive()
         val resolver = context.contentResolver
-        val name = uniqueName(existing, source.name, source.isDir)
+        val name = availableName(existing, source.name, source.isDir)
         val srcUri = SafBrowser.docUri(treeUri, source.docId)
         val destParentUri = SafBrowser.docUri(treeUri, destParentDocId)
         if (source.isDir) {
@@ -208,19 +209,6 @@ object SafOperations {
         }
     }
 
-    private fun uniqueName(existing: Set<String>, name: String, isDir: Boolean): String {
-        if (name !in existing) return name
-        val dot = name.lastIndexOf('.')
-        val hasExt = !isDir && dot > 0
-        val base = if (hasExt) name.substring(0, dot) else name
-        val ext = if (hasExt) name.substring(dot) else ""
-        var i = 1
-        while (true) {
-            val candidate = "$base ($i)$ext"
-            if (candidate !in existing) return candidate
-            i++
-        }
-    }
 }
 
 /** 打开文件的动作：文本在应用内查看，APK 调起安装器，其他交给系统应用 */
