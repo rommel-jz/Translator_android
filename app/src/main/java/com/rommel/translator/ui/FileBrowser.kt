@@ -67,7 +67,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rommel.translator.ExtractStatus
@@ -378,8 +377,6 @@ fun FileBrowserScreen(
     var showNewFolder by remember { mutableStateOf(false) }
     var busyText by remember { mutableStateOf<String?>(null) }
     val extractState by ExtractStatus.state.collectAsState()
-    var lastExtractTarget by remember { mutableStateOf<ExtractRequest?>(null) }
-    var passwordPromptTarget by remember { mutableStateOf<ExtractRequest?>(null) }
     var hideSummary by remember(extractState.batchSummary) { mutableStateOf(false) }
 
     var operation by remember { mutableStateOf<Job?>(null) }
@@ -470,7 +467,6 @@ fun FileBrowserScreen(
             ExtractStatus.state.value.error?.let { message = it }
             return
         }
-        lastExtractTarget = single?.copy(password = null)
         selection = null
         searching = false
         // 清空搜索后会得到一份新的列表状态，搜索前的列表无需再滚动。
@@ -509,6 +505,7 @@ fun FileBrowserScreen(
                         archiveName = target.name,
                         format = target.format,
                         volumeUris = target.parts.map { SafBrowser.docUri(treeUri, it.docId) },
+                        manualVolumeKey = VolumeResolver.retryVolumeKey(target.parts.first().name),
                         password = PasswordVault.passwordFor(context, target.name),
                         outputTreeUri = treeUri,
                         outputFolderName = VolumeResolver.baseName(target.name) + "_extracted",
@@ -810,6 +807,9 @@ fun FileBrowserScreen(
                                     trackColor = MaterialTheme.colorScheme.primaryContainer
                                 )
                             }
+                            if (st.running && !st.paused && st.transferText.isNotBlank()) {
+                                Text(st.transferText, style = MaterialTheme.typography.bodySmall)
+                            }
                             if (st.running && st.currentFile.isNotEmpty()) {
                                 Text(
                                     st.currentFile,
@@ -824,17 +824,8 @@ fun FileBrowserScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer
                                 )
-                                if (err.contains("密码") || err.contains("password", ignoreCase = true)) {
-                                    TextButton(onClick = {
-                                        val target = lastExtractTarget
-                                        if (target != null && target.archiveName == st.archiveName) {
-                                            passwordPromptTarget = target
-                                        } else {
-                                            message = "请返回首页重新选择压缩包并输入密码"
-                                        }
-                                    }) { Text("输入密码重试") }
-                                }
                             }
+                            RetryActions(st)
                             if (showDone) {
                                 Text(
                                     "已输出到：${st.outputFolderName}",
@@ -904,6 +895,9 @@ fun FileBrowserScreen(
                     }
                 }
                 val detected = probedFormats[entry.docId]
+                val apkInfo = if (!entry.isDir && entry.name.endsWith(".apk", true)) {
+                    rememberApkDetails(SafBrowser.docUri(treeUri, entry.docId), entry)
+                } else null
                 val canExtract = !entry.isDir && (detected != null || VolumeResolver.isArchiveName(entry.name))
                 Card(
                     modifier = Modifier
@@ -955,7 +949,7 @@ fun FileBrowserScreen(
                         modifier = Modifier.padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
+                        if (apkInfo?.icon != null) ApkIcon(apkInfo, 42.dp) else Box(
                             modifier = Modifier
                                 .size(42.dp)
                                 .clip(RoundedCornerShape(10.dp))
@@ -978,6 +972,10 @@ fun FileBrowserScreen(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (apkInfo != null) {
+                                Text(apkInfo.description, style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 if (selecting) {
@@ -1206,45 +1204,6 @@ fun FileBrowserScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showNewFolder = false }) { Text("取消") }
-            }
-        )
-    }
-
-    // 需要密码时重试
-    passwordPromptTarget?.let { target ->
-        var pwd by remember(target.volumeUris) { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { passwordPromptTarget = null },
-            title = { Text("输入密码") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "压缩包：${target.archiveName}",
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    OutlinedTextField(
-                        value = pwd,
-                        onValueChange = { pwd = it },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        label = { Text("密码") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val p = pwd.trim()
-                    if (p.isNotEmpty()) {
-                        passwordPromptTarget = null
-                        startRequests(listOf(target.copy(password = p)))
-                    }
-                }) { Text("开始解压") }
-            },
-            dismissButton = {
-                TextButton(onClick = { passwordPromptTarget = null }) { Text("取消") }
             }
         )
     }

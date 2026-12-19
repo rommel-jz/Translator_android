@@ -39,6 +39,7 @@ object ArchiveExtractor {
         password: String?,
         destDir: File,
         volumeFiles: List<File> = emptyList(),
+        onBytes: ((Long, Long) -> Unit)? = null,
         onProgress: (percent: Int, currentFile: String) -> Unit
     ): Boolean {
         destDir.mkdirs()
@@ -50,7 +51,7 @@ object ArchiveExtractor {
 
         // 分卷 ZIP 的末卷可能以任意数据开头，不能当作单文件重新嗅探。
         if (format == ArchiveFormat.ZIP && volumeFiles.size > 1) {
-            return extractZip4j(archive, password, destDir, onProgress, null)
+            return extractZip4j(archive, password, destDir, onBytes, onProgress, null)
         }
         val sniffed = ArchivePreparer.sniffFormat(archive)
         if (sniffed != null) {
@@ -61,7 +62,7 @@ object ArchiveExtractor {
             val normalized = normalizeZipWithPrefix(archive)
             if (normalized != null) {
                 try {
-                    return extractZip(normalized, password, destDir, onProgress)
+                    return extractZip(normalized, password, destDir, onBytes, onProgress)
                 } finally {
                     normalized.delete()
                 }
@@ -83,12 +84,12 @@ object ArchiveExtractor {
         }
         return try {
             when (effectiveFormat) {
-                ArchiveFormat.ZIP -> extractZip(effectiveFile, password, destDir, onProgress)
-                ArchiveFormat.SEVEN_Z -> extract7z(effectiveFile, password, destDir, onProgress)
-                ArchiveFormat.RAR -> extractRar(effectiveFile, password, destDir, effectiveVolumeFiles, onProgress)
-                ArchiveFormat.TAR -> extractTar(effectiveFile, destDir, onProgress)
+                ArchiveFormat.ZIP -> extractZip(effectiveFile, password, destDir, onBytes, onProgress)
+                ArchiveFormat.SEVEN_Z -> extract7z(effectiveFile, password, destDir, onBytes, onProgress)
+                ArchiveFormat.RAR -> extractRar(effectiveFile, password, destDir, effectiveVolumeFiles, onBytes, onProgress)
+                ArchiveFormat.TAR -> extractTar(effectiveFile, destDir, onBytes, onProgress)
                 ArchiveFormat.GZIP, ArchiveFormat.BZIP2, ArchiveFormat.XZ ->
-                    extractStreamArchive(effectiveFile, displayName, destDir, onProgress)
+                    extractStreamArchive(effectiveFile, displayName, destDir, onBytes, onProgress)
                 ArchiveFormat.UNKNOWN -> throw IllegalStateException("无法识别的压缩格式")
             }
         } finally {
@@ -100,6 +101,7 @@ object ArchiveExtractor {
         archive: File,
         password: String?,
         destDir: File,
+        onBytes: ((Long, Long) -> Unit)?,
         onProgress: (Int, String) -> Unit
     ): Boolean {
         // 仅靠本地文件头无法区分完整 ZIP 和恰好在条目边界截断的下载。
@@ -117,8 +119,8 @@ object ArchiveExtractor {
         }
         val charset = ZipNameEncoding.detect(archive, layout)
         // 先按目录选择引擎。任一校验失败都不得再换成忽略校验的引擎。
-        if (encrypted) return extractZip4j(archive, password, destDir, onProgress, charset, layout.entryCount)
-        val writer = ZipWriter(destDir, totalBytes, onProgress)
+        if (encrypted) return extractZip4j(archive, password, destDir, onBytes, onProgress, charset, layout.entryCount)
+        val writer = ZipWriter(destDir, totalBytes, onBytes, onProgress)
         if (needsRandomAccess) {
             extractZipByCommonsZipFile(archive, writer, charset, layout.entryCount)
         } else {
@@ -402,6 +404,7 @@ object ArchiveExtractor {
     private class ZipWriter(
         private val destDir: File,
         private val total: Long,
+        private val onBytes: ((Long, Long) -> Unit)?,
         private val progress: (Int, String) -> Unit
     ) {
         private val buffer = ByteArray(64 * 1024)
@@ -433,6 +436,7 @@ object ArchiveExtractor {
                     output.write(buffer, 0, n)
                     if (expectedCrc != null) crc.update(buffer, 0, n)
                     done += n
+                    onBytes?.invoke(done, total)
                     val percent = (done * 100 / total.coerceAtLeast(1)).toInt().coerceIn(0, 99)
                     if (percent != previous) {
                         previous = percent
@@ -486,6 +490,7 @@ object ArchiveExtractor {
         archive: File,
         password: String?,
         destDir: File,
+        onBytes: ((Long, Long) -> Unit)?,
         onProgress: (Int, String) -> Unit,
         charset: java.nio.charset.Charset?,
         expectedCount: Long? = null
@@ -499,7 +504,7 @@ object ArchiveExtractor {
         val headers = zip.fileHeaders
         if (expectedCount != null && headers.size.toLong() != expectedCount) throw IOException("ZIP 中央目录不完整")
         val total = headers.sumOf { if (it.isDirectory) 0L else it.uncompressedSize }
-        val writer = ZipWriter(destDir, total, onProgress)
+        val writer = ZipWriter(destDir, total, onBytes, onProgress)
         for (header in headers) {
             if (header.isDirectory) {
                 writer.directory(header.fileName)
@@ -518,6 +523,7 @@ object ArchiveExtractor {
         archive: File,
         password: String?,
         destDir: File,
+        onBytes: ((Long, Long) -> Unit)?,
         onProgress: (Int, String) -> Unit
     ): Boolean {
         val builder = SevenZFile.builder().setMaxMemoryLimitKb(decoderMemoryLimitKiB).setFile(archive)
@@ -548,6 +554,7 @@ object ArchiveExtractor {
                                 out.write(buf, 0, n)
                                 written += n
                                 done += n
+                                onBytes?.invoke(done, total)
                                 val percent = (done * 100 / total).toInt().coerceIn(0, 99)
                                 if (percent != previous) {
                                     previous = percent
@@ -569,11 +576,13 @@ object ArchiveExtractor {
         password: String?,
         destDir: File,
         volumeFiles: List<File>,
+        onBytes: ((Long, Long) -> Unit)?,
         onProgress: (Int, String) -> Unit
     ): Boolean {
         val pwd = password?.takeIf { it.isNotEmpty() }
         val parts = volumeFiles.ifEmpty { listOf(archive) }
         val manager = OrderedVolumeManager(parts)
+        val offsets = parts.runningFold(0L) { size, file -> size + file.length() }
         val options = ArchiveOptions.builder().apply {
             if (pwd != null) password(pwd)
             unrarCallback(object : UnrarCallback {
@@ -583,6 +592,7 @@ object ArchiveExtractor {
                 override fun volumeProgressChanged(read: Long, total: Long) {
                     if (total <= 0) return
                     val index = manager.currentIndex
+                    if (index in parts.indices) onBytes?.invoke(offsets[index] + read, offsets.last())
                     val percent = ((index * 100L + read * 100 / total) / parts.size).toInt().coerceIn(0, 99)
                     if (percent > last) {
                         last = percent
@@ -605,6 +615,7 @@ object ArchiveExtractor {
     private fun extractTar(
         archive: File,
         destDir: File,
+        onBytes: ((Long, Long) -> Unit)?,
         onProgress: (Int, String) -> Unit
     ): Boolean {
         val length = archive.length().coerceAtLeast(1L)
@@ -624,6 +635,7 @@ object ArchiveExtractor {
                     target.parentFile?.mkdirs()
                     target.outputStream().use { out ->
                         copyOutput(tar, out, entry.realSize, buffer) {
+                            onBytes?.invoke(tar.bytesRead, length)
                             val percent = (tar.bytesRead * 100 / length).toInt().coerceIn(0, 99)
                             if (percent != previous) {
                                 previous = percent
@@ -646,6 +658,7 @@ object ArchiveExtractor {
         archive: File,
         displayName: String,
         destDir: File,
+        onBytes: ((Long, Long) -> Unit)?,
         onProgress: (Int, String) -> Unit
     ): Boolean {
         val inner = File.createTempFile("stream_", ".tmp", destDir)
@@ -658,7 +671,9 @@ object ArchiveExtractor {
                     .use { cin ->
                         inner.outputStream().use { out ->
                             copyOutput(cin, out, expected = null) {
-                                val percent = (raw.channel.position() * 50 / length).toInt().coerceIn(0, 50)
+                                val position = raw.channel.position()
+                                onBytes?.invoke(position, length)
+                                val percent = (position * 50 / length).toInt().coerceIn(0, 50)
                                 if (percent != previous) {
                                     previous = percent
                                     onProgress(percent, displayName)
@@ -671,7 +686,7 @@ object ArchiveExtractor {
 
             val innerFormat = ArchivePreparer.sniffFormat(inner)
             if (innerFormat == ArchiveFormat.TAR) {
-                return extractTar(inner, destDir) { p, name -> onProgress(50 + p / 2, name) }
+                return extractTar(inner, destDir, onBytes) { p, name -> onProgress(50 + p / 2, name) }
             } else {
                 val name = VolumeResolver.streamFileName(displayName)
                 val outFile = safeResolve(destDir, name)

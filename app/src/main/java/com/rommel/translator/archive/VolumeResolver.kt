@@ -101,6 +101,12 @@ object VolumeResolver {
 
     internal fun groupKey(name: String): String = keyOf(logicalName(name)).group
 
+    /** 单独的 .rar 或 .zip 也可能是尚未下齐的旧式分卷。 */
+    internal fun retryVolumeKey(firstName: String): String? {
+        val key = keyOf(logicalName(firstName)).group
+        return key.takeUnless { it.startsWith("single:") }
+    }
+
     fun isArchiveName(name: String): Boolean = isArchiveOrPart(logicalName(name))
 
     /** 分组结果（纯文件名，不含 Uri，便于在 JVM 单元测试中直接验证） */

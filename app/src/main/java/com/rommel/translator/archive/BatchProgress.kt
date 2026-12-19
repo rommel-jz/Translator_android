@@ -5,7 +5,9 @@ internal data class BatchProgress(
     val completed: Int = 0,
     val failed: Int = 0,
     val partial: Int = 0,
-    val details: List<String> = emptyList()
+    val details: List<String> = emptyList(),
+    // 按原始队列下标标记普通失败和密码失败。旧版本未记录的项和已产出结果的项都不重跑。
+    val retryState: String = ""
 ) {
     val succeeded get() = completed - failed - partial
 
@@ -15,10 +17,17 @@ internal data class BatchProgress(
             completed = completed + 1,
             failed = failed + if (error != null) 1 else 0,
             partial = this.partial + if (partial && error == null) 1 else 0,
+            retryState = if (error == null) retryState else retryState.padEnd(completed, '-') +
+                if (error.contains("密码") || error.contains("password", ignoreCase = true)) 'P' else 'F',
             details = if (problem == null || details.size >= 3) details
                 else details + "${name.take(72)} · ${problem.take(120)}"
         )
     }
+
+    fun <T : Any> retryItems(item: (Int, Boolean) -> T): List<T> =
+        retryState.mapIndexedNotNull { index, code ->
+            if (index < completed && (code == 'P' || code == 'F')) item(index, code == 'P') else null
+        }
 
     fun summary(total: Int) = buildString {
         append("成功 $succeeded")
@@ -31,3 +40,6 @@ internal data class BatchProgress(
     fun shouldOfferInstall(enabled: Boolean, apkCount: Int) =
         enabled && completed > 0 && failed == 0 && partial == 0 && apkCount == 1
 }
+
+internal fun pastedPassword(text: String?): String? =
+    text?.trimEnd('\r', '\n')?.takeIf { it.isNotEmpty() && '\r' !in it && '\n' !in it }

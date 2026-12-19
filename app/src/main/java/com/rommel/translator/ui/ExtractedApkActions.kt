@@ -99,12 +99,7 @@ internal fun ExtractedApkActions(
                 }
                 items(status.apks) { apk ->
                     TextButton(onClick = { install(apk) }, enabled = !busy && !cleaning && !checking) {
-                        Column(Modifier.fillMaxWidth()) {
-                            Text(apk.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text("${StorageCheck.size(apk.size)} · ${apk.folder}",
-                                style = MaterialTheme.typography.bodySmall, maxLines = 2,
-                                overflow = TextOverflow.Ellipsis)
-                        }
+                        ApkSummary(apk, compact = true)
                     }
                 }
             }

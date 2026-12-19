@@ -37,6 +37,7 @@ import com.rommel.translator.prefs.FolderPrefs
 import com.rommel.translator.watch.WatchConfig
 import com.rommel.translator.watch.WatchControl
 import com.rommel.translator.watch.WatchFolder
+import com.rommel.translator.watch.WatchPlanner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -106,7 +107,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
             adding = false
             if (folder == null) {
                 Toast.makeText(context, "无法保留读写权限，请重新选择并允许访问该文件夹", Toast.LENGTH_LONG).show()
-            } else if (config.folders.any { it.uri == folder.uri }) {
+            } else if (config.folders.any { WatchControl.treeKey(it) == WatchControl.treeKey(folder) }) {
                 Toast.makeText(context, "文件夹已在列表中，已更新授权", Toast.LENGTH_SHORT).show()
                 if (config.enabled) WatchControl.checkNow(context)
             } else {
@@ -151,7 +152,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
             Text("监听文件夹", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             TextButton(enabled = !adding, onClick = { pick(enable = false) }) { Text("添加文件夹") }
         }
-        Text("请选择实际下载目录，例如 QuarkDownloads。只检查这一层，分卷请放在一起。",
+        Text("请选择实际下载目录，例如 QuarkDownloads。同组分卷请放在同一个文件夹。",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         for (folder in config.folders) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -170,7 +171,14 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
                 Text(if (first) "直接监听首页当前文件夹" else "添加首页当前文件夹")
             }
         }
-        Spacer(Modifier.height(6.dp))
+        OptionSwitch(
+            "包含子文件夹",
+            "最多向下检查 ${WatchPlanner.MAX_DEPTH} 层，跳过隐藏目录和解压结果。首次开启会跳过已有文件，自动清理也会应用到子文件夹。",
+            config.includeSubfolders
+        ) { enabled ->
+            val next = config.copy(includeSubfolders = enabled)
+            if (enabled) enableOrAdd(next) else save(next)
+        }
     }
 
     WatchSection {
@@ -204,7 +212,10 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
         AlertDialog(
             onDismissRequest = { confirm = null },
             title = { Text("监听文件夹也会自动清理") },
-            text = { Text("将按「空间与清理」的设置，$cleanupSummary。原包包括识别为压缩包的图片、视频和文档，删除后无法撤销。") },
+            text = {
+                val scopeName = if (next.includeSubfolders) "监听目录及其子文件夹" else "监听目录"
+                Text("${scopeName}将按「空间与清理」的设置，$cleanupSummary。原包包括识别为压缩包的图片、视频和文档，删除后无法撤销。")
+            },
             confirmButton = { TextButton(onClick = { confirm = null; save(next) }) { Text("继续监听") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } }
         )

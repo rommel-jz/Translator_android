@@ -14,6 +14,7 @@ import com.rommel.translator.archive.VolumeResolver
 import com.rommel.translator.prefs.FolderPrefs
 import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
+import com.rommel.translator.prefs.RecentExtractStore
 import com.rommel.translator.ui.ApkSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -24,7 +25,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** 顺序扫描授权目录的直接子文件。SAF 支持变化通知时立即检查，否则低频轮询兜底。 */
+/** 顺序扫描授权目录。SAF 支持变化通知时立即检查，否则低频轮询兜底。 */
 internal class DownloadMonitor(private val context: Context, val config: WatchConfig) {
     private val changes = Channel<Unit>(Channel.CONFLATED)
     private val resolver = context.contentResolver
@@ -32,11 +33,18 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
         override fun onChange(selfChange: Boolean) { refresh() }
     }
     private val registered = mutableSetOf<Uri>()
+    private val observerLimit = config.folders.size * 2 * if (config.includeSubfolders) WatchPlanner.MAX_DIRECTORIES else 1
+    // 单独监听的子目录不会计入父目录。用授权列表区分范围切换和监听中创建的新目录。
+    private val scopes = if (config.includeSubfolders) {
+        config.folders.groupBy { Uri.parse(it.uri).authority }.mapValues { (_, folders) ->
+            folders.map { it.token }.sorted().joinToString(",")
+        }
+    } else emptyMap()
 
     fun refresh() { changes.trySend(Unit) }
 
     private fun listen(uri: Uri) {
-        if (uri !in registered && registered.size < config.folders.size * 2) {
+        if (uri !in registered && registered.size < observerLimit) {
             runCatching {
                 resolver.registerContentObserver(uri, true, observer)
                 registered.add(uri)
@@ -54,16 +62,21 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
                 currentCoroutineContext().ensureActive()
                 if (WatchControl.config(context).value != config) return
                 var waiting = false
+                var pendingVolume: String? = null
                 var issue: String? = null
                 val requests = mutableListOf<ExtractRequest>()
+                val excluded = exclusions()
                 for (folder in config.folders) {
                     try {
-                        val result = scan(folder, requests)
+                        val excludedIds = excluded[Uri.parse(folder.uri).authority].orEmpty()
+                        val result = scan(folder, excludedIds, requests) {
+                            if (pendingVolume == null) pendingVolume = it
+                        }
                         waiting = waiting || result
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: TooManyFiles) {
-                        issue = "文件太多，请改选子目录 · ${folder.name}"
+                    } catch (e: WatchLimitExceeded) {
+                        issue = "${e.message}，请改选子目录 · ${folder.name}"
                     } catch (_: Exception) {
                         issue = "无法读取，请检查授权 · ${folder.name}"
                     }
@@ -78,7 +91,7 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
                     accepted -> "已提交 ${requests.size} 个新压缩包"
                     waiting && busy() -> "新下载将在当前操作结束后处理"
                     waiting -> "等待下载完成 · 正在核对文件"
-                    else -> "监听 ${config.folders.size} 个文件夹 · 等待新下载"
+                    else -> pendingVolume ?: "监听 ${config.folders.size} 个文件夹 · 等待新下载"
                 }
                 // 下载器可能每写一个分块就通知一次。合并事件，空闲时不持有唤醒锁。
                 delay(3_000)
@@ -92,15 +105,37 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
     private fun busy() = ExtractStatus.state.value.running || ManualCleanup.active.value ||
         ApkSession.busy.value || PendingExtractStore.currentId(context) != null
 
-    private suspend fun scan(folder: WatchFolder, requests: MutableList<ExtractRequest>): Boolean {
+    /** 另行授权的子树单独维护基线，不能再由父目录提交。SAF 文档 ID 只在本提供方内有效。 */
+    private fun exclusions(): Map<String?, Set<String>> {
+        if (!config.includeSubfolders) return emptyMap()
+        val ids = mutableMapOf<String?, MutableSet<String>>()
+        for (folder in config.folders) {
+            val tree = Uri.parse(folder.uri)
+            ids.getOrPut(tree.authority) { hashSetOf() }.add(DocumentsContract.getTreeDocumentId(tree))
+        }
+        for (output in RecentExtractStore.list(context)) {
+            ids[Uri.parse(output.outputTreeUri).authority]?.add(output.outputDocId)
+        }
+        return ids
+    }
+
+    private suspend fun scan(
+        folder: WatchFolder, excluded: Set<String>, requests: MutableList<ExtractRequest>,
+        onPendingVolume: (String) -> Unit
+    ): Boolean {
         val ledger = WatchControl.ledger(context, folder)
         if (busy() && ledger.initialized()) return false
         val tree = Uri.parse(folder.uri)
-        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-        listen(children)
-        val groups = WatchPlanner.groups(listWatchFiles(context, children, listen = ::listen))
+        val root = DocumentsContract.getTreeDocumentId(tree)
+        val scan = WatchPlanner.scan(root, config.includeSubfolders, excluded) { parent, remaining, add ->
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
+            listen(children)
+            listWatchFiles(context, children, maxFiles = remaining, onDirectory = add, listen = ::listen)
+        }
+        scan.waiting?.let(onPendingVolume)
+        val groups = scan.groups
         val now = System.currentTimeMillis()
-        val marks = ledger.observe(groups, now)
+        val marks = ledger.observe(groups, now, scopes[tree.authority].orEmpty())
         if (marks.values.none { !it.handled }) return false
         if (busy()) return true
         val output = if (config.useDefault) Uri.parse(requireNotNull(FolderPrefs.defaultFolder(context))) else tree
@@ -137,6 +172,8 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
                 password = PasswordVault.passwordFor(context, group.name),
                 outputTreeUri = output,
                 outputFolderName = VolumeResolver.baseName(group.name) + "_extracted",
+                outputParentDocId = group.parentDocId.takeUnless { config.useDefault || it == root },
+                watchParentDocId = group.parentDocId,
                 watchToken = folder.token,
                 watchFingerprint = group.fingerprint
             )
@@ -146,12 +183,12 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
     }
 }
 
-private class TooManyFiles : Exception()
-
 internal suspend fun listWatchFiles(
     context: Context,
     children: Uri,
     onlyGroup: String? = null,
+    maxFiles: Int = WatchLedger.MAX_FILES,
+    onDirectory: ((String, String) -> Unit)? = null,
     listen: (Uri) -> Unit = {}
 ): List<WatchFile> {
     val projection = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
@@ -165,11 +202,14 @@ internal suspend fun listWatchFiles(
             !it.extras.containsKey(DocumentsContract.EXTRA_ERROR))
         while (it.moveToNext()) {
             coroutine.ensureActive()
-            if (it.getString(2) == Document.MIME_TYPE_DIR) continue
             val name = it.getString(1) ?: continue
-            if (onlyGroup != null && WatchPlanner.groupKey(name) != onlyGroup) continue
             val id = it.getString(0) ?: error("文件缺少文档标识")
-            if (files.size >= WatchLedger.MAX_FILES) throw TooManyFiles()
+            if (it.getString(2) == Document.MIME_TYPE_DIR) {
+                onDirectory?.invoke(id, name)
+                continue
+            }
+            if (onlyGroup != null && WatchPlanner.groupKey(name) != onlyGroup) continue
+            if (files.size >= maxFiles) throw WatchLimitExceeded("文件太多")
             val partial = !it.isNull(5) && it.getInt(5) and Document.FLAG_PARTIAL != 0
             files += WatchFile(id, name, if (partial || it.isNull(3)) 0 else it.getLong(3), if (it.isNull(4)) 0 else it.getLong(4))
         }

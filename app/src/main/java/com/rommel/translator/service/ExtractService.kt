@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.view.Gravity
@@ -45,11 +46,13 @@ import com.rommel.translator.archive.BatchProgress
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.ExtractState
 import com.rommel.translator.archive.ExtractedApk
+import com.rommel.translator.archive.FailedExtraction
 import com.rommel.translator.archive.ManualCleanup
 import com.rommel.translator.archive.NestedExtractor
 import com.rommel.translator.archive.StorageCheck
 import com.rommel.translator.archive.TrackedFile
-import com.rommel.translator.archive.VolumeResolver
+import com.rommel.translator.archive.TransferSpeed
+import com.rommel.translator.ui.ApkDetailsCache
 import com.rommel.translator.prefs.ExtractionOptions
 import com.rommel.translator.archive.InstallCleanup
 import com.rommel.translator.archive.PasswordCracker
@@ -101,6 +104,10 @@ class ExtractService : Service() {
 
     @Volatile
     private var paused = false
+    @Volatile private var resumeNumber = 0
+    private var pausedStage = ""
+    private var lastNotified = 0L
+    private var lastStage = ""
 
     /** 定时同步悬浮窗显隐：应用前台隐藏、后台显示；用户点 × 后本次后台不再显示 */
     private val overlaySyncRunnable = object : Runnable {
@@ -147,13 +154,15 @@ class ExtractService : Service() {
                 paused = !paused
                 val st = ExtractStatus.state.value
                 if (paused) {
-                    ExtractStatus.update { it.copy(paused = true, stage = "已暂停") }
+                    pausedStage = st.stage
+                    ExtractStatus.update { it.copy(paused = true, stage = "已暂停", transferText = "") }
                     updateNotification("已暂停", st.percent)
                     updateOverlay("已暂停", st.percent, st.currentFile)
                 } else {
-                    ExtractStatus.update { it.copy(paused = false, stage = "解压中") }
-                    updateNotification("解压中", st.percent)
-                    updateOverlay("解压中", st.percent, st.currentFile)
+                    resumeNumber++
+                    ExtractStatus.update { it.copy(paused = false, stage = pausedStage, transferText = "") }
+                    updateNotification(pausedStage, st.percent)
+                    updateOverlay(pausedStage, st.percent, st.currentFile)
                 }
                 return restartMode()
             }
@@ -320,7 +329,8 @@ class ExtractService : Service() {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val req = batch.requests[index]
                 try {
-                    val item = runExtract(req, index + 1, batch)
+                    val current = if (batch.retry) WatchControl.refreshManualVolumes(this, req) else req
+                    val item = runExtract(current, index + 1, batch)
                     end = item.state
                     appCount += item.appCount
                     apps.addAll(item.apps.take(MAX_APKS - apps.size))
@@ -339,6 +349,9 @@ class ExtractService : Service() {
             if (total > 1) end = ExtractState(done = stats.succeeded + stats.partial > 0)
             end = end.copy(
                 batchTotal = total, batchIndex = total, batchSummary = summary,
+                failures = stats.retryItems { index, needsPassword ->
+                    FailedExtraction(batch.requests[index].copy(password = null), needsPassword)
+                },
                 stage = if (total > 1) "批量解压完成" else end.stage,
                 percent = if (total > 1) 100 else end.percent,
                 apks = apps.toList(), apkCount = appCount,
@@ -395,7 +408,7 @@ class ExtractService : Service() {
                 it.copy(
                     running = true, paused = paused, done = false, error = null, percent = 0,
                     batchIndex = index, batchTotal = total,
-                    stage = "准备压缩包", currentFile = "",
+                    stage = "准备压缩包", currentFile = "", transferText = "",
                     outputFolderName = req.outputFolderName, outputTreeUri = req.outputTreeUri,
                     outputUri = null, foundPassword = null,
                     archiveName = req.archiveName, sourceUris = req.volumeUris
@@ -412,12 +425,27 @@ class ExtractService : Service() {
             if (req.watchToken == null && sources.size == req.volumeUris.size) runCatching {
                 WatchControl.noteManual(this@ExtractService, sources)
             }
-            // 伪装包可能只需暂存很短的尾部，不能按整段视频大小拒绝。
-            if (req.volumeUris.size > 1 || !VolumeResolver.isProbeCandidate(req.archiveName)) {
-                StorageCheck.check(sources.sumOf { it.size }, workDir, "临时存储")
+            fun meter(): (Long, Long) -> Unit {
+                val speed = TransferSpeed()
+                var generation = resumeNumber
+                return { done, total ->
+                    ensureActive()
+                    waitIfPaused()
+                    if (generation != resumeNumber) {
+                        speed.reset()
+                        generation = resumeNumber
+                    }
+                    val reading = speed.sample(done, total, SystemClock.elapsedRealtime())
+                    if (reading != null) {
+                        val label = reading.label()
+                        ExtractStatus.update { if (it.paused) it else it.copy(transferText = label) }
+                        val state = ExtractStatus.state.value
+                        updateNotification(state.stage, state.percent, state.currentFile)
+                    }
+                }
             }
             val prepared = ArchivePreparer.prepare(
-                this@ExtractService, req.volumeUris, req.format, req.archiveName, workDir
+                this@ExtractService, req.volumeUris, req.format, req.archiveName, workDir, onBytes = meter()
             ) { p ->
                 if (job?.isActive != true) throw CancellationException("cancelled")
                 waitIfPaused()
@@ -435,7 +463,7 @@ class ExtractService : Service() {
             if (effectivePassword == null) {
                 // 不做字典/穷举破解，只尝试密码本中已经记住的密码
                 val savedPasswords = PasswordVault.commonPasswords(this@ExtractService)
-                ExtractStatus.update { it.copy(percent = 10, stage = "尝试密码本密码", currentFile = "") }
+                ExtractStatus.update { it.copy(percent = 10, stage = "尝试密码本密码", currentFile = "", transferText = "") }
                 updateNotification("尝试密码本密码", 10)
                 updateOverlay("尝试密码本密码", 10, req.archiveName)
                 val crackResult = PasswordCracker.crack(
@@ -474,12 +502,13 @@ class ExtractService : Service() {
             }
 
             val cached = prepared.volumeFiles.ifEmpty { listOf(prepared.file) }
-            ExtractStatus.update { it.copy(stage = "检查剩余空间", currentFile = req.archiveName) }
-            StorageCheck.estimate(prepared, req.archiveName, effectivePassword)?.let { expanded ->
-                val required = StorageCheck.remainingNeeded(cached.sumOf { it.length() }, expanded,
-                    StorageCheck.isPrimary(req.outputTreeUri))
+            ExtractStatus.update { it.copy(stage = "检查剩余空间", currentFile = req.archiveName, transferText = "") }
+            StorageCheck.estimateOutput(prepared, req.archiveName, effectivePassword)?.let { info ->
+                val shared = StorageCheck.isPrimary(req.outputTreeUri)
+                val required = StorageCheck.remainingNeeded(cached.sumOf { it.length() }, info.totalSize,
+                    shared, info.largestFile)
                 StorageCheck.check(required, workDir, "手机存储")
-                StorageCheck.checkOutput(this@ExtractService, req.outputTreeUri, expanded)
+                if (!shared) StorageCheck.checkOutput(this@ExtractService, req.outputTreeUri, info.totalSize)
             }
             ensureActive()
             waitIfPaused()
@@ -487,7 +516,7 @@ class ExtractService : Service() {
             ExtractStatus.update { it.copy(percent = extractBase, stage = "解压中", currentFile = "") }
             updateNotification("解压中", extractBase)
             updateOverlay("解压中", extractBase, req.archiveName)
-            val outerComplete = ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, effectivePassword, outDir, prepared.volumeFiles) { p, file ->
+            val outerComplete = ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, effectivePassword, outDir, prepared.volumeFiles, onBytes = meter()) { p, file ->
                 ensureActive()
                 waitIfPaused()
                 val mapped = extractionProgress(extractBase, p)
@@ -508,7 +537,7 @@ class ExtractService : Service() {
                 NestedExtractor.extract(outDir) { name ->
                     ensureActive()
                     waitIfPaused()
-                    ExtractStatus.update { it.copy(stage = "解压内层压缩包", currentFile = name) }
+                    ExtractStatus.update { it.copy(stage = "解压内层压缩包", currentFile = name, transferText = "") }
                 }
             } else NestedExtractor.Result(0, 0)
             val complete = outerComplete && nested.skipped == 0
@@ -519,7 +548,7 @@ class ExtractService : Service() {
             ensureActive()
             waitIfPaused()
 
-            ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "") }
+            ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "", transferText = "") }
             updateOverlay("写入输出目录", 80)
             val trackForInstall = complete && cleanupEnabled && InstallCleanup.enabled(this@ExtractService) &&
                 outDir.walkTopDown().any { it.isFile && it.extension.equals("apk", ignoreCase = true) }
@@ -533,14 +562,15 @@ class ExtractService : Service() {
             var lastWritePercent = -1
             var outputVerified = true
             val published = recorder.use { log ->
-                val checkWritten: ((Uri, Long) -> Unit)? = if (deleteAfterExtract || log != null) {
-                    { uri, expectedSize ->
+                val checkWritten: ((Uri, Long, File) -> Unit)? = if (deleteAfterExtract || log != null) {
+                    { uri, expectedSize, file ->
                         val entry = CleanupDocuments.snapshot(this@ExtractService, uri)
                         if (entry?.size != expectedSize) outputVerified = false
                         if (entry != null && entry.name.endsWith(".apk", true)) {
                             appCount++
                             if (entry.size == expectedSize && entry.size > 0 && apps.size < MAX_APKS) {
                                 apps += entry
+                                ApkDetailsCache.capture(this@ExtractService, file, entry)
                             }
                         }
                         log?.add(entry?.takeIf { it.size == expectedSize })
@@ -548,7 +578,7 @@ class ExtractService : Service() {
                 } else null
                 val output = SafOutput.publishToTree(
                     this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName,
-                    req.outputParentDocId, checkWritten
+                    req.outputParentDocId, checkWritten, onBytes = meter()
                 ) { p ->
                     ensureActive()
                     waitIfPaused()
@@ -587,11 +617,11 @@ class ExtractService : Service() {
             val outUri = published.uri
             val result = ExtractStatus.state.value.copy(
                 running = false, paused = false, done = true, percent = 100,
-                stage = stage, currentFile = "", outputUri = outUri, outputFolderName = published.title,
+                stage = stage, currentFile = "", transferText = "", outputUri = outUri, outputFolderName = published.title,
                 sourceUris = req.volumeUris.drop(cleanup.deleted)
             )
             // 记住解压成功的密码
-            if (effectivePassword != null) {
+            if (effectivePassword != null && complete && outputVerified) {
                 PasswordVault.save(this@ExtractService, req.archiveName, effectivePassword)
             }
             // 记录最近解压结果，供首页列表和桌面快捷方式使用
@@ -898,10 +928,10 @@ class ExtractService : Service() {
         val p = percent.coerceIn(0, 100)
         val current = ExtractStatus.state.value
         val label = if (current.batchTotal > 1) "批量解压 ${current.batchIndex}/${current.batchTotal}" else "压缩包解压"
-        val text = if (detail.isNullOrBlank()) "$stage · $p%" else "$stage · $p% · $detail"
+        val text = listOfNotNull(stage, current.transferText.takeIf { it.isNotEmpty() },
+            detail?.takeIf { it.isNotBlank() }).joinToString(" · ")
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_extract)
-            .setLargeIcon(BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher_round))
             .setContentTitle(if (paused) "已暂停 $p%" else "$label · $p%")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
@@ -922,6 +952,10 @@ class ExtractService : Service() {
     }
 
     private fun updateNotification(stage: String, percent: Int, detail: String? = null) {
+        val now = SystemClock.elapsedRealtime()
+        if (lastStage == stage && now - lastNotified < 800) return
+        lastStage = stage
+        lastNotified = now
         ensureChannel()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_ID, buildOngoingNotification(stage, percent, detail))
@@ -1001,13 +1035,13 @@ class ExtractService : Service() {
 
         fun start(context: Context, request: ExtractRequest) = startBatch(context, listOf(request))
 
-        fun startBatch(context: Context, requests: List<ExtractRequest>) {
+        fun startBatch(context: Context, requests: List<ExtractRequest>, retry: Boolean = false) {
             if (requests.isEmpty() || ExtractStatus.state.value.running) return
             if (ManualCleanup.active.value) {
                 Toast.makeText(context, "请等待当前清理完成", Toast.LENGTH_SHORT).show()
                 return
             }
-            val id = PendingExtractStore.save(context, requests)
+            val id = PendingExtractStore.save(context, requests, retry)
             launchQueue(context, id)
         }
 

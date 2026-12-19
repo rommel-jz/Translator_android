@@ -89,7 +89,8 @@ object SafOutput {
         treeUri: Uri,
         folderName: String,
         parentDocId: String? = null,
-        onFileWritten: ((Uri, Long) -> Unit)? = null,
+        onFileWritten: ((Uri, Long, File) -> Unit)? = null,
+        onBytes: ((Long, Long) -> Unit)? = null,
         onProgress: (Int) -> Unit
     ): Published {
         val resolver = context.contentResolver
@@ -98,8 +99,16 @@ object SafOutput {
         val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
 
         val files = sourceDir.walkTopDown().onFail { _, error -> throw error }.filter { it.isFile }
-        val total = files.sumOf { it.length() }
-        StorageCheck.checkOutput(context, treeUri, total)
+        val releaseStaging = sourceDir.absoluteFile == File(context.cacheDir, "extract_out").absoluteFile
+        var largest = 0L
+        val total = files.sumOf {
+            val length = it.length()
+            largest = maxOf(largest, length)
+            length
+        }
+        // 同一存储卷上边写边释放私有暂存，额外空间只需容纳最大的一个文件。
+        val incremental = releaseStaging && StorageCheck.isPrimary(treeUri)
+        StorageCheck.checkOutput(context, treeUri, if (incremental) largest else total)
 
         // 始终新建输出目录。即使关闭两项自动清理，也不复用上次的同名文件。
         val title = availableName(childNames(resolver, treeUri, rootDocId), folderName, true)
@@ -123,6 +132,7 @@ object SafOutput {
                 output.use { out ->
                     file.inputStream().use { input ->
                         copyOutput(input, out, expected, buffer) { bytes ->
+                            onBytes?.invoke(written + bytes, total)
                             onProgress(((written + bytes) * 100 / total.coerceAtLeast(1L)).coerceAtMost(99).toInt())
                         }
                     }
@@ -132,8 +142,12 @@ object SafOutput {
                 CleanupDocuments.delete(context, target)
                 throw e
             }
-            onFileWritten?.invoke(target, expected)
+            onFileWritten?.invoke(target, expected, file)
             written += expected
+            // 仅释放本次私有工作文件。原包、分卷仍由独立的清理规则控制。
+            if (releaseStaging && !file.delete() && incremental) {
+                StorageCheck.checkOutput(context, treeUri, minOf(largest, total - written))
+            }
             count++
             if (expected == 0L) onProgress((written * 100 / total.coerceAtLeast(1L)).coerceAtMost(99).toInt())
         }

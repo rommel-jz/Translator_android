@@ -102,6 +102,7 @@ internal fun HomeArchiveItem(
     selected: Boolean,
     enabled: Boolean,
     onSelect: () -> Unit,
+    onWatch: () -> Unit,
     options: @Composable () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
@@ -146,6 +147,11 @@ internal fun HomeArchiveItem(
                 } else {
                     Icon(if (selected) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
                         null, Modifier.size(20.dp), tint = if (selected) colors.primary else colors.onSurfaceVariant)
+                }
+            }
+            if (archive.volumeIssue?.startsWith("缺少分卷") == true) {
+                TextButton(onClick = onWatch, modifier = Modifier.padding(horizontal = 8.dp)) {
+                    Text("设置监听，补齐后自动解压")
                 }
             }
             if (selected && archive.volumeIssue == null) options()

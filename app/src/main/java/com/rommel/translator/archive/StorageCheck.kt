@@ -10,9 +10,10 @@ import java.util.Locale
 
 /** 准备、解码和写回分别检查。对于云端等未知容量，只核对本机缓存。 */
 internal object StorageCheck {
-    fun remainingNeeded(cached: Long, expanded: Long, shared: Boolean): Long {
-        if (!shared || expanded <= cached) return expanded
-        val extra = expanded - cached
+    // 缓存先于写回释放。每复制完一个文件即释放它的暂存副本，最多同时保留一个文件的两份数据。
+    fun remainingNeeded(cached: Long, expanded: Long, shared: Boolean, largestFile: Long = expanded): Long {
+        if (!shared || largestFile <= cached) return expanded
+        val extra = largestFile - cached
         return if (Long.MAX_VALUE - expanded < extra) Long.MAX_VALUE else expanded + extra
     }
 
@@ -48,7 +49,10 @@ internal object StorageCheck {
         }
     }
 
-    fun estimate(prepared: ArchivePreparer.Prepared, name: String, password: String?): Long? {
+    fun estimate(prepared: ArchivePreparer.Prepared, name: String, password: String?): Long? =
+        estimateOutput(prepared, name, password)?.totalSize
+
+    fun estimateOutput(prepared: ArchivePreparer.Prepared, name: String, password: String?): ArchivePreview? {
         // 不为估算再次解压压缩流或扫描整个 TAR 文件。
         if (prepared.format !in listOf(ArchiveFormat.ZIP, ArchiveFormat.SEVEN_Z, ArchiveFormat.RAR)) return null
         if (prepared.format == ArchiveFormat.ZIP && prepared.volumeFiles.isEmpty() &&
@@ -58,6 +62,6 @@ internal object StorageCheck {
         } catch (_: Exception) {
             return null // 密码、未知格式等错误由正式解码器报告。
         }
-        return preview.totalSize.takeUnless { preview.hasUnknownSize }
+        return preview.takeUnless { it.hasUnknownSize }
     }
 }

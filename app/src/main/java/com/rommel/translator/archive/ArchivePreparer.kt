@@ -7,6 +7,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 import java.util.zip.CRC32
 
 /**
@@ -35,6 +36,7 @@ object ArchivePreparer {
         fallbackFormat: ArchiveFormat,
         archiveName: String,
         workDir: File,
+        onBytes: ((Long, Long) -> Unit)? = null,
         onProgress: (Int) -> Unit
     ): Prepared {
         require(uris.isNotEmpty()) { "没有可读取的压缩包文件" }
@@ -45,7 +47,7 @@ object ArchivePreparer {
                     ?: throw IllegalStateException("无法读取文件：$uri")
             }
         }
-        return prepareStreams(openers, sizes, fallbackFormat, archiveName, workDir, onProgress)
+        return prepareStreams(openers, sizes, fallbackFormat, archiveName, workDir, onBytes, onProgress)
     }
 
     /**
@@ -58,6 +60,7 @@ object ArchivePreparer {
         fallbackFormat: ArchiveFormat,
         archiveName: String,
         workDir: File,
+        onBytes: ((Long, Long) -> Unit)? = null,
         onProgress: (Int) -> Unit
     ): Prepared {
         require(openers.isNotEmpty()) { "没有可读取的压缩包文件" }
@@ -65,7 +68,7 @@ object ArchivePreparer {
 
         require(sizes.size == openers.size)
         val buf = ByteArray(BUF)
-        var totalBytes = sizes.sum().coerceAtLeast(1L)
+        var totalBytes = if (sizes.all { it > 0L }) sizes.sum() else 0L
         var copied = 0L
         var lastPercent = -1
         val parts = ArrayList<File>()
@@ -74,15 +77,18 @@ object ArchivePreparer {
             if (!append) parts.add(target)
             val before = copied
             openers[index]().use { ins ->
-                // 可定位的单文件直接跳到压缩包，避免先缓存整个视频再复制一份。
-                val match = if (openers.size == 1 && ins is FileInputStream && VolumeResolver.isProbeCandidate(archiveName)) {
-                    runCatching {
-                        val channel = ins.channel
-                        if (channel.position() != 0L || (sizes[0] > 0 && sizes[0] != channel.size())) null
-                        else MediaArchiveDetector.detect(channel, archiveName)?.also { channel.position(it.start) }
-                    }.getOrNull()
+                // 只在可定位的单文件上跳过无关前缀，分卷保留所有物理边界。
+                val source = (ins as? FileInputStream)?.takeIf { openers.size == 1 }
+                val match = source?.let { seekableMatch(it, sizes[0], archiveName) }
+                val sourceSize = if (match != null) {
+                    totalBytes = match.endExclusive - match.start
+                    if (match.start > 0) source.channel.position(match.start)
+                    if (sizes[0] > 0) sizes[0] else source.channel.size()
                 } else null
-                if (match != null) totalBytes = match.endExclusive - match.start
+                if (index == 0) {
+                    val required = if (match == null) sizes.sumOf { it.coerceAtLeast(0L) } else totalBytes
+                    StorageCheck.check(required, workDir, "临时存储")
+                }
                 FileOutputStream(target, append).use { out ->
                     while (true) {
                         val want = if (match == null) buf.size else minOf(buf.size.toLong(), totalBytes - copied).toInt()
@@ -91,7 +97,8 @@ object ArchivePreparer {
                         if (n < 0) break
                         out.write(buf, 0, n)
                         copied += n
-                        val p = (copied * 100 / totalBytes).toInt().coerceIn(0, 100)
+                        onBytes?.invoke(copied, totalBytes)
+                        val p = if (totalBytes > 0) (copied * 100 / totalBytes).toInt().coerceIn(0, 100) else 0
                         if (p != lastPercent) {
                             lastPercent = p
                             onProgress(p)
@@ -99,9 +106,14 @@ object ArchivePreparer {
                     }
                 }
                 val expected = if (match != null) totalBytes else sizes[index]
+                // 截取有效段时不会读到 EOF，额外复查源文件，避免下载尚未结束却被当作完整文件。
+                if (sourceSize != null && source?.channel?.size() != sourceSize) {
+                    error("读取期间源文件大小发生变化，请等待下载完成后重试")
+                }
                 if (expected > 0 && copied - before != expected) {
                     throw IllegalStateException("第 ${index + 1} 卷读取不完整，请检查源文件")
                 }
+                if (index == openers.lastIndex && totalBytes <= 0L) onProgress(100)
             }
         }
 
@@ -147,15 +159,57 @@ object ArchivePreparer {
                 return Prepared(first, ArchiveFormat.RAR, parts)
             }
             sniffFormat(first)?.let { return Prepared(first, it) }
-            normalizeEmbedded(first)?.let { normalized ->
-                first.delete()
-                return normalized
-            }
-            return Prepared(first, fallbackFormat)
+            return trimCachedPrefix(first, buf) { onBytes?.invoke(copied, copied) }
+                ?: Prepared(first, fallbackFormat)
         } catch (e: Exception) {
             parts.forEach { it.delete() }
             throw e
         }
+    }
+
+    /** 位置读取不改变流指针。管道、子区间或大小不一致时仍走原来的完整顺序读取。 */
+    internal fun seekableMatch(
+        input: FileInputStream, expectedSize: Long, name: String
+    ): MediaArchiveDetector.Match? {
+        return try {
+            val channel = input.channel
+            val length = channel.size()
+            if (channel.position() != 0L || length <= 0L || (expectedSize > 0 && length != expectedSize)) return null
+            val probe = VolumeResolver.isProbeCandidate(name)
+            if (!probe) {
+                // 保留正常压缩包的格式优先级，不能将包内文件数据误判为另一个包。
+                val head = ByteArray(512)
+                val direct = sniffFormat(head, channel.read(ByteBuffer.wrap(head), 0L))
+                if (direct != null) return MediaArchiveDetector.Match(direct, 0, length)
+            }
+            MediaArchiveDetector.detect(channel, name.takeIf { probe })
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 仅对本次新建的私有缓存操作。读完一块再往较低偏移写，前缀很短时也不会覆盖未读字节。 */
+    private inline fun trimCachedPrefix(file: File, buffer: ByteArray, checkpoint: () -> Unit): Prepared? {
+        val zip = ArchiveExtractor.findZipLayout(file)
+        val embedded = if (zip == null) findEmbeddedArchive(file) ?: return null
+            else EmbeddedArchive(ArchiveFormat.ZIP, zip.shift)
+        val end = zip?.zipEnd ?: file.length()
+        val size = end - embedded.offset
+        if (embedded.offset <= 0L || size <= 0L) return null
+        RandomAccessFile(file, "rw").use { cache ->
+            var moved = 0L
+            while (moved < size) {
+                checkpoint()
+                val n = minOf(buffer.size.toLong(), size - moved).toInt()
+                cache.seek(embedded.offset + moved)
+                cache.readFully(buffer, 0, n)
+                cache.seek(moved)
+                cache.write(buffer, 0, n)
+                moved += n
+            }
+            cache.setLength(size)
+        }
+        return Prepared(file, embedded.format)
     }
 
     /** 文件中检测到的内嵌压缩包（前置数据 / 自解压伪装包） */
@@ -357,7 +411,7 @@ object ArchivePreparer {
         }
     }
 
-    private fun sizeOf(context: Context, uri: Uri): Long = try {
+    internal fun sizeOf(context: Context, uri: Uri): Long = try {
         context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
             if (afd.length > 0) afd.length else 0L
         } ?: 0L

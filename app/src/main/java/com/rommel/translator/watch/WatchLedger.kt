@@ -5,19 +5,20 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 
-/** 每个授权目录独立记录，只保存文件组指纹、第一次见到的时间和处理标记。 */
+/** 每个授权目录独立记录监听范围、文件组指纹、第一次见到的时间和处理标记。 */
 internal class WatchLedger(private val file: File) {
     companion object {
         const val MAX_FILES = 12_000
         const val MAX_HISTORY = 512
-        private const val VERSION = 2
+        private const val VERSION = 3
         // 手动解压、切换监听配置和扫描可能来自不同协程。锁内仅访问小型私有记录。
         private val lock = Any()
     }
 
     private class Snapshot(
         val active: MutableMap<String, WatchMark>,
-        val history: LinkedHashSet<String>
+        val history: LinkedHashSet<String>,
+        val scope: String
     )
 
     fun initialized(): Boolean = file.isFile
@@ -45,7 +46,8 @@ internal class WatchLedger(private val file: File) {
                     val id = input.readUTF()
                     if (id.length != 64 || id in result || !history.add(id)) return null
                 }
-                Snapshot(result, history).takeIf { input.read() == -1 }
+                val scope = if (version >= 3) input.readUTF() else ""
+                Snapshot(result, history, scope).takeIf { input.read() == -1 }
             }
         } catch (_: IOException) {
             null // 丢失或截断时重新登记已有文件，不能当作空目录。
@@ -53,10 +55,10 @@ internal class WatchLedger(private val file: File) {
     }
 
     fun write(marks: Map<String, WatchMark>) = synchronized(lock) {
-        save(marks, emptySet())
+        save(marks, emptySet(), "")
     }
 
-    private fun save(marks: Map<String, WatchMark>, history: Set<String>) {
+    private fun save(marks: Map<String, WatchMark>, history: Set<String>, scope: String) {
         require(marks.size <= MAX_FILES)
         require(history.size <= MAX_HISTORY)
         file.parentFile?.mkdirs()
@@ -71,11 +73,12 @@ internal class WatchLedger(private val file: File) {
             }
             out.writeInt(history.size)
             history.forEach(out::writeUTF)
+            out.writeUTF(scope)
         }
         if (!temp.renameTo(file)) throw IOException("无法保存监听清单")
     }
 
-    fun observe(groups: List<WatchGroup>, now: Long): Map<String, WatchMark> = synchronized(lock) {
+    fun observe(groups: List<WatchGroup>, now: Long, scope: String = ""): Map<String, WatchMark> = synchronized(lock) {
         val previous = load()
         // 下载器的临时文件或存储提供方的短暂缺项可能让一个旧包暂时不可见。
         var restored = false
@@ -87,8 +90,10 @@ internal class WatchLedger(private val file: File) {
                 }
             }
         }
-        val current = WatchPlanner.observe(previous?.active, groups, now)
-        if (restored || current != previous?.active) {
+        // 开启子目录监听或移除独立授权时，新增覆盖的旧包只登记，不触发解压和清理。
+        val changed = previous?.scope != scope
+        val current = WatchPlanner.observe(previous?.active, groups, now, changed)
+        if (changed || restored || current != previous?.active) {
             // 只记住处理过的指纹，最近消失的排在最前。未稳定的文件重新出现时重新计时。
             val history = linkedSetOf<String>()
             for ((id, mark) in previous?.active.orEmpty()) {
@@ -99,7 +104,7 @@ internal class WatchLedger(private val file: File) {
                 if (history.size == MAX_HISTORY) break
                 history.add(id)
             }
-            save(current, history)
+            save(current, history, scope)
         }
         current
     }
@@ -114,6 +119,6 @@ internal class WatchLedger(private val file: File) {
             marks[id] = WatchMark(0, true)
             changed = true
         }
-        if (changed) save(marks, snapshot.history)
+        if (changed) save(marks, snapshot.history, snapshot.scope)
     }
 }

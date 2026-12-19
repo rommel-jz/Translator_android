@@ -2,6 +2,7 @@ package com.rommel.translator.archive
 
 import java.io.File
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -18,11 +19,14 @@ object ZipNameEncoding {
     /** 对 ZIP 文件检测：只检查没有 UTF-8 标志位、也没有 Unicode 扩展字段的条目 */
     fun detect(file: File): Charset? = ArchiveExtractor.findZipLayout(file)?.let { detect(file, it) }
 
-    internal fun detect(file: File, layout: ArchiveExtractor.ZipLayout): Charset? {
+    internal fun detect(file: File, layout: ArchiveExtractor.ZipLayout): Charset? =
+        file.inputStream().use { detect(it.channel, layout) }
+
+    internal fun detect(channel: FileChannel, layout: ArchiveExtractor.ZipLayout): Charset? {
         val rawNames = ArrayList<ByteArray>()
         var sampled = 0
         try {
-            ZipCentralDirectory.visit(file, layout) { entry ->
+            ZipCentralDirectory.visit(channel, layout) { entry ->
                 if (entry.needsCharset) rawNames.add(entry.rawName)
                 ++sampled < 30
             }

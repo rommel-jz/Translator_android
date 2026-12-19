@@ -62,7 +62,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1066,6 +1065,10 @@ fun ExtractScreen() {
                         archive = archive,
                         selected = isSelected,
                         enabled = !latest.running && archive.volumeIssue == null,
+                        onWatch = {
+                            settingsPage = SettingsPage.WATCH
+                            selectedTab = TAB_SETTINGS
+                        },
                         onSelect = {
                             if (latest.error != null) taskDismissed = true
                             selected = if (isSelected) null else archive
@@ -1099,16 +1102,7 @@ fun ExtractScreen() {
                                     }
                                 }
                             }
-                            OutlinedTextField(
-                                value = password,
-                                onValueChange = { password = it },
-                                label = { Text("密码（可选）") },
-                                placeholder = { Text("留空可尝试密码本") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                            ArchivePasswordField(password, optional = true) { password = it }
                             Row(verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Button(
@@ -1117,11 +1111,12 @@ fun ExtractScreen() {
                                         taskDismissed = false
                                         ensureNotifPermission()
                                         val pwd = password.takeIf { it.isNotEmpty() }
-                                        if (pwd != null) PasswordVault.save(context, archive.name, pwd)
                                         ExtractService.start(context, ExtractRequest(
                                             archiveName = archive.name,
                                             format = archive.format,
                                             volumeUris = archive.volumes.map { it.uri },
+                                            manualVolumeKey = archive.volumes.firstOrNull()?.name
+                                                ?.let(VolumeResolver::retryVolumeKey),
                                             password = pwd,
                                             outputTreeUri = Uri.parse(uri),
                                             outputFolderName = outFolder

@@ -18,7 +18,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rommel.translator.archive.ExtractState
 import com.rommel.translator.archive.ManualCleanup
-import com.rommel.translator.archive.StorageCheck
 import com.rommel.translator.service.ExtractService
 
 /** 进行中突出进度，完成后保留一个主操作。 */
@@ -83,12 +82,13 @@ internal fun HomeTaskCard(
                 }
             }
             val title = when {
-                single != null -> single.name
                 hasApk -> "找到 ${status.apkCount} 个安装包"
                 hasOutput -> status.outputFolderName
                 else -> status.archiveName
             }
-            if (title.isNotEmpty()) {
+            if (single != null) {
+                ApkSummary(single)
+            } else if (title.isNotEmpty()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (hasApk) {
                         Box(
@@ -105,7 +105,6 @@ internal fun HomeTaskCard(
                         Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                         val subtitle = when {
-                            single != null -> "${StorageCheck.size(single.size)} · ${single.folder}"
                             hasApk -> status.outputFolderName
                             hasOutput -> status.archiveName
                             else -> ""
@@ -124,6 +123,7 @@ internal fun HomeTaskCard(
             if (status.batchSummary.isNotEmpty()) {
                 Text(status.batchSummary, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             }
+            RetryActions(status)
             if (sharing) Text("正在准备分享文件…", style = MaterialTheme.typography.bodySmall, color = colors.primary)
             if (hasApk) {
                 Row(
@@ -157,6 +157,9 @@ private fun RunningTask(status: ExtractState) {
         progress = { status.percent / 100f },
         modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp))
     )
+    if (status.transferText.isNotBlank() && !status.paused) {
+        Text(status.transferText, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+    }
     Column {
         if (status.archiveName.isNotBlank()) {
             Text(status.archiveName, maxLines = 1, overflow = TextOverflow.Ellipsis,

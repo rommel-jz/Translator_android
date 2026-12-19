@@ -9,6 +9,9 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
 import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 
 /** 预览条目 */
 data class PreviewEntry(
@@ -24,7 +27,8 @@ data class ArchivePreview(
     val totalCount: Int,
     val totalSize: Long,
     val truncated: Boolean,
-    val hasUnknownSize: Boolean = false
+    val hasUnknownSize: Boolean = false,
+    val largestFile: Long = totalSize
 )
 
 /**
@@ -32,6 +36,34 @@ data class ArchivePreview(
  * 纯 JVM 逻辑，便于单元测试。
  */
 object ArchivePreviewer {
+
+    /** 可定位的单文件直接读目录。返回 null 时流指针未移动，可继续走缓存路径。 */
+    internal fun listSeekable(
+        input: FileInputStream, expectedSize: Long, name: String, password: String?, limit: Int = 200
+    ): ArchivePreview? {
+        require(limit >= 0)
+        val match = ArchivePreparer.seekableMatch(input, expectedSize, name) ?: return null
+        val channel = input.channel
+        val result = Collector(limit)
+        when (match.format) {
+            ArchiveFormat.ZIP -> {
+                val layout = ArchiveExtractor.findZipLayout(match.endExclusive) { offset, size ->
+                    val buffer = ByteBuffer.allocate(size)
+                    while (buffer.hasRemaining()) {
+                        check(channel.read(buffer, offset + buffer.position()) > 0) { "ZIP 目录读取不完整" }
+                    }
+                    buffer.array()
+                } ?: return null
+                listZip(channel, layout, result)
+            }
+            ArchiveFormat.SEVEN_Z -> {
+                if (match.start != 0L) return null
+                list7z(SevenZFile.builder().setSeekableByteChannel(channel), password, result)
+            }
+            else -> return null
+        }
+        return result.build()
+    }
 
     fun list(
         file: File,
@@ -73,7 +105,7 @@ object ArchivePreviewer {
                 }
                 ArchiveFormat.RAR -> listRar(source, volumeFiles, result)
                 ArchiveFormat.SEVEN_Z -> try {
-                    list7z(source, password, result)
+                    list7z(SevenZFile.builder().setFile(source), password, result)
                 } catch (e: Exception) {
                     if ((e.message ?: "").contains("Bad 7z signature", ignoreCase = true)) {
                         throw IllegalStateException(
@@ -99,22 +131,28 @@ object ArchivePreviewer {
         private val entries = ArrayList<PreviewEntry>()
         private var count = 0
         private var totalSize = 0L
+        private var largestFile = 0L
         private var hasUnknownSize = false
 
         inline fun add(size: Long, encrypted: Boolean = false, name: () -> String) {
             count++
             if (size < 0) hasUnknownSize = true else totalSize = Math.addExact(totalSize, size)
+            largestFile = maxOf(largestFile, size)
             if (entries.size < limit) {
                 entries.add(PreviewEntry(name(), size.coerceAtLeast(-1), encrypted = encrypted))
             }
         }
 
-        fun build() = ArchivePreview(entries, count, totalSize, count > limit, hasUnknownSize)
+        fun build() = ArchivePreview(entries, count, totalSize, count > limit, hasUnknownSize, largestFile)
     }
 
     private fun listZip(file: File, layout: ArchiveExtractor.ZipLayout, result: Collector) {
-        val charset = ZipNameEncoding.detect(file, layout)
-        ZipCentralDirectory.visit(file, layout) { entry ->
+        file.inputStream().use { listZip(it.channel, layout, result) }
+    }
+
+    private fun listZip(channel: FileChannel, layout: ArchiveExtractor.ZipLayout, result: Collector) {
+        val charset = ZipNameEncoding.detect(channel, layout)
+        ZipCentralDirectory.visit(channel, layout) { entry ->
             if (!entry.isDirectory) result.add(entry.size, entry.encrypted) { entry.name(charset) }
             true
         }
@@ -156,8 +194,8 @@ object ArchivePreviewer {
         }
     }
 
-    private fun list7z(file: File, password: String?, result: Collector) {
-        val builder = SevenZFile.builder().setMaxMemoryLimitKb(decoderMemoryLimitKiB).setFile(file)
+    private fun list7z(builder: SevenZFile.Builder, password: String?, result: Collector) {
+        builder.setMaxMemoryLimitKb(decoderMemoryLimitKiB)
         if (!password.isNullOrEmpty()) builder.setPassword(password.toCharArray())
         builder.get().use { sz ->
             for (entry in sz.entries) {
@@ -189,7 +227,19 @@ object ArchivePreviewLoader {
         }
         try {
             val uris = archive.volumes.map { it.uri }.ifEmpty { listOf(archive.uri) }
-            val prepared = ArchivePreparer.prepare(
+            val prepared = if (uris.size == 1) {
+                val uri = uris.single()
+                val size = ArchivePreparer.sizeOf(context, uri)
+                val stream = context.contentResolver.openInputStream(uri) ?: error("无法读取文件：$uri")
+                stream.use { input ->
+                    if (input is FileInputStream) {
+                        ArchivePreviewer.listSeekable(input, size, archive.name, password, limit)?.let { return it }
+                    }
+                    ArchivePreparer.prepareStreams(
+                        listOf({ input }), listOf(size), archive.format, archive.name, workDir
+                    ) { }
+                }
+            } else ArchivePreparer.prepare(
                 context, uris, archive.format, archive.name, workDir
             ) { }
             return ArchivePreviewer.list(

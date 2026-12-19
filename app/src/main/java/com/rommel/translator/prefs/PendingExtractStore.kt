@@ -19,7 +19,7 @@ internal object PendingExtractStore {
 
     data class Batch(
         val requests: List<ExtractRequest>, val progress: BatchProgress,
-        val deleteSources: Boolean, val cleanupAfterInstall: Boolean
+        val deleteSources: Boolean, val cleanupAfterInstall: Boolean, val retry: Boolean
     )
     fun isWatched(context: Context) = store(context).getBoolean("watched", false)
 
@@ -28,7 +28,7 @@ internal object PendingExtractStore {
         return if (prefs.contains("pending")) prefs.getString("id", LEGACY) else null
     }
 
-    fun save(context: Context, requests: List<ExtractRequest>): String {
+    fun save(context: Context, requests: List<ExtractRequest>, retry: Boolean = false): String {
         val id = UUID.randomUUID().toString()
         val array = JSONArray()
         requests.forEach { request ->
@@ -43,10 +43,13 @@ internal object PendingExtractStore {
                 put("allowAutoInstall", request.allowAutoInstall)
                 put("watchToken", request.watchToken)
                 put("watchFingerprint", request.watchFingerprint)
+                put("watchParentDocId", request.watchParentDocId)
+                put("manualVolumeKey", request.manualVolumeKey)
             })
         }
         store(context).edit().putString("pending", array.toString()).putString("id", id)
             .putBoolean("watched", requests.any { it.watchToken != null })
+            .putBoolean("retry", retry)
             .putBoolean("deleteSources", SourceCleanup.enabled(context))
             .putBoolean("cleanupAfterInstall", InstallCleanup.enabled(context))
             .apply()
@@ -56,6 +59,7 @@ internal object PendingExtractStore {
     fun checkpoint(context: Context, id: String, progress: BatchProgress) {
         cursor(context).edit().putString("id", id).putInt("completed", progress.completed)
             .putInt("failed", progress.failed).putInt("partial", progress.partial)
+            .putString("retryState", progress.retryState)
             .putString("details", JSONArray(progress.details).toString()).commit()
     }
 
@@ -77,7 +81,9 @@ internal object PendingExtractStore {
                 outputParentDocId = obj.optString("outputParentDocId").takeIf { it.isNotEmpty() },
                 allowAutoInstall = obj.optBoolean("allowAutoInstall", false),
                 watchToken = obj.optString("watchToken").takeIf { it.isNotEmpty() },
-                watchFingerprint = obj.optString("watchFingerprint").takeIf { it.isNotEmpty() }
+                watchFingerprint = obj.optString("watchFingerprint").takeIf { it.isNotEmpty() },
+                watchParentDocId = obj.optString("watchParentDocId").takeIf { it.isNotEmpty() },
+                manualVolumeKey = obj.optString("manualVolumeKey").takeIf { it.isNotEmpty() }
             )
         }
         val saved = cursor(context)
@@ -85,12 +91,13 @@ internal object PendingExtractStore {
             val details = JSONArray(saved.getString("details", "[]"))
             BatchProgress(
                 saved.getInt("completed", 0), saved.getInt("failed", 0), saved.getInt("partial", 0),
-                (0 until details.length()).map { details.getString(it) }
+                (0 until details.length()).map { details.getString(it) },
+                saved.getString("retryState", "").orEmpty()
             )
         } else BatchProgress()
         val prefs = store(context)
         return Batch(requests, progress, prefs.getBoolean("deleteSources", false),
-            prefs.getBoolean("cleanupAfterInstall", false))
+            prefs.getBoolean("cleanupAfterInstall", false), prefs.getBoolean("retry", false))
     }
 
     fun clear(context: Context, id: String) {

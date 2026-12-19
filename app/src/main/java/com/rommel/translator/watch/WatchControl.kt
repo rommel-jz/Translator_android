@@ -17,7 +17,8 @@ internal data class WatchFolder(val uri: String, val name: String, val token: St
 internal data class WatchConfig(
     val enabled: Boolean = false,
     val folders: List<WatchFolder> = emptyList(),
-    val useDefault: Boolean = false
+    val useDefault: Boolean = false,
+    val includeSubfolders: Boolean = false
 )
 
 internal object WatchControl {
@@ -25,6 +26,11 @@ internal object WatchControl {
     val status = MutableStateFlow("")
 
     private fun prefs(context: Context) = context.getSharedPreferences("download_watch", Context.MODE_PRIVATE)
+
+    fun treeKey(folder: WatchFolder): Pair<String?, String> {
+        val tree = Uri.parse(folder.uri)
+        return tree.authority to DocumentsContract.getTreeDocumentId(tree)
+    }
 
     @Synchronized
     fun config(context: Context): StateFlow<WatchConfig> {
@@ -35,9 +41,9 @@ internal object WatchControl {
             val folders = (0 until array.length()).map {
                 val f = array.getJSONObject(it)
                 WatchFolder(f.getString("uri"), f.getString("name"), UUID.fromString(f.getString("token")).toString())
-            }
+            }.distinctBy(::treeKey)
             WatchConfig(prefs.getBoolean("enabled", false) && folders.isNotEmpty(), folders,
-                prefs.getBoolean("useDefault", false))
+                prefs.getBoolean("useDefault", false), prefs.getBoolean("includeSubfolders", false))
         }.getOrDefault(WatchConfig())
         return MutableStateFlow(saved).also { current = it }
     }
@@ -46,7 +52,7 @@ internal object WatchControl {
     fun save(context: Context, config: WatchConfig, dispatch: Boolean = true) {
         val before = this.config(context).value
         val enabled = config.enabled && config.folders.isNotEmpty()
-        val folders = config.folders.distinctBy { it.uri }.map { folder ->
+        val folders = config.folders.distinctBy(::treeKey).map { folder ->
             if (enabled && !before.enabled) folder.copy(token = UUID.randomUUID().toString()) else folder
         }
         val next = config.copy(enabled = enabled, folders = folders)
@@ -55,7 +61,8 @@ internal object WatchControl {
             array.put(JSONObject().put("uri", folder.uri).put("name", folder.name).put("token", folder.token))
         }
         prefs(context).edit().putString("folders", array.toString()).putBoolean("enabled", enabled)
-            .putBoolean("useDefault", config.useDefault).apply()
+            .putBoolean("useDefault", config.useDefault)
+            .putBoolean("includeSubfolders", config.includeSubfolders).apply()
         current!!.value = next
         if (!enabled) WatchInstallOffer.clear(context)
         if (enabled || before.enabled) {
@@ -66,6 +73,17 @@ internal object WatchControl {
 
     fun checkNow(context: Context) {
         if (config(context).value.enabled) ExtractService.configureWatch(context, true)
+    }
+
+    suspend fun refreshManualVolumes(context: Context, request: ExtractRequest): ExtractRequest {
+        val key = request.manualVolumeKey ?: return request
+        if (request.watchToken != null) return request
+        val tree = request.volumeUris.first()
+        val parent = request.outputParentDocId ?: DocumentsContract.getTreeDocumentId(tree)
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
+        val previous = request.volumeUris.map(DocumentsContract::getDocumentId)
+        val ids = WatchPlanner.retryVolumeIds(previous, listWatchFiles(context, children, key))
+        return request.copy(volumeUris = ids.map { DocumentsContract.buildDocumentUriUsingTree(tree, it) })
     }
 
     fun directory(context: Context) = File(context.noBackupFilesDir, "download_watch")
@@ -83,12 +101,16 @@ internal object WatchControl {
         val config = config(context).value
         val folder = config.folders.firstOrNull { it.token == token }
         check(config.enabled && folder != null) { "该文件夹已停止监听" }
+        val tree = Uri.parse(folder.uri)
+        val root = DocumentsContract.getTreeDocumentId(tree)
+        val parent = request.watchParentDocId ?: root
+        check(parent == root || config.includeSubfolders) { "已停止监听子文件夹" }
         check(sources.isNotEmpty() && sources.size == request.volumeUris.size && fingerprint(sources) == request.watchFingerprint) {
             "下载文件发生变化，将在稳定后重新检查"
         }
         if (checkGroup) {
-            val tree = Uri.parse(folder.uri)
-            val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+            // 输出到默认文件夹时仍然只在源文件所在的那一层核对分卷。
+            val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
             val key = WatchPlanner.groupKey(sources.first().name)
             val current = WatchPlanner.groups(listWatchFiles(context, uri, key)).singleOrNull()
             check(current?.fingerprint == request.watchFingerprint) { "分卷有变化或仍在下载，已保留原包" }

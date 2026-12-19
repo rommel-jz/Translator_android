@@ -55,8 +55,13 @@ data class ExtractRequest(
     val outputParentDocId: String? = null,
     val allowAutoInstall: Boolean = true,
     val watchToken: String? = null,
-    val watchFingerprint: String? = null
+    val watchFingerprint: String? = null,
+    val watchParentDocId: String? = null,
+    /** 仅首页、文件页从授权目录选择的分卷允许手动重试时补卷。 */
+    val manualVolumeKey: String? = null
 )
+
+data class FailedExtraction(val request: ExtractRequest, val needsPassword: Boolean)
 
 /** 后台解压进度状态（界面与服务共享） */
 data class ExtractState(
@@ -67,6 +72,7 @@ data class ExtractState(
     val percent: Int = 0,
     val stage: String = "",
     val currentFile: String = "",
+    val transferText: String = "",
     val outputFolderName: String = "",
     val outputTreeUri: Uri? = null,
     val outputUri: Uri? = null,
@@ -78,6 +84,7 @@ data class ExtractState(
     val batchIndex: Int = 0,
     val batchTotal: Int = 0,
     val batchSummary: String = "",
+    val failures: List<FailedExtraction> = emptyList(),
     val apks: List<ExtractedApk> = emptyList(),
     val apkCount: Int = 0,
     val autoInstallPending: Boolean = false

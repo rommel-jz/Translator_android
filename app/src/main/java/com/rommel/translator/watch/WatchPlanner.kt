@@ -2,6 +2,8 @@ package com.rommel.translator.watch
 
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.VolumeResolver
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.security.MessageDigest
 
 internal data class WatchFile(val id: String, val name: String, val size: Long, val modified: Long)
@@ -10,15 +12,21 @@ internal data class WatchGroup(
     val name: String,
     val format: ArchiveFormat,
     val parts: List<WatchFile>,
-    val fingerprint: String
+    val fingerprint: String,
+    val parentDocId: String? = null
 )
 
 internal data class WatchMark(val firstSeen: Long, val handled: Boolean)
+internal data class WatchScan(val groups: List<WatchGroup>, val waiting: String?)
+internal class WatchLimitExceeded(message: String) : Exception(message)
 
-/** 仅比较一个目录的元数据。等候期间不打开文件，也不保留上轮的文件列表。 */
+/** 只比较元数据，等候期间不打开文件，也不保留上轮的文件列表。 */
 internal object WatchPlanner {
     private const val STABLE_MS = 30_000L
     private const val HEX = "0123456789abcdef"
+    const val MAX_DEPTH = 3
+    const val MAX_DIRECTORIES = 128
+    private val extracted = Regex("""_extracted(?: *\(\d+\))*$""", RegexOption.IGNORE_CASE)
     private val temporary = Regex(
         """\.(?:crdownload|part|partial|tmp|temp|aria2|download|downloading|quarkdownloading|baiduyun\.p\.downloading|td(?:\.cfg)?|xltd|!qb)$""",
         RegexOption.IGNORE_CASE
@@ -29,13 +37,64 @@ internal object WatchPlanner {
 
     fun groupKey(name: String): String = VolumeResolver.groupKey(originalName(name, temporary.find(name)))
 
-    fun groups(files: List<WatchFile>): List<WatchGroup> {
+    /** 手动重试时只补卷，不能用同名新文件顶替已选文档，也不能遗漏未完成的卷。 */
+    fun retryVolumeIds(previous: List<String>, files: List<WatchFile>): List<String> {
+        val ids = files.mapTo(hashSetOf()) { it.id }
+        check(ids.containsAll(previous) && ids.size == files.size) { "原分卷已变化，请重新选择文件" }
+        check(files.none { temporary.containsMatchIn(it.name) }) { "请等待分卷下载完成后重试" }
+        if (ids.size == previous.size) return previous
+        var issue: String? = null
+        val group = groups(files) { issue = it }.singleOrNull()
+        check(group != null && group.parts.size == files.size) { issue ?: "请检查分卷是否完整或重复" }
+        return group.parts.map { it.id }
+    }
+
+    /**
+     * 目录分别分卷，整棵树共用一次基线。先登记根下的已有文件，之后新建子目录的首批文件
+     * 也会正常进入等待。超过限制时不把部分扫描误认为目录中其余文件均已消失。
+     */
+    suspend fun scan(
+        root: String,
+        recursive: Boolean,
+        excluded: Set<String>,
+        read: suspend (String, Int, (String, String) -> Unit) -> List<WatchFile>
+    ): WatchScan {
+        val pending = ArrayDeque<Pair<String, Int>>()
+        val visited = hashSetOf(root)
+        val result = mutableListOf<WatchGroup>()
+        var remaining = WatchLedger.MAX_FILES
+        var waiting: String? = null
+        pending.addLast(root to 0)
+        while (pending.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            val (parent, depth) = pending.removeFirst()
+            val files = read(parent, remaining) { id, name ->
+                if (recursive && depth < MAX_DEPTH && id.isNotBlank() && id !in excluded &&
+                    name.isNotBlank() && !name.startsWith('.') && !extracted.containsMatchIn(name) && visited.add(id)
+                ) {
+                    if (visited.size > MAX_DIRECTORIES) throw WatchLimitExceeded("目录太多")
+                    pending.addLast(id to depth + 1)
+                }
+            }
+            remaining -= files.size
+            if (remaining < 0) throw WatchLimitExceeded("文件太多")
+            result += groups(files, parent) { if (waiting == null) waiting = it }
+        }
+        return WatchScan(result, waiting)
+    }
+
+    fun groups(
+        files: List<WatchFile>,
+        parentDocId: String? = null,
+        onWaiting: (String) -> Unit = {}
+    ): List<WatchGroup> {
         val byName = HashMap<String, WatchFile>()
         for (file in files) {
             val pending = temporary.find(file.name)
             val name = originalName(file.name, pending)
             if (name.isBlank() || name.startsWith('.') || '/' in name || '\\' in name) continue
             if (!VolumeResolver.isProbeCandidate(name) && !VolumeResolver.isArchiveName(name)) continue
+            if (pending != null && VolumeResolver.isProbeCandidate(name)) onWaiting("等待下载完成 · $name")
             val key = name.lowercase()
             // 临时文件也占住对应的卷号。若 .003.tmp 仍在下载，不能先提交 .001 和 .002。
             byName[key] = if (pending != null || file.id.isBlank() || key in byName) {
@@ -51,17 +110,32 @@ internal object WatchPlanner {
             if (VolumeResolver.isProbeCandidate(file.name)) {
                 if (file.size <= 0) continue
                 val parts = listOf(file)
-                result += WatchGroup(file.name, ArchiveFormat.UNKNOWN, parts, fingerprint(parts, digest))
+                result += WatchGroup(file.name, ArchiveFormat.UNKNOWN, parts, fingerprint(parts, digest), parentDocId)
             } else archiveNames += file.name
         }
         for (group in VolumeResolver.groupNames(archiveNames)) {
-            if (group.volumeIssue != null) continue
+            val issue = group.volumeIssue
+            if (issue != null) {
+                val reason = issue.substringBefore('，').replace("缺少分卷", "等待分卷")
+                onWaiting("$reason · ${group.displayName}")
+                continue
+            }
             val names = group.names
-            if (names.size == 1 && VolumeResolver.isVolumePart(names.first())) continue
             val parts = names.map { byName.getValue(it.lowercase()) }
-            if (parts.any { it.size <= 0 }) continue
+            val unfinished = parts.firstOrNull { it.size <= 0 }
+            if (unfinished != null) {
+                onWaiting("等待下载完成 · ${unfinished.name}")
+                continue
+            }
+            if (names.size == 1 && VolumeResolver.isVolumePart(names.first())) {
+                // 数字后缀也可能只是年份等编号。
+                if (group.format != ArchiveFormat.UNKNOWN || names.first().substringAfterLast('.').startsWith("00")) {
+                    onWaiting("等待其他分卷 · ${group.displayName}")
+                }
+                continue
+            }
             if (parts.size > 1 && parts.distinctBy { it.id }.size != parts.size) continue
-            result += WatchGroup(group.displayName, group.format, parts, fingerprint(parts, digest))
+            result += WatchGroup(group.displayName, group.format, parts, fingerprint(parts, digest), parentDocId)
         }
         return result
     }
@@ -89,11 +163,12 @@ internal object WatchPlanner {
     fun observe(
         previous: Map<String, WatchMark>?,
         groups: List<WatchGroup>,
-        now: Long
+        now: Long,
+        scopeChanged: Boolean = false
     ): Map<String, WatchMark> = groups.associate { group ->
         val old = previous?.get(group.fingerprint)
         val mark = when {
-            old == null -> WatchMark(now, handled = previous == null)
+            old == null -> WatchMark(now, handled = previous == null || scopeChanged)
             !old.handled && now < old.firstSeen -> WatchMark(now, handled = false)
             else -> old
         }

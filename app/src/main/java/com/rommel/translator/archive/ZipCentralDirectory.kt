@@ -6,6 +6,8 @@ import org.apache.commons.compress.archivers.zip.ZipShort
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
+import java.nio.channels.Channels
+import java.nio.channels.FileChannel
 import java.nio.charset.Charset
 import java.util.zip.CRC32
 
@@ -35,28 +37,31 @@ internal object ZipCentralDirectory {
 
     /** 编码采样可返回 false 提前结束。遍历完整目录时要求条目数与字节数都匹配。 */
     fun visit(file: File, layout: ArchiveExtractor.ZipLayout, visitor: (Entry) -> Boolean) {
+        file.inputStream().use { visit(it.channel, layout, visitor) }
+    }
+
+    /** 通道由调用方持有，文件名采样与目录统计可复用同一份只读文档。 */
+    fun visit(channel: FileChannel, layout: ArchiveExtractor.ZipLayout, visitor: (Entry) -> Boolean) {
         var remaining = layout.centralSize
         var count = 0L
         val header = ByteArray(HEADER_SIZE)
-        file.inputStream().use { stream ->
-            stream.channel.position(layout.centralOffset)
-            val input = DataInputStream(stream.buffered(64 * 1024))
-            while (remaining > 0) {
-                if (remaining < HEADER_SIZE || count >= layout.entryCount) invalid()
-                input.readFully(header)
-                if (ZipLong.getValue(header) != 0x02014b50L) invalid()
-                val nameLength = ZipShort.getValue(header, 28)
-                val extraLength = ZipShort.getValue(header, 30)
-                val commentLength = ZipShort.getValue(header, 32)
-                remaining -= HEADER_SIZE + nameLength + extraLength + commentLength
-                if (nameLength == 0 || remaining < 0) invalid()
-                val name = ByteArray(nameLength).also(input::readFully)
-                val extra = ByteArray(extraLength).also(input::readFully)
-                if (input.skipBytes(commentLength) != commentLength) invalid()
-                val entry = parse(header, name, extra, layout)
-                if (!visitor(entry)) return
-                count++
-            }
+        channel.position(layout.centralOffset)
+        val input = DataInputStream(Channels.newInputStream(channel).buffered(64 * 1024))
+        while (remaining > 0) {
+            if (remaining < HEADER_SIZE || count >= layout.entryCount) invalid()
+            input.readFully(header)
+            if (ZipLong.getValue(header) != 0x02014b50L) invalid()
+            val nameLength = ZipShort.getValue(header, 28)
+            val extraLength = ZipShort.getValue(header, 30)
+            val commentLength = ZipShort.getValue(header, 32)
+            remaining -= HEADER_SIZE + nameLength + extraLength + commentLength
+            if (nameLength == 0 || remaining < 0) invalid()
+            val name = ByteArray(nameLength).also(input::readFully)
+            val extra = ByteArray(extraLength).also(input::readFully)
+            if (input.skipBytes(commentLength) != commentLength) invalid()
+            val entry = parse(header, name, extra, layout)
+            if (!visitor(entry)) return
+            count++
         }
         if (count != layout.entryCount) invalid()
     }
