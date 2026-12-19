@@ -19,9 +19,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rommel.translator.prefs.ExtractionOptions
+import com.rommel.translator.watch.WatchControl
 
 internal enum class SettingsPage(val title: String, val icon: ImageVector) {
     FOLDERS("文件夹与收藏", Icons.Outlined.Star),
+    WATCH("下载后自动解压", Icons.Outlined.Search),
     CLEANUP("空间与清理", Icons.Outlined.Delete),
     PASSWORDS("密码本", Icons.Outlined.Lock),
     OPENING("打开与接收", Icons.Outlined.Share),
@@ -35,6 +37,7 @@ internal fun SettingsHome(
     incoming: Boolean, version: String, onOpen: (SettingsPage) -> Unit
 ) {
     val context = LocalContext.current
+    val watch by WatchControl.config(context).collectAsState()
     val colors = MaterialTheme.colorScheme
     Surface(shape = RoundedCornerShape(20.dp), color = colors.surface) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -57,9 +60,10 @@ internal fun SettingsHome(
             for (page in SettingsPage.entries) {
                 val summary = when (page) {
                     SettingsPage.FOLDERS -> folder.ifBlank { "未设置" }
+                    SettingsPage.WATCH -> if (watch.enabled) "已开启 · ${watch.folders.size} 个文件夹" else "选择要监听的文件夹"
                     SettingsPage.CLEANUP -> if (automaticCleanup) "自动清理已开" else "查看可清理文件"
                     SettingsPage.PASSWORDS -> "$passwords 条"
-                    SettingsPage.OPENING -> if (incoming) "自动解压已开" else "手动解压"
+                    SettingsPage.OPENING -> if (incoming) "外部分享时自动解压" else "从其他应用打开或分享"
                     SettingsPage.BACKGROUND -> if (overlay) "悬浮窗已开" else "悬浮窗已关"
                     SettingsPage.ABOUT -> version
                 }

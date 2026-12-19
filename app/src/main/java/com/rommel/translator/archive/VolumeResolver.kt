@@ -99,6 +99,8 @@ object VolumeResolver {
         return if (candidate != name && isArchiveOrPart(candidate)) candidate else name
     }
 
+    internal fun groupKey(name: String): String = keyOf(logicalName(name)).group
+
     fun isArchiveName(name: String): Boolean = isArchiveOrPart(logicalName(name))
 
     /** 分组结果（纯文件名，不含 Uri，便于在 JVM 单元测试中直接验证） */

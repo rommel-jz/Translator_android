@@ -61,6 +61,10 @@ import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
 import com.rommel.translator.prefs.RecentExtract
 import com.rommel.translator.prefs.RecentExtractStore
+import com.rommel.translator.watch.DownloadMonitor
+import com.rommel.translator.watch.WatchControl
+import com.rommel.translator.watch.WatchInstallOffer
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -79,6 +83,9 @@ class ExtractService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var job: Job? = null
     @Volatile private var cancelled = false
+    private var monitor: DownloadMonitor? = null
+    private var watchJob: Job? = null
+    private var watchBatch = false
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -113,15 +120,29 @@ class ExtractService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_WATCH_OFF -> {
+                val config = WatchControl.config(this).value
+                if (config.enabled) WatchControl.save(this, config.copy(enabled = false), dispatch = false)
+                syncWatch()
+                return restartMode()
+            }
+            ACTION_WATCH, null -> {
+                syncWatch()
+                // 系统重建常驻服务时，优先恢复中断的队列。
+                if (monitor != null && job == null && !ManualCleanup.active.value) {
+                    PendingExtractStore.currentId(this)?.let { beginQueue(it) }
+                }
+                return restartMode()
+            }
             ACTION_CANCEL -> {
                 cancelled = true
-                job?.cancel() ?: stopSelf()
-                return START_NOT_STICKY
+                job?.cancel() ?: stopIfIdle()
+                return restartMode()
             }
             ACTION_PAUSE -> {
                 if (job?.isActive != true) {
-                    stopSelf()
-                    return START_NOT_STICKY
+                    stopIfIdle()
+                    return restartMode()
                 }
                 paused = !paused
                 val st = ExtractStatus.state.value
@@ -134,30 +155,30 @@ class ExtractService : Service() {
                     updateNotification("解压中", st.percent)
                     updateOverlay("解压中", st.percent, st.currentFile)
                 }
-                return START_NOT_STICKY
+                return restartMode()
             }
             ACTION_OVERLAY_ENABLE -> {
                 overlayEnabled = true
                 overlayDismissedInBackground = false
-                if (job?.isActive == true) showOverlayCompat() else if (job == null) stopSelf()
-                return START_NOT_STICKY
+                if (job?.isActive == true) showOverlayCompat() else stopIfIdle()
+                return restartMode()
             }
             ACTION_OVERLAY_DISABLE -> {
                 overlayEnabled = false
                 hideOverlayCompat()
-                if (job == null) stopSelf()
-                return START_NOT_STICKY
+                stopIfIdle()
+                return restartMode()
             }
             ACTION_OVERLAY_SHOW -> {
                 overlayEnabled = getSharedPreferences("extract_prefs", MODE_PRIVATE)
                     .getBoolean("overlay_enabled", false)
-                if (job?.isActive == true) showOverlayCompat() else if (job == null) stopSelf()
-                return START_NOT_STICKY
+                if (job?.isActive == true) showOverlayCompat() else stopIfIdle()
+                return restartMode()
             }
             ACTION_OVERLAY_HIDE -> {
                 hideOverlayCompat()
-                if (job == null) stopSelf()
-                return START_NOT_STICKY
+                stopIfIdle()
+                return restartMode()
             }
             ACTION_TEST_NOTIFICATION -> {
                 ensureChannel()
@@ -171,33 +192,103 @@ class ExtractService : Service() {
                     .setContentIntent(openAppIntent())
                     .build()
                 nm.notify(NOTIF_FINAL_ID, notif)
-                if (job == null) stopSelf()
-                return START_NOT_STICKY
+                stopIfIdle()
+                return restartMode()
             }
             ACTION_START -> {
-                // 只允许一个队列使用私有工作目录，重复的启动指令不会打断当前任务。
-                if (job != null) return START_REDELIVER_INTENT
                 val id = intent.getStringExtra(EXTRA_BATCH)
-                if (id == null || id != PendingExtractStore.currentId(this) || ManualCleanup.active.value) {
-                    stopSelf(startId)
-                    return START_NOT_STICKY
-                }
-                ExtractStatus.update { ExtractState(running = true, stage = "准备解压") }
-                val overlayPrefs = getSharedPreferences("extract_prefs", MODE_PRIVATE)
-                overlayEnabled = overlayPrefs.getBoolean("overlay_enabled", false)
-                overlayLevel = overlayPrefs.getInt("overlay_level", 1).coerceIn(0, 3)
-                overlayDismissedInBackground = false
-                paused = false
-                startForegroundCompat("准备解压", 0)
-                mainHandler.removeCallbacks(overlaySyncRunnable)
-                mainHandler.post(overlaySyncRunnable)
-                cancelled = false
-                job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) { runQueue(id) }
-                job?.start()
-                return START_REDELIVER_INTENT
+                if (job == null && id != null && id == PendingExtractStore.currentId(this) && !ManualCleanup.active.value) {
+                    beginQueue(id)
+                    if (monitor == null && WatchControl.config(this).value.enabled) syncWatch()
+                } else stopIfIdle()
+                return restartMode()
             }
         }
-        return START_NOT_STICKY
+        return restartMode()
+    }
+
+    private fun restartMode() = when {
+        // 监听常驻时按持久队列恢复，避免进程重建后再次执行已经完成的暂停或取消指令。
+        monitor != null -> START_STICKY
+        job != null -> START_REDELIVER_INTENT
+        else -> START_NOT_STICKY
+    }
+
+    private fun stopIfIdle() {
+        if (job != null || monitor != null) return
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /** 复用同一个前台服务和单任务队列，监听器无需从后台另启解压服务。 */
+    private fun syncWatch() {
+        val config = WatchControl.config(this).value
+        if (!config.enabled || monitor?.config != config || watchJob?.isActive != true) {
+            watchJob?.cancel()
+            monitor = null
+            if (config.enabled) {
+                val next = DownloadMonitor(applicationContext, config)
+                monitor = next
+                watchJob = scope.launch {
+                    try {
+                        next.run { requests ->
+                            if (monitor !== next || job != null || ExtractStatus.state.value.running ||
+                                PendingExtractStore.currentId(this@ExtractService) != null) false
+                            else {
+                                beginQueue(PendingExtractStore.save(this@ExtractService, requests))
+                                true
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        WatchControl.status.value = "监听已中断，请进入设置重新检查"
+                    }
+                }
+            } else if (watchBatch) {
+                cancelled = true
+                job?.cancel()
+            }
+        } else monitor?.refresh()
+        if (job == null) idleOrStop()
+    }
+
+    private fun idleOrStop() {
+        val active = monitor ?: return stopIfIdle()
+        ensureChannel()
+        val stop = PendingIntent.getService(
+            this, 3, Intent(this, ExtractService::class.java).setAction(ACTION_WATCH_OFF),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_extract)
+            .setContentTitle("译盒 · 下载后自动解压")
+            .setContentText("正在监听 ${active.config.folders.size} 个文件夹")
+            .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
+            .setContentIntent(openAppIntent())
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止监听", stop)
+            .build()
+        val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        ServiceCompat.startForeground(this, NOTIF_ID, notification, type)
+        active.refresh()
+    }
+
+    private fun beginQueue(id: String) {
+        ExtractStatus.update { ExtractState(running = true, stage = "准备解压") }
+        val prefs = getSharedPreferences("extract_prefs", MODE_PRIVATE)
+        overlayEnabled = prefs.getBoolean("overlay_enabled", false)
+        overlayLevel = prefs.getInt("overlay_level", 1).coerceIn(0, 3)
+        overlayDismissedInBackground = false
+        paused = false
+        startForegroundCompat("准备解压", 0)
+        mainHandler.removeCallbacks(overlaySyncRunnable)
+        mainHandler.post(overlaySyncRunnable)
+        cancelled = false
+        WatchInstallOffer.clear(this)
+        watchBatch = PendingExtractStore.isWatched(this)
+        // 先进入 runQueue 的 try/finally，再调度到 IO，立即取消也能清理状态并回到监听。
+        job = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { runQueue(id) }
     }
 
     override fun onDestroy() {
@@ -218,7 +309,9 @@ class ExtractService : Service() {
         val apps = mutableListOf<ExtractedApk>()
         var appCount = 0
         try {
+            kotlinx.coroutines.yield()
             val batch = PendingExtractStore.load(this, id) ?: error("未找到解压队列")
+            if (watchBatch) WatchControl.noteQueued(this, batch.requests)
             total = batch.requests.size
             stats = batch.progress
             val autoInstall = stats.completed == 0 && batch.requests.all { it.allowAutoInstall } &&
@@ -241,6 +334,7 @@ class ExtractService : Service() {
                 }
                 if (total > 1) PendingExtractStore.checkpoint(this, id, stats)
             }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val summary = if (total > 1) stats.summary(total) else ""
             if (total > 1) end = ExtractState(done = stats.succeeded + stats.partial > 0)
             end = end.copy(
@@ -248,7 +342,7 @@ class ExtractService : Service() {
                 stage = if (total > 1) "批量解压完成" else end.stage,
                 percent = if (total > 1) 100 else end.percent,
                 apks = apps.toList(), apkCount = appCount,
-                autoInstallPending = stats.shouldOfferInstall(autoInstall, appCount) && apps.size == 1 &&
+                autoInstallPending = stats.shouldOfferInstall(autoInstall, appCount) && apps.singleOrNull()?.let { it.modified > 0 } == true &&
                     ExtractionOptions.enabled(this, ExtractionOptions.INSTALL)
             )
         } catch (e: CancellationException) {
@@ -266,20 +360,23 @@ class ExtractService : Service() {
                     PendingExtractStore.clear(this@ExtractService, id)
                     val result = end
                     val target = result.outputUri?.takeIf { total == 1 }
+                    val installOffer = id.takeIf { watchBatch && result.autoInstallPending && target != null }
+                    if (installOffer != null) WatchInstallOffer.save(this@ExtractService, installOffer, result)
                     runCatching {
                         postFinalNotification(
-                            result.stage, result.batchSummary.ifEmpty {
+                            if (result.autoInstallPending) "解压完成 · 点此确认安装" else result.stage,
+                            if (result.autoInstallPending) result.apks.single().name else result.batchSummary.ifEmpty {
                                 result.error ?: if (target == null) result.archiveName else "已解压到：${result.outputFolderName}（点击查看）"
                             },
                             result.outputTreeUri?.toString(), target?.let(DocumentsContract::getDocumentId),
-                            result.outputFolderName
+                            result.outputFolderName, installOffer
                         )
                     }
                 }
                 job = null
-                ServiceCompat.stopForeground(this@ExtractService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                watchBatch = false
                 ExtractStatus.update { end }
+                if (scope.isActive) idleOrStop()
             }
         }
     }
@@ -311,6 +408,10 @@ class ExtractService : Service() {
             val deleteRequested = batch.deleteSources && SourceCleanup.enabled(this@ExtractService)
             val nestedEnabled = ExtractionOptions.enabled(this@ExtractService, ExtractionOptions.NESTED)
             val sources = req.volumeUris.mapNotNull { CleanupDocuments.snapshot(this@ExtractService, it) }
+            WatchControl.verify(this@ExtractService, req, sources)
+            if (req.watchToken == null && sources.size == req.volumeUris.size) runCatching {
+                WatchControl.noteManual(this@ExtractService, sources)
+            }
             // 伪装包可能只需暂存很短的尾部，不能按整段视频大小拒绝。
             if (req.volumeUris.size > 1 || !VolumeResolver.isProbeCandidate(req.archiveName)) {
                 StorageCheck.check(sources.sumOf { it.size }, workDir, "临时存储")
@@ -411,6 +512,10 @@ class ExtractService : Service() {
                 }
             } else NestedExtractor.Result(0, 0)
             val complete = outerComplete && nested.skipped == 0
+            if (req.watchToken != null) {
+                val latest = req.volumeUris.mapNotNull { CleanupDocuments.snapshot(this@ExtractService, it) }
+                WatchControl.verify(this@ExtractService, req, latest, checkGroup = false)
+            }
             ensureActive()
             waitIfPaused()
 
@@ -455,6 +560,10 @@ class ExtractService : Service() {
                     updateOverlay("写入输出目录", mapped)
                 }
                 ensureActive()
+                if (req.watchToken != null) {
+                    val latest = req.volumeUris.mapNotNull { CleanupDocuments.snapshot(this@ExtractService, it) }
+                    WatchControl.verify(this@ExtractService, req, latest)
+                }
                 val deferred = SourceCleanup.sourcesForInstall(sources, deleteAfterExtract)
                 if (log != null && !log.register(output, deferred, if (deleteAfterExtract) 0 else req.volumeUris.size, trackForInstall)) {
                     stage += if (trackForInstall) "，无法登记安装后清理" else "，未登记清理清单"
@@ -823,7 +932,8 @@ class ExtractService : Service() {
         text: String,
         openResultTree: String? = null,
         openResultDoc: String? = null,
-        openResultTitle: String? = null
+        openResultTitle: String? = null,
+        installOffer: String? = null
     ) {
         ensureChannel()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -834,6 +944,7 @@ class ExtractService : Service() {
                 putExtra(IntentExtras.EXTRA_RESULT_TREE, openResultTree)
                 putExtra(IntentExtras.EXTRA_RESULT_DOC, openResultDoc)
                 putExtra(IntentExtras.EXTRA_RESULT_TITLE, openResultTitle ?: "解压结果")
+                if (installOffer != null) putExtra(WatchInstallOffer.EXTRA, installOffer)
             }
             PendingIntent.getActivity(
                 this, 2, resultIntent,
@@ -865,6 +976,8 @@ class ExtractService : Service() {
         private const val CHANNEL_ID = "extract_progress"
         private const val NOTIF_ID = 1001
         private const val NOTIF_FINAL_ID = 1002
+        private const val ACTION_WATCH = "com.rommel.translator.action.WATCH_DOWNLOADS"
+        private const val ACTION_WATCH_OFF = "com.rommel.translator.action.STOP_WATCH"
         private const val ACTION_START = "com.rommel.translator.action.START_EXTRACT"
         private const val ACTION_CANCEL = "com.rommel.translator.action.CANCEL_EXTRACT"
         private const val ACTION_PAUSE = "com.rommel.translator.action.PAUSE_EXTRACT"
@@ -875,6 +988,16 @@ class ExtractService : Service() {
         private const val ACTION_TEST_NOTIFICATION = "com.rommel.translator.action.TEST_NOTIFICATION"
         private const val EXTRA_BATCH = "batch"
         private const val MAX_APKS = 50
+
+        internal fun configureWatch(context: Context, enabled: Boolean) {
+            val intent = Intent(context, ExtractService::class.java).setAction(ACTION_WATCH)
+            try {
+                if (enabled) ContextCompat.startForegroundService(context, intent)
+                else context.startService(intent)
+            } catch (_: Exception) {
+                WatchControl.status.value = "监听未启动，请重新打开译盒"
+            }
+        }
 
         fun start(context: Context, request: ExtractRequest) = startBatch(context, listOf(request))
 

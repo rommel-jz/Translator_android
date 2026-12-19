@@ -1,0 +1,119 @@
+package com.rommel.translator.watch
+
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.IOException
+
+/** 每个授权目录独立记录，只保存文件组指纹、第一次见到的时间和处理标记。 */
+internal class WatchLedger(private val file: File) {
+    companion object {
+        const val MAX_FILES = 12_000
+        const val MAX_HISTORY = 512
+        private const val VERSION = 2
+        // 手动解压、切换监听配置和扫描可能来自不同协程。锁内仅访问小型私有记录。
+        private val lock = Any()
+    }
+
+    private class Snapshot(
+        val active: MutableMap<String, WatchMark>,
+        val history: LinkedHashSet<String>
+    )
+
+    fun initialized(): Boolean = file.isFile
+
+    fun read(): Map<String, WatchMark>? = synchronized(lock) { load()?.active }
+
+    private fun load(): Snapshot? {
+        if (!file.isFile) return null
+        return try {
+            DataInputStream(file.inputStream().buffered()).use { input ->
+                val version = input.readInt()
+                if (version !in 1..VERSION) return null
+                val count = input.readInt()
+                if (count !in 0..MAX_FILES) return null
+                val result = HashMap<String, WatchMark>(count)
+                repeat(count) {
+                    val id = input.readUTF()
+                    if (id.length != 64 || id in result) return null
+                    result[id] = WatchMark(input.readLong(), input.readBoolean())
+                }
+                val history = linkedSetOf<String>()
+                val historyCount = if (version == 1) 0 else input.readInt()
+                if (historyCount !in 0..MAX_HISTORY) return null
+                repeat(historyCount) {
+                    val id = input.readUTF()
+                    if (id.length != 64 || id in result || !history.add(id)) return null
+                }
+                Snapshot(result, history).takeIf { input.read() == -1 }
+            }
+        } catch (_: IOException) {
+            null // 丢失或截断时重新登记已有文件，不能当作空目录。
+        }
+    }
+
+    fun write(marks: Map<String, WatchMark>) = synchronized(lock) {
+        save(marks, emptySet())
+    }
+
+    private fun save(marks: Map<String, WatchMark>, history: Set<String>) {
+        require(marks.size <= MAX_FILES)
+        require(history.size <= MAX_HISTORY)
+        file.parentFile?.mkdirs()
+        val temp = File(file.parentFile, file.name + ".tmp")
+        DataOutputStream(temp.outputStream().buffered()).use { out ->
+            out.writeInt(VERSION)
+            out.writeInt(marks.size)
+            for ((id, mark) in marks) {
+                out.writeUTF(id)
+                out.writeLong(mark.firstSeen)
+                out.writeBoolean(mark.handled)
+            }
+            out.writeInt(history.size)
+            history.forEach(out::writeUTF)
+        }
+        if (!temp.renameTo(file)) throw IOException("无法保存监听清单")
+    }
+
+    fun observe(groups: List<WatchGroup>, now: Long): Map<String, WatchMark> = synchronized(lock) {
+        val previous = load()
+        // 下载器的临时文件或存储提供方的短暂缺项可能让一个旧包暂时不可见。
+        var restored = false
+        if (previous != null && previous.history.isNotEmpty()) {
+            for (group in groups) {
+                if (previous.history.remove(group.fingerprint)) {
+                    previous.active[group.fingerprint] = WatchMark(0, true)
+                    restored = true
+                }
+            }
+        }
+        val current = WatchPlanner.observe(previous?.active, groups, now)
+        if (restored || current != previous?.active) {
+            // 只记住处理过的指纹，最近消失的排在最前。未稳定的文件重新出现时重新计时。
+            val history = linkedSetOf<String>()
+            for ((id, mark) in previous?.active.orEmpty()) {
+                if (mark.handled && id !in current) history.add(id)
+                if (history.size == MAX_HISTORY) break
+            }
+            for (id in previous?.history.orEmpty()) {
+                if (history.size == MAX_HISTORY) break
+                history.add(id)
+            }
+            save(current, history)
+        }
+        current
+    }
+
+    fun markHandled(ids: Collection<String>) = synchronized(lock) {
+        val snapshot = load() ?: return
+        val marks = snapshot.active
+        var changed = false
+        for (id in ids) {
+            if (marks[id]?.handled == true || id in snapshot.history) continue
+            if (id !in marks && marks.size >= MAX_FILES) continue
+            marks[id] = WatchMark(0, true)
+            changed = true
+        }
+        if (changed) save(marks, snapshot.history)
+    }
+}

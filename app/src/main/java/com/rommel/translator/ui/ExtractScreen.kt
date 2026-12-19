@@ -12,7 +12,7 @@ import android.provider.DocumentsContract
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,13 +38,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -71,6 +70,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import com.rommel.translator.AppEvents
+import com.rommel.translator.AppForegroundState
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.IncomingBatch
 import com.rommel.translator.IncomingFileBus
@@ -91,7 +91,6 @@ import com.rommel.translator.prefs.ExtractionOptions
 import com.rommel.translator.prefs.FolderPrefs
 import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
-import com.rommel.translator.prefs.RecentExtract
 import com.rommel.translator.prefs.RecentExtractStore
 import com.rommel.translator.service.ExtractService
 import com.rommel.translator.update.UpdateInfo
@@ -134,7 +133,8 @@ fun ExtractScreen() {
     }
     var folderName by remember(treeUriString) { mutableStateOf("") }
     var archives by remember(treeUriString) { mutableStateOf<List<ArchiveFile>>(emptyList()) }
-    var loading by remember(treeUriString) { mutableStateOf(false) }
+    var loading by remember(treeUriString) { mutableStateOf(treeUriString != null) }
+    var scanFailed by remember(treeUriString) { mutableStateOf(false) }
     var refreshKey by remember { mutableStateOf(0) }
     var selected by remember(treeUriString) { mutableStateOf<ArchiveFile?>(null) }
     var password by remember(treeUriString) { mutableStateOf("") }
@@ -142,6 +142,7 @@ fun ExtractScreen() {
     var message by remember { mutableStateOf<String?>(null) }
     var browserTarget by rememberSaveable(stateSaver = browserTargetSaver) { mutableStateOf<BrowserTarget?>(null) }
     var settingsPage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+    var cleanupFromWatch by rememberSaveable { mutableStateOf(false) }
     var selectedTab by rememberSaveable { mutableStateOf(0) }
     var autoExtractIncoming by remember {
         mutableStateOf(
@@ -152,7 +153,9 @@ fun ExtractScreen() {
     var previewLoading by remember { mutableStateOf(false) }
     var previewInfo by remember { mutableStateOf<ArchivePreview?>(null) }
     var previewArchiveName by remember { mutableStateOf("") }
-    var deleteConfirm by remember { mutableStateOf(false) }
+    var deleteConfirm by remember(status.running, status.outputUri) { mutableStateOf(false) }
+    var taskDismissed by remember(status.running, status.outputUri, status.stage) { mutableStateOf(false) }
+    var resultFirst by remember(incomingFile) { mutableStateOf(false) }
     var sharingResult by remember { mutableStateOf(false) }
     var recentList by remember { mutableStateOf(RecentExtractStore.list(context)) }
     var vaultEntries by remember { mutableStateOf(PasswordVault.entries(context)) }
@@ -358,20 +361,21 @@ fun ExtractScreen() {
     }
 
     LaunchedEffect(treeUriString, refreshKey, resumeTick, selectedTab, browserTarget) {
-        if (selectedTab != TAB_HOME || browserTarget != null) return@LaunchedEffect
+        if (selectedTab != TAB_HOME || browserTarget != null || !AppForegroundState.isForeground) return@LaunchedEffect
         val s = treeUriString ?: return@LaunchedEffect
         loading = true
         val uri = Uri.parse(s)
-        val list = withContext(Dispatchers.IO) {
-            runCatching { SafFileRepository.listArchiveFiles(context, uri) }.getOrDefault(emptyList())
+        val scan = withContext(Dispatchers.IO) {
+            runCatching { SafFileRepository.listArchiveFiles(context, uri) }
         }
+        val list = scan.getOrDefault(emptyList())
+        scanFailed = scan.isFailure
         archives = list
         // 目录刷新后同步已补齐的分卷，首卷后来加入时也保留选择。
         selected = selected?.let { previous ->
             list.firstOrNull { it.name == previous.name && it.volumes.any { part -> part.uri == previous.uri } }
         }
         loading = false
-        message = if (list.isEmpty()) "该文件夹里没有找到可解压的文件" else null
     }
 
     // 启动时：初始化默认文件夹、恢复未完成任务、自动检查更新
@@ -524,38 +528,40 @@ fun ExtractScreen() {
     }
 
     val detail = settingsPage.takeIf { selectedTab == TAB_SETTINGS }
-    BackHandler(enabled = detail != null) { settingsPage = null }
+    fun leaveSettingsPage() {
+        settingsPage = if (detail == SettingsPage.CLEANUP && cleanupFromWatch) SettingsPage.WATCH else null
+        cleanupFromWatch = false
+    }
+    BackHandler(enabled = detail != null) { leaveSettingsPage() }
     val pageScroll = key(selectedTab, detail) { rememberScrollState() }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         // 渐变头部
         Box(
+            contentAlignment = Alignment.CenterStart,
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Brush.linearGradient(listOf(HeaderStart, HeaderEnd)))
-                .padding(horizontal = 20.dp, vertical = 18.dp)
+                .heightIn(min = 64.dp)
+                .padding(horizontal = 20.dp, vertical = if (selectedTab == TAB_HOME) 8.dp else 18.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (detail != null) {
-                    TextButton(onClick = { settingsPage = null }) {
+                    TextButton(onClick = { leaveSettingsPage() }) {
                         Text("← 返回", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
                 }
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        detail?.title ?: if (selectedTab == TAB_SETTINGS) "设置" else "译盒",
-                        color = Color.White,
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    if (selectedTab == TAB_HOME) {
-                        Text("解压 · 翻译工具箱", color = Color.White.copy(alpha = 0.86f),
-                            style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
+                Text(
+                    detail?.title ?: if (selectedTab == TAB_SETTINGS) "设置" else "译盒",
+                    modifier = Modifier.weight(1f),
+                    color = Color.White,
+                    style = if (selectedTab == TAB_HOME) MaterialTheme.typography.headlineSmall
+                        else MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold
+                )
                 if (selectedTab == TAB_HOME && treeUriString != null) {
                     TextButton(onClick = { refreshKey++ }) {
                         Text("刷新", color = Color.White, fontWeight = FontWeight.SemiBold)
@@ -577,7 +583,7 @@ fun ExtractScreen() {
                         automaticCleanup = InstallCleanup.enabled(context) || SourceCleanup.enabled(context),
                         incoming = autoExtractIncoming,
                         version = if (updateInfo != null) "有新版本" else "v${UpdateManager.currentVersionName(context)}",
-                        onOpen = { message = null; settingsPage = it }
+                        onOpen = { message = null; cleanupFromWatch = false; settingsPage = it }
                     )
                     SettingsPage.FOLDERS -> {
                         message?.let {
@@ -762,6 +768,10 @@ fun ExtractScreen() {
                             }
                         }
                     }
+                    SettingsPage.WATCH -> WatchSettings(treeUriString) {
+                        cleanupFromWatch = true
+                        settingsPage = SettingsPage.CLEANUP
+                    }
                     SettingsPage.CLEANUP -> CleanupSettings()
                     SettingsPage.PASSWORDS -> PasswordSettings(vaultEntries) { vaultEntries = it }
                     SettingsPage.OPENING -> OpeningSettings(autoExtractIncoming) { autoExtractIncoming = it }
@@ -898,11 +908,29 @@ fun ExtractScreen() {
             }
         } else {
             val homeList = key(treeUriString) { rememberLazyListState() }
-            val showProgress = status.running || status.done || status.batchSummary.isNotEmpty() ||
-                status.error != null || status.stage == "已取消"
-            val headerCount = if (showProgress) 2 else 1
-            LaunchedEffect(status.running, incomingFile) {
-                if (status.running || incomingFile != null) homeList.scrollToItem(0)
+            val latest = status
+            val hasResult = latest.done || latest.batchSummary.isNotEmpty() || latest.stage == "已取消"
+            val showTask = latest.running || !taskDismissed && (incomingFile == null || resultFirst) &&
+                (latest.error != null || selected == null && hasResult)
+            val folderArchives = if (incomingFile == null) archives else emptyList()
+            val outputTree = latest.outputTreeUri
+            val outputId = if (showTask && latest.done) latest.outputUri?.let {
+                runCatching { DocumentsContract.getDocumentId(it) }.getOrNull()
+            } else null
+            val shownRecent = remember(recentList, outputId, outputTree) {
+                recentList.filterNot { it.outputDocId == outputId && it.outputTreeUri == outputTree?.toString() }
+                    .distinctBy { it.outputTreeUri to it.outputDocId }
+            }
+            LaunchedEffect(latest.running, latest.error, incomingFile) {
+                if (latest.running) resultFirst = true
+                if (latest.running || latest.error != null || incomingFile != null) {
+                    selected = null
+                    homeList.scrollToItem(0)
+                }
+            }
+            LaunchedEffect(message) {
+                message?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+                message = null
             }
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().weight(1f),
@@ -910,716 +938,227 @@ fun ExtractScreen() {
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (showProgress) item("progress") {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(20.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                item("overview") {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (showTask) {
+                            HomeTaskCard(
+                                status = latest,
+                                sharing = sharingResult,
+                                onInstall = installApk,
+                                onOpen = if (outputTree == null || outputId == null) null else ({
+                                    browserTarget = BrowserTarget(outputTree, outputId, latest.outputFolderName)
+                                    selectedTab = TAB_FILES
+                                }),
+                                onShare = {
+                                    if (outputTree != null && outputId != null && !sharingResult) {
+                                        sharingResult = true
+                                        scope.launch {
+                                            val res = withContext(Dispatchers.IO) {
+                                                runCatching {
+                                                    zipSafFolderToCache(context, outputTree, outputId,
+                                                        latest.outputFolderName.ifBlank { "解压结果" })
+                                                }
+                                            }
+                                            sharingResult = false
+                                            res.onSuccess { file ->
+                                                if (!shareExtractedResult(context, file)) message = "无法调起分享"
+                                            }.onFailure { e ->
+                                                message = "打包分享失败：${e.message ?: e.javaClass.simpleName}"
+                                            }
+                                        }
+                                    }
+                                },
+                                onDelete = { deleteConfirm = true },
+                                onDismiss = { taskDismissed = true }
+                            )
+                        }
+                        if (treeUriString == null && showTask) {
+                            WatchStatusLink {
+                                settingsPage = SettingsPage.WATCH
+                                selectedTab = TAB_SETTINGS
+                            }
+                        } else if (treeUriString == null) {
+                            Card(
+                                shape = RoundedCornerShape(20.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                            ) {
+                                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text("选择压缩包所在的文件夹", style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold)
+                                    Text("译盒会列出这里的压缩包，解压结果默认存到同一文件夹。",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Button(
+                                        onClick = { treeLauncher.launch(null) },
+                                        enabled = !latest.running,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                    ) { Text("选择文件夹") }
+                                    WatchStatusLink {
+                                        settingsPage = SettingsPage.WATCH
+                                        selectedTab = TAB_SETTINGS
+                                    }
+                                }
+                            }
+                        }
+                        incomingFile?.let { batch ->
+                            if (showTask) {
+                                TextButton(onClick = { taskDismissed = true }, enabled = !latest.running) {
+                                    Text("继续处理收到的 ${batch.files.size} 个文件")
+                                }
+                                return@let
+                            }
+                            val target = defaultFolderUri ?: treeUriString
+                            val targetName = FolderPrefs.defaultFolderName(context).ifBlank {
+                                folderName.ifBlank { "默认文件夹" }
+                            }
+                            HomeIncoming(
+                                groups = remember(batch) { archiveGroupsOf(batch) },
+                                targetName = targetName.takeIf { target != null },
+                                running = latest.running,
+                                saving = savingIncoming,
+                                automatic = autoExtractIncoming,
+                                onAutoChange = { enabled ->
+                                    autoExtractIncoming = enabled
+                                    ExtractionOptions.set(context, ExtractionOptions.INCOMING, enabled)
+                                },
+                                onExtract = { groups -> target?.let { startIncomingExtraction(groups, it) } },
+                                onSave = { target?.let { saveIncomingFiles(batch, it) } },
+                                onDismiss = { IncomingFileBus.clear() }
+                            )
+                        }
+                        treeUriString?.let { tree ->
+                            HomeFolderBar(
+                                name = folderName,
+                                isDefault = tree == defaultFolderUri,
+                                loading = loading,
+                                empty = archives.isEmpty() && !showTask && incomingFile == null && !scanFailed,
+                                enabled = !latest.running,
+                                onBrowse = {
+                                    val uri = Uri.parse(tree)
+                                    browserTarget = BrowserTarget(uri, DocumentsContract.getTreeDocumentId(uri),
+                                        folderName.ifBlank { "当前文件夹" })
+                                },
+                                onChange = { treeLauncher.launch(null) },
+                                onWatch = {
+                                    settingsPage = SettingsPage.WATCH
+                                    selectedTab = TAB_SETTINGS
+                                }
+                            )
+                        }
+                        if (scanFailed && !loading) {
+                            Text("无法读取当前文件夹，请点「更换」重新授权。", color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (folderArchives.isNotEmpty()) {
+                            Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("压缩包", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold)
+                                Text("${folderArchives.size} 个", style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+                itemsIndexed(folderArchives, key = { _, archive -> archive.uri.toString() }) { index, archive ->
+                    val isSelected = selected?.uri == archive.uri && !latest.running
+                    HomeArchiveItem(
+                        archive = archive,
+                        selected = isSelected,
+                        enabled = !latest.running && archive.volumeIssue == null,
+                        onSelect = {
+                            if (latest.error != null) taskDismissed = true
+                            selected = if (isSelected) null else archive
+                            password = if (isSelected) "" else PasswordVault.passwordFor(context, archive.name).orEmpty()
+                            if (!isSelected) scope.launch { homeList.animateScrollToItem(index + 1) }
+                        }
                     ) {
+                        val outFolder = VolumeResolver.baseName(archive.name) + "_extracted"
+                        val target = if (useDefaultFolderForOutput) defaultFolderUri ?: treeUriString
+                            else treeUriString ?: defaultFolderUri
+                        val targetName = if (target == defaultFolderUri) {
+                            FolderPrefs.defaultFolderName(context).ifBlank { "默认文件夹" }
+                        } else folderName.ifBlank { "当前文件夹" }
                         Column(
-                            modifier = Modifier.padding(16.dp),
+                            modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    if (status.running && status.batchTotal > 1)
-                                        "${status.batchIndex}/${status.batchTotal} · ${status.stage}" else status.stage,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    "${status.percent}%",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            LinearProgressIndicator(
-                                progress = { status.percent / 100f },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(8.dp)
-                                    .clip(RoundedCornerShape(4.dp)),
-                                color = MaterialTheme.colorScheme.primary,
-                                trackColor = MaterialTheme.colorScheme.primaryContainer
-                            )
-                            status.foundPassword?.let { pwd ->
-                                Text(
-                                    "已从密码本找到密码：$pwd",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                            if (status.currentFile.isNotEmpty()) {
-                                Text(
-                                    status.currentFile,
+                                    "解压到 $targetName / $outFolder",
+                                    modifier = Modifier.weight(1f),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                            }
-                            status.error?.let {
-                                Text(
-                                    it,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(MaterialTheme.colorScheme.errorContainer)
-                                        .padding(12.dp)
-                                )
-                            }
-                            if (status.batchSummary.isNotEmpty()) Text(status.batchSummary)
-                            ExtractedApkActions(status, installApk)
-                            if (status.done && status.batchSummary.isEmpty()) {
-                                Text(
-                                    "已输出到：${status.outputFolderName}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(MaterialTheme.colorScheme.secondaryContainer)
-                                        .padding(12.dp)
-                                )
-                                val parentTree = status.outputTreeUri
-                                    ?: treeUriString?.let { Uri.parse(it) }
-                                val outDocId = status.outputUri?.let { outUri ->
-                                    runCatching { DocumentsContract.getDocumentId(outUri) }.getOrNull()
-                                }
-                                if (parentTree != null && outDocId != null) {
-                                    Button(
-                                        onClick = {
-                                            browserTarget = BrowserTarget(
-                                                treeUri = parentTree,
-                                                docId = outDocId,
-                                                title = status.outputFolderName.ifBlank { "解压结果" }
-                                            )
-                                            selectedTab = TAB_FILES
-                                        },
-                                        shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.fillMaxWidth().height(46.dp)
-                                    ) {
-                                        Text("打开解压结果", fontWeight = FontWeight.SemiBold)
-                                    }
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                if (sharingResult) return@OutlinedButton
-                                                sharingResult = true
-                                                val treeStr = parentTree
-                                                scope.launch {
-                                                    val res = withContext(Dispatchers.IO) {
-                                                        runCatching {
-                                                            zipSafFolderToCache(
-                                                                context, treeStr, outDocId,
-                                                                status.outputFolderName.ifBlank { "解压结果" }
-                                                            )
-                                                        }
-                                                    }
-                                                    sharingResult = false
-                                                    res.onSuccess { file ->
-                                                        if (!shareExtractedResult(context, file)) {
-                                                            message = "无法调起分享"
-                                                        }
-                                                    }.onFailure { e ->
-                                                        message = "打包分享失败：${e.message ?: e.javaClass.simpleName}"
-                                                    }
-                                                }
-                                            },
-                                            enabled = !sharingResult,
-                                            shape = RoundedCornerShape(14.dp),
-                                            modifier = Modifier.weight(1f).height(42.dp)
-                                        ) {
-                                            Text(if (sharingResult) "打包中…" else "分享结果")
-                                        }
-                                        if (status.sourceUris.isNotEmpty()) {
-                                            OutlinedButton(
-                                                onClick = { deleteConfirm = true },
-                                                shape = RoundedCornerShape(14.dp),
-                                                modifier = Modifier.weight(1f).height(42.dp)
-                                            ) {
-                                                Text("删除压缩包")
-                                            }
-                                        }
+                                if (defaultFolderUri != null && defaultFolderUri != treeUriString) {
+                                    TextButton(onClick = { useDefaultFolderForOutput = !useDefaultFolderForOutput }) {
+                                        Text(if (useDefaultFolderForOutput) "用当前目录" else "用默认目录")
                                     }
                                 }
                             }
-                            if (status.running) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    OutlinedButton(
-                                        onClick = { ExtractService.togglePause(context) },
-                                        shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.weight(1f).height(46.dp)
-                                    ) {
-                                        Text(if (status.paused) "继续解压" else "暂停解压")
-                                    }
-                                    OutlinedButton(
-                                        onClick = { ExtractService.cancel(context) },
-                                        shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.weight(1f).height(46.dp)
-                                    ) {
-                                        Text(if (status.batchTotal > 1) "取消队列" else "取消解压")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                item("folder") {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        // 首次使用：引导创建“我的文件夹”
-                        if (defaultFolderUri == null) {
-                            Card(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(20.dp),
-                                colors = CardDefaults.cardColors(
-                                    containerColor = MaterialTheme.colorScheme.primaryContainer
-                                )
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(16.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Text(
-                                        "设置我的文件夹",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                    Text(
-                                        "选一个文件夹作为默认保存位置，解压结果会放在这里。",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                    Button(
-                                        onClick = { treeLauncher.launch(null) },
-                                        enabled = !status.running,
-                                        shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.fillMaxWidth().height(46.dp)
-                                    ) {
-                                        Text("选择我的文件夹", fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                            }
-                        }
-
-                        // 当前文件夹（首页只保留简洁入口，完整管理在设置页）
-                        if (defaultFolderUri != null || treeUriString != null) {
-                            Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(20.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        if (folderName.isNotBlank()) folderName else "未选择压缩包文件夹",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        when {
-                                            treeUriString == null -> "未选择，点右侧选择"
-                                            treeUriString == defaultFolderUri -> "默认文件夹"
-                                            else -> "当前文件夹"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                if (treeUriString != null) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            val s = treeUriString ?: return@OutlinedButton
-                                            val uri = Uri.parse(s)
-                                            browserTarget = BrowserTarget(
-                                                treeUri = uri,
-                                                docId = DocumentsContract.getTreeDocumentId(uri),
-                                                title = folderName.ifBlank { "当前文件夹" }
-                                            )
-                                        },
-                                        enabled = !status.running,
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.height(38.dp)
-                                    ) {
-                                        Text("浏览")
-                                    }
-                                    Spacer(Modifier.width(6.dp))
-                                }
-                                OutlinedButton(
-                                    onClick = { treeLauncher.launch(null) },
-                                    enabled = !status.running,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.height(38.dp)
-                                ) {
-                                    Text(if (treeUriString == null) "选择" else "更换")
-                                }
-                            }
-                        }
-                        }
-                        // 从其他应用打开/分享/保存到 进来的文件（可能是单个，也可能是分卷多选）
-                        incomingFile?.let { batch ->
-                            val targetFolder = FolderPrefs.defaultFolder(context) ?: treeUriString
-                            val targetName = FolderPrefs.defaultFolderName(context).ifBlank {
-                                folderName.ifBlank { "默认文件夹" }
-                            }
-                            val incomingGroups = remember(batch) { archiveGroupsOf(batch) }
-                            val ready = remember(incomingGroups) {
-                                incomingGroups.filter { group ->
-                                    group.volumeIssue == null && group.volumes.all { VolumeResolver.isArchiveName(it.name) }
-                                }
-                            }
-                            Card(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(20.dp),
-                                colors = CardDefaults.cardColors(
-                                    containerColor = MaterialTheme.colorScheme.secondaryContainer
-                                )
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(16.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Text(
-                                        if (batch.isMultiple) "收到 ${batch.files.size} 个文件" else "收到文件",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                    batch.files.forEach { f ->
-                                        Text(
-                                            f.name,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Text(
-                                        if (targetFolder == null) "请先在上方选择一个文件夹"
-                                        else "将解压到：$targetName",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                    if (incomingGroups.any { it.format == ArchiveFormat.UNKNOWN }) {
-                                        Text(
-                                            "不是常见压缩包后缀，将按内容识别",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                                        )
-                                    }
-                                    if (ready.size > 1) {
-                                        Button(
-                                            onClick = { targetFolder?.let { startIncomingExtraction(ready, it) } },
-                                            enabled = !status.running && !savingIncoming && targetFolder != null,
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) { Text("解压全部已识别的压缩包（${ready.size} 个）") }
-                                    }
-                                    incomingGroups.forEach { group ->
-                                        group.volumeIssue?.let {
-                                            Text(it, color = MaterialTheme.colorScheme.error)
-                                        }
-                                        Button(
-                                            onClick = {
-                                                val target = FolderPrefs.defaultFolder(context) ?: treeUriString
-                                                if (target == null) {
-                                                    message = "请先选择文件夹作为默认保存位置"
-                                                } else {
-                                                    startIncomingExtraction(listOf(group), target)
-                                                }
-                                            },
-                                            enabled = !status.running && !savingIncoming && targetFolder != null && group.volumeIssue == null,
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier.fillMaxWidth().height(44.dp)
-                                        ) {
-                                            Text(
-                                                if (incomingGroups.size > 1 || group.isMultiVolume) {
-                                                    "解压 ${group.name}" +
-                                                        if (group.isMultiVolume) "（${group.volumeCount} 卷）" else ""
-                                                } else {
-                                                    "解压到文件夹"
-                                                }
-                                            )
-                                        }
-                                    }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                val target = FolderPrefs.defaultFolder(context) ?: treeUriString
-                                                if (target == null) {
-                                                    message = "请先选择文件夹作为默认保存位置"
-                                                } else {
-                                                    saveIncomingFiles(batch, target)
-                                                }
-                                            },
-                                            enabled = !savingIncoming && !status.running && targetFolder != null,
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier.weight(1f).height(44.dp)
-                                        ) {
-                                            Text(if (savingIncoming) "保存中…" else "保存到文件夹")
-                                        }
-                                        OutlinedButton(
-                                            onClick = { IncomingFileBus.clear() },
-                                            enabled = !savingIncoming,
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier.weight(1f).height(44.dp)
-                                        ) {
-                                            Text("取消")
-                                        }
-                                    }
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Column(Modifier.weight(1f)) {
-                                            Text(
-                                                "收到压缩包后自动解压",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                                            )
-                                            Text(
-                                                "下次生效，直接解压到我的文件夹",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
-                                            )
-                                        }
-                                        Switch(
-                                            checked = autoExtractIncoming,
-                                            onCheckedChange = { checked ->
-                                                autoExtractIncoming = checked
-                                                ExtractionOptions.set(context, ExtractionOptions.INCOMING, checked)
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        if (loading) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 4.dp)
-                            ) {
-                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                                Spacer(Modifier.width(10.dp))
-                                Text(
-                                    "正在扫描压缩包…",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-
-                        message?.let {
-                            Text(
-                                it,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.padding(horizontal = 4.dp)
+                            OutlinedTextField(
+                                value = password,
+                                onValueChange = { password = it },
+                                label = { Text("密码（可选）") },
+                                placeholder = { Text("留空可尝试密码本") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
                             )
-                        }
-
-                        if (archives.isNotEmpty()) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 4.dp)
-                            ) {
-                                Text(
-                                    "压缩包",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    "共 ${archives.size} 个",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-                itemsIndexed(archives, key = { _, archive -> archive.uri.toString() }) { index, archive ->
-                    val isSelected = selected?.uri == archive.uri
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(enabled = !status.running) {
-                                selected = if (isSelected) null else archive
-                                password = if (isSelected) "" else PasswordVault.passwordFor(context, archive.name).orEmpty()
-                                if (!isSelected) scope.launch { homeList.animateScrollToItem(index + headerCount) }
-                            },
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.surface
-                        ),
-                        border = BorderStroke(
-                            1.5.dp,
-                            if (isSelected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
-                        ),
-                        elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 0.dp else 1.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(formatColor(archive.format)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    badgeLabel(archive.format),
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    archive.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    buildString {
-                                        append(formatSize(archive.size))
-                                        if (archive.isMultiVolume) append(" · 分卷 ${archive.volumeCount} 个")
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (isSelected) {
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    "✓",
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-                    if (isSelected) {
-                        Spacer(Modifier.height(10.dp))
-                        val outFolder = VolumeResolver.baseName(archive.name) + "_extracted"
-                        // 默认解压到当前文件夹；可手动选择“我的文件夹”
-                        val outputTree = if (useDefaultFolderForOutput) {
-                            defaultFolderUri ?: treeUriString
-                        } else {
-                            treeUriString ?: defaultFolderUri
-                        }
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(20.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Text(
-                                    "解压设置",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                val targetName = when {
-                                    outputTree == null -> "未选择"
-                                    outputTree == defaultFolderUri ->
-                                        FolderPrefs.defaultFolderName(context).ifBlank { "我的文件夹" }
-                                    else -> folderName.ifBlank { "当前文件夹" }
-                                }
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    OutlinedButton(
-                                        onClick = { useDefaultFolderForOutput = false },
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.weight(1f).height(40.dp)
-                                    ) {
-                                        Text(
-                                            if (!useDefaultFolderForOutput) "● 当前文件夹" else "当前文件夹"
-                                        )
-                                    }
-                                    if (defaultFolderUri != null) {
-                                        OutlinedButton(
-                                            onClick = { useDefaultFolderForOutput = true },
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier.weight(1f).height(40.dp)
-                                        ) {
-                                            Text(
-                                                if (useDefaultFolderForOutput) "● 我的文件夹" else "我的文件夹"
-                                            )
-                                        }
-                                    }
-                                }
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                                        .padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Text("压缩包：${archive.name}", style = MaterialTheme.typography.bodySmall)
-                                    archive.volumeIssue?.let {
-                                        Text(it, color = MaterialTheme.colorScheme.error)
-                                    }
-                                    Text(
-                                        "输出到：$targetName / $outFolder",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                OutlinedButton(
+                            Row(verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
                                     onClick = {
-                                        if (previewLoading) return@OutlinedButton
-                                        previewLoading = true
-                                        message = null
+                                        val uri = target ?: return@Button
+                                        taskDismissed = false
+                                        ensureNotifPermission()
                                         val pwd = password.takeIf { it.isNotEmpty() }
-                                        val targetArchive = archive
+                                        if (pwd != null) PasswordVault.save(context, archive.name, pwd)
+                                        ExtractService.start(context, ExtractRequest(
+                                            archiveName = archive.name,
+                                            format = archive.format,
+                                            volumeUris = archive.volumes.map { it.uri },
+                                            password = pwd,
+                                            outputTreeUri = Uri.parse(uri),
+                                            outputFolderName = outFolder
+                                        ))
+                                    },
+                                    enabled = !previewLoading && target != null,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                                ) { Text("开始解压", fontWeight = FontWeight.SemiBold) }
+                                TextButton(
+                                    onClick = {
+                                        if (previewLoading) return@TextButton
+                                        previewLoading = true
+                                        val pwd = password.takeIf { it.isNotEmpty() }
                                         scope.launch {
                                             val res = withContext(Dispatchers.IO) {
-                                                runCatching {
-                                                    ArchivePreviewLoader.load(context, targetArchive, pwd, 200)
-                                                }
+                                                runCatching { ArchivePreviewLoader.load(context, archive, pwd, 200) }
                                             }
                                             previewLoading = false
                                             res.onSuccess {
-                                                previewArchiveName = targetArchive.name
+                                                previewArchiveName = archive.name
                                                 previewInfo = it
                                             }.onFailure { e ->
                                                 message = "预览失败：${e.message ?: e.javaClass.simpleName}"
                                             }
                                         }
                                     },
-                                    enabled = !previewLoading && !status.running && archive.volumeIssue == null,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth().height(44.dp)
-                                ) {
-                                    Text(if (previewLoading) "正在读取内容…" else "预览压缩包内容")
-                                }
-                                OutlinedTextField(
-                                    value = password,
-                                    onValueChange = { password = it },
-                                    label = { Text("密码（没有则留空）") },
-                                    singleLine = true,
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                Text(
-                                    "留空只会尝试密码本中已记住的密码，不会自动穷举破解。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Button(
-                                    onClick = {
-                                        val s = outputTree ?: return@Button
-                                        ensureNotifPermission()
-                                        val pwd = password.takeIf { it.isNotEmpty() }
-                                        if (pwd != null) PasswordVault.save(context, archive.name, pwd)
-                                        val request = ExtractRequest(
-                                            archiveName = archive.name,
-                                            format = archive.format,
-                                            volumeUris = archive.volumes.map { it.uri },
-                                            password = pwd,
-                                            outputTreeUri = Uri.parse(s),
-                                            outputFolderName = outFolder
-                                        )
-                                        ExtractService.start(context, request)
-                                    },
-                                    enabled = !status.running && outputTree != null && archive.volumeIssue == null,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth().height(50.dp)
-                                ) {
-                                    Text("开始解压", fontWeight = FontWeight.Bold)
-                                }
+                                    enabled = !previewLoading
+                                ) { Text(if (previewLoading) "读取中…" else "预览") }
                             }
                         }
                     }
                 }
-                if (recentList.isNotEmpty()) item("recent") {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(20.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                "最近解压",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            recentList.take(5).forEach { item: RecentExtract ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable {
-                                            browserTarget = BrowserTarget(
-                                                Uri.parse(item.outputTreeUri),
-                                                item.outputDocId,
-                                                item.outputTitle
-                                            )
-                                            selectedTab = TAB_FILES
-                                        }
-                                        .padding(vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(
-                                            item.outputTitle,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (item.archiveName.isNotBlank() && item.archiveName != item.outputTitle) {
-                                            Text(
-                                                "来自 ${item.archiveName}",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        "查看",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
+                if (shownRecent.isNotEmpty()) item("recent") {
+                    HomeRecent(shownRecent) { result ->
+                        browserTarget = BrowserTarget(Uri.parse(result.outputTreeUri), result.outputDocId, result.outputTitle)
+                        selectedTab = TAB_FILES
                     }
                 }
             }
@@ -1650,18 +1189,22 @@ fun ExtractScreen() {
             confirmButton = {
                 TextButton(onClick = {
                     deleteConfirm = false
-                    val uris = status.sourceUris
+                    val result = status
                     scope.launch {
                         val failed = withContext(Dispatchers.IO) {
-                            uris.count { uri ->
+                            result.sourceUris.filter { uri ->
+                                if (ExtractStatus.state.value !== result) return@filter true
                                 runCatching {
                                     val doc = DocumentFile.fromSingleUri(context, uri)
                                     doc?.delete() == true || context.contentResolver.delete(uri, null, null) > 0
                                 }.getOrDefault(false).not()
                             }
                         }
+                        ExtractStatus.update { active ->
+                            if (active === result) active.copy(sourceUris = failed) else active
+                        }
                         refreshKey++
-                        message = if (failed == 0) "已删除压缩包" else "有 $failed 个文件未能删除"
+                        message = if (failed.isEmpty()) "已删除压缩包" else "有 ${failed.size} 个文件未能删除"
                     }
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
@@ -1866,21 +1409,7 @@ private fun archiveGroupsOf(batch: IncomingBatch): List<ArchiveFile> =
         }
     )
 
-private fun formatColor(format: ArchiveFormat): Color = when (format) {
-    ArchiveFormat.ZIP -> Color(0xFFFF8A3D)
-    ArchiveFormat.SEVEN_Z -> Color(0xFF0EA5A5)
-    ArchiveFormat.RAR -> Color(0xFF8B5CF6)
-    ArchiveFormat.TAR -> Color(0xFF3B82F6)
-    ArchiveFormat.GZIP -> Color(0xFF22A06B)
-    ArchiveFormat.BZIP2 -> Color(0xFFB45309)
-    ArchiveFormat.XZ -> Color(0xFFDB2777)
-    ArchiveFormat.UNKNOWN -> Color(0xFF6B7280)
-}
-
-private fun badgeLabel(format: ArchiveFormat): String =
-    if (format == ArchiveFormat.UNKNOWN) "包" else format.label
-
-private fun formatSize(bytes: Long): String {
+internal fun formatSize(bytes: Long): String {
     if (bytes <= 0) return "未知大小"
     val units = arrayOf("B", "KB", "MB", "GB", "TB")
     var v = bytes.toDouble()

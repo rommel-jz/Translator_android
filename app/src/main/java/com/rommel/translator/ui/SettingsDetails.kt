@@ -72,7 +72,7 @@ internal fun CleanupSettings() {
         AlertDialog(
             onDismissRequest = { confirmDeleteSources = false },
             title = { Text("解压后立即删除原包？") },
-            text = { Text("从下次解压开始，文件全部写入成功后会直接删除原包和同组分卷，包括当作压缩包使用的图片、视频或文档。即使之后没有安装 APK，原包也已删除。此操作无法撤销。") },
+            text = { Text("下次解压成功后立即删除原包和同组分卷，包括作为压缩包使用的图片、视频或文档。监听和外部分享触发的解压也会生效，无需安装 APK。删除无法撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     SourceCleanup.setEnabled(context, true)
@@ -87,8 +87,8 @@ internal fun CleanupSettings() {
         AlertDialog(
             onDismissRequest = { confirmCleanup = false },
             title = { Text("开启安装后自动清理？") },
-            text = { Text(if (deleteSources) "安装成功后还会删除本次解出的 APK、说明等文件。此操作无法撤销。"
-                else "安装成功后会直接删除本次解出的 APK、说明等文件，以及原压缩包和全部分卷。用作压缩包的图片、视频或文档也会删除。此操作无法撤销。") },
+            text = { Text(if (deleteSources) "安装成功后还会删除本次解出的 APK、说明等文件。监听目录也会生效，删除无法撤销。"
+                else "安装成功后删除本次解出的文件、原包和全部分卷，包括用作压缩包的图片、视频或文档。监听目录也会生效，删除无法撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     InstallCleanup.setEnabled(context, true)
@@ -169,7 +169,7 @@ internal fun PasswordSettings(vaultEntries: List<SavedPassword>, onChange: (List
 @Composable
 internal fun OpeningSettings(autoExtractIncoming: Boolean, onChange: (Boolean) -> Unit) {
     val context = LocalContext.current
-    OptionSwitch("收到压缩包后自动解压", "单个压缩包或同组分卷会自动解压到默认文件夹", autoExtractIncoming) {
+    OptionSwitch("从其他应用打开时自动解压", "将单个压缩包或同组分卷分享给译盒，或选择用译盒打开，就会解压到默认文件夹。", autoExtractIncoming) {
         onChange(it)
         ExtractionOptions.set(context, ExtractionOptions.INCOMING, it)
     }

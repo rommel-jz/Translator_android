@@ -6,6 +6,7 @@ import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -16,6 +17,7 @@ import com.rommel.translator.AppForegroundState
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.*
 import com.rommel.translator.prefs.ExtractionOptions
+import com.rommel.translator.watch.WatchInstallOffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -37,6 +39,7 @@ internal fun OfferInstallation(status: ExtractState, resumeTick: Int, onInstall:
         val ready = apk != null && apk.modified > 0 && apk.matches(context)
         if (ExtractStatus.state.value !== status || !AppForegroundState.isForeground ||
             ApkSession.busy.value || ManualCleanup.active.value) return@LaunchedEffect
+        WatchInstallOffer.clear(context)
         ExtractStatus.update { it.copy(autoInstallPending = false) }
         if (ready && ExtractionOptions.enabled(context, ExtractionOptions.INSTALL)) {
             onInstall(Uri.parse(apk.uri))
@@ -45,7 +48,12 @@ internal fun OfferInstallation(status: ExtractState, resumeTick: Int, onInstall:
 }
 
 @Composable
-internal fun ExtractedApkActions(status: ExtractState, onInstall: (Uri) -> Unit) {
+internal fun ExtractedApkActions(
+    status: ExtractState,
+    onInstall: (Uri) -> Unit,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
+) {
     if (status.running || status.apks.isEmpty()) return
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -70,10 +78,16 @@ internal fun ExtractedApkActions(status: ExtractState, onInstall: (Uri) -> Unit)
     Button(
         onClick = { if (single == null) picking = true else install(single) },
         enabled = !busy && !cleaning && !checking,
-        modifier = Modifier.fillMaxWidth()
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier.fillMaxWidth().heightIn(min = 48.dp)
     ) {
-        Text(single?.let { "安装 ${it.name}" } ?: "选择安装包（${status.apkCount} 个）",
-            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        val label = when {
+            checking -> "正在核对…"
+            compact -> if (single == null) "选择安装包" else "安装应用"
+            single != null -> "安装 ${single.name}"
+            else -> "选择安装包（${status.apkCount} 个）"
+        }
+        Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
     if (picking) AlertDialog(
         onDismissRequest = { picking = false },

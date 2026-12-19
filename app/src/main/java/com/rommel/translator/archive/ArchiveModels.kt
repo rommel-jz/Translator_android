@@ -53,7 +53,9 @@ data class ExtractRequest(
     val outputFolderName: String,
     /** 输出父文件夹（SAF 目录树内部的子文件夹 docId）；为空表示输出到目录树根目录 */
     val outputParentDocId: String? = null,
-    val allowAutoInstall: Boolean = true
+    val allowAutoInstall: Boolean = true,
+    val watchToken: String? = null,
+    val watchFingerprint: String? = null
 )
 
 /** 后台解压进度状态（界面与服务共享） */

@@ -21,6 +21,8 @@ internal object PendingExtractStore {
         val requests: List<ExtractRequest>, val progress: BatchProgress,
         val deleteSources: Boolean, val cleanupAfterInstall: Boolean
     )
+    fun isWatched(context: Context) = store(context).getBoolean("watched", false)
+
     fun currentId(context: Context): String? {
         val prefs = store(context)
         return if (prefs.contains("pending")) prefs.getString("id", LEGACY) else null
@@ -39,9 +41,12 @@ internal object PendingExtractStore {
                 put("outputFolderName", request.outputFolderName)
                 put("outputParentDocId", request.outputParentDocId)
                 put("allowAutoInstall", request.allowAutoInstall)
+                put("watchToken", request.watchToken)
+                put("watchFingerprint", request.watchFingerprint)
             })
         }
         store(context).edit().putString("pending", array.toString()).putString("id", id)
+            .putBoolean("watched", requests.any { it.watchToken != null })
             .putBoolean("deleteSources", SourceCleanup.enabled(context))
             .putBoolean("cleanupAfterInstall", InstallCleanup.enabled(context))
             .apply()
@@ -70,7 +75,9 @@ internal object PendingExtractStore {
                 outputTreeUri = Uri.parse(obj.getString("outputTreeUri")),
                 outputFolderName = obj.getString("outputFolderName"),
                 outputParentDocId = obj.optString("outputParentDocId").takeIf { it.isNotEmpty() },
-                allowAutoInstall = obj.optBoolean("allowAutoInstall", false)
+                allowAutoInstall = obj.optBoolean("allowAutoInstall", false),
+                watchToken = obj.optString("watchToken").takeIf { it.isNotEmpty() },
+                watchFingerprint = obj.optString("watchFingerprint").takeIf { it.isNotEmpty() }
             )
         }
         val saved = cursor(context)

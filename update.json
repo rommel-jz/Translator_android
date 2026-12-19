@@ -1,10 +1,10 @@
 {
-  "versionCode": 34,
-  "versionName": "0.21.2",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.21.2/Translator_android-v0.21.2-debug.apk",
+  "versionCode": 35,
+  "versionName": "0.21.3",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.21.3/Translator_android-v0.21.3-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.2/Translator_android-v0.21.2-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.2/Translator_android-v0.21.2-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.3/Translator_android-v0.21.3-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.3/Translator_android-v0.21.3-debug.apk"
   ],
-  "notes": "设置改为分类入口。文件页支持搜索、排序和批量解压，增加空间预检查、清理中心和更多伪装包识别。可选解压内层压缩包、单个 APK 自动打开安装确认。"
+  "notes": "新增「下载后自动解压」，可监听多个授权文件夹，等待下载稳定后自动处理。首页突出安装或打开结果，收起分享、删除和较早记录。"
 }
