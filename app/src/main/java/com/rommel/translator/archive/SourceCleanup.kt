@@ -4,12 +4,17 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import com.rommel.translator.storage.SafTree
+import com.rommel.translator.storage.validDocumentName
+import java.util.concurrent.CancellationException
 
-class SourceDeletePlan internal constructor(internal val sources: List<TrackedFile>) {
+class SourceDeletePlan internal constructor(
+    internal val sources: List<TrackedFile>, internal val access: SourceAccess? = null
+) {
     internal fun afterDeleting(count: Int): SourceDeletePlan? = when {
         count == 0 -> this
         count >= sources.size -> null
-        else -> SourceDeletePlan(sources.drop(count))
+        else -> SourceDeletePlan(sources.drop(count), access)
     }
 }
 
@@ -24,7 +29,7 @@ internal object SourceCleanup {
         context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE).edit().putBoolean(KEY, enabled).apply()
     }
 
-    data class Result(val deleted: Int, val notice: String)
+    data class Result(val deleted: Int, val notice: String, val retired: Boolean = false)
 
     fun sourcesForInstall(sources: List<TrackedFile>, deleteAfterExtract: Boolean) =
         if (deleteAfterExtract) emptyList() else sources
@@ -34,32 +39,46 @@ internal object SourceCleanup {
             sources.all { it.modified > 0 }
 
     fun quickDeletePlan(
-        sources: List<TrackedFile>, count: Int, complete: Boolean, verified: Boolean, deleted: Int
+        sources: List<TrackedFile>, count: Int, complete: Boolean, verified: Boolean, deleted: Int,
+        access: SourceAccess? = null
     ): SourceDeletePlan? {
         if (!complete || !verified || !validGroup(sources, count)) return null
-        return SourceDeletePlan(sources).afterDeleting(deleted)
+        val remaining = SourceDeletePlan(sources, access).afterDeleting(deleted) ?: return null
+        return remaining.takeIf { access?.permitsGroup(it.sources) != false }
     }
 
     fun remove(
         sources: List<TrackedFile>, count: Int, enabled: Boolean, verified: Boolean,
         snapshot: (String) -> TrackedFile?,
         canDelete: (String) -> Boolean,
+        access: SourceAccess? = null,
         delete: (String) -> Boolean
-    ): Result {
-        if (!enabled || count == 0) return Result(0, "")
-        if (!verified) return Result(0, "无法核对输出文件大小，已保留原包")
-        if (!validGroup(sources, count) || sources.any { snapshot(it.uri) != it }) {
-            return Result(0, "原包有变化或无法核对，已保留原包")
+    ): Result = synchronized(SourceAccess) {
+        if (!enabled || count == 0) return@synchronized Result(0, "")
+        if (!verified) return@synchronized Result(0, "无法核对输出文件大小，已保留原包")
+        if (access?.permitsGroup(sources) == false) {
+            return@synchronized Result(0, "原包已由其他清理处理或无法复核，请手动检查", retired = true)
         }
-        if (sources.any { !canDelete(it.uri) }) return Result(0, "没有删除权限，已保留原包")
+        if (!validGroup(sources, count) || sources.any { snapshot(it.uri) != it }) {
+            return@synchronized Result(0, "原包有变化或无法核对，已保留原包")
+        }
+        if (sources.any { !canDelete(it.uri) }) return@synchronized Result(0, "没有删除权限，已保留原包")
         // 先核对整组，再逐卷复核。存储服务不提供跨文档的原子删除。
         for ((index, source) in sources.withIndex()) {
-            if (snapshot(source.uri) != source || !delete(source.uri)) {
-                return Result(index, if (index == 0) "原包未删除，请检查文件和删除权限"
+            val ready = snapshot(source.uri) == source && canDelete(source.uri)
+            // 先落盘，再发送删除请求。请求发出后即使中断，也不再沿用此前的授权。
+            if (ready && access?.claim(source.uri) == false) {
+                return@synchronized Result(index, "无法登记原包清理进度，请手动检查剩余文件", retired = true)
+            }
+            if (!ready || (access != null && snapshot(source.uri) != source) || !delete(source.uri)) {
+                if (access != null && ready) {
+                    return@synchronized Result(index, "已删除 $index 个，剩余原卷请手动检查", retired = true)
+                }
+                return@synchronized Result(index, if (index == 0) "原包未删除，请检查文件和删除权限"
                     else "已删除 $index 个分卷，剩余 ${count - index} 个未删除")
             }
         }
-        return Result(count, if (count == 1) "已删除原压缩包" else "已删除全部 $count 个分卷")
+        Result(count, if (count == 1) "已删除原压缩包" else "已删除全部 $count 个分卷")
     }
 }
 
@@ -69,6 +88,45 @@ internal object CleanupDocuments {
         Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
         Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED
     )
+    private val externalVolume = Regex(
+        "[0-9a-f]{4}-[0-9a-f]{4}|[0-9a-f]{16}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** 仅系统本地卷的旧文档 ID 可作为原始路径，不能用当前位置补齐旧清单。 */
+    fun legacyOutputLocation(authority: String, treeId: String, rootId: String): OutputLocation? {
+        if (authority != "com.android.externalstorage.documents") return null
+        val volume = rootId.substringBefore(':')
+        if (volume != "primary" && !externalVolume.matches(volume)) return null
+        val prefix = if (treeId.endsWith(':')) treeId else "$treeId/"
+        if (!rootId.startsWith(prefix)) return null
+        val path = rootId.substringAfter(':', "")
+        if (path.any { it == ':' || it.isISOControl() } || !path.split('/').all(::validDocumentName)) return null
+        return OutputLocation(rootId.substringBeforeLast('/', "$volume:"), path.substringAfterLast('/'))
+    }
+
+    /** 整个结果目录移动后，文件仍可能属于同一根 ID。另核对根目录的原名及直接父级。 */
+    fun rootMatches(context: Context, root: String, location: OutputLocation?): Boolean? {
+        val uri = Uri.parse(root)
+        val authority = uri.authority?.takeIf { it.isNotBlank() } ?: return false
+        if (uri.scheme != "content" || !DocumentsContract.isTreeUri(uri)) return false
+        val treeId = DocumentsContract.getTreeDocumentId(uri)
+        val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return false
+        if (treeId.isBlank() || id.isBlank() || id == treeId) return false
+        val tree = DocumentsContract.buildTreeDocumentUri(authority, treeId)
+        if (DocumentsContract.buildDocumentUriUsingTree(tree, id) != uri) return false
+        val expected = location ?: legacyOutputLocation(authority, treeId, id) ?: return false
+        if (expected.parentId.isBlank() || expected.parentId == id || !validDocumentName(expected.name)) return false
+        return try {
+            val docs = SafTree(context, tree)
+            val entry = docs.entry(id) ?: return null
+            entry.isDir && entry.name == expected.name && docs.isDirectChild(expected.parentId, id)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun snapshot(context: Context, uri: Uri): TrackedFile? = runCatching {
         if (uri.scheme != "content" || (!DocumentsContract.isTreeUri(uri) &&

@@ -1,11 +1,11 @@
 {
-    "versionCode":  53,
-    "versionName":  "0.22.10",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.10/Translator_android-v0.22.10-debug.apk",
+    "versionCode":  55,
+    "versionName":  "0.23",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.23/Translator_android-v0.23-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.10/Translator_android-v0.22.10-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.10/Translator_android-v0.22.10-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.23/Translator_android-v0.23-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.23/Translator_android-v0.23-debug.apk"
                 ],
-    "notes":  "清理中心新增「查看目录」，未能核对的内容会提示保留。修复未完成任务的非空目录被列为可清理空目录、跳过后记录消失的问题。文件页的 TAR、RAR、7Z 等压缩包改为显示各自格式。",
-    "apkSha256":  "4219c859fafa09424d93d4332ba62cf7f564ea9a0a71b4622b14ef3d266cbe84"
+    "notes":  "修复首页、清理中心与安装后清理可能重复删除放回原处的压缩包。清理前复核输出目录位置，保护移出或改动的文件和剩余原卷。修复旧任务重试可能误删同路径新文件的问题。",
+    "apkSha256":  "50a64cb64a916d1eadac329d103c1a6778187ec63fe8a70bbdc976faa5e3408f"
 }

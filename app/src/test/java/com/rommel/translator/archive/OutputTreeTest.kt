@@ -88,7 +88,7 @@ class OutputTreeTest {
         files[second.uri] = second.copy(modified = 500)
         files["out/new"] = first.copy(uri = "out/new")
         val result = plan.run(true, true, files::get, { true }, { files.remove(it) != null },
-            { root, file -> file.startsWith("$root/") }, { files.isEmpty() })
+            { root, file -> file.startsWith("$root/") }, deleteEmpty = { files.isEmpty() })
         assertFalse(result.removedRoot)
         assertEquals(13L, result.bytes)
         assertEquals(setOf("out/2", "out/new"), files.keys)
@@ -109,7 +109,7 @@ class OutputTreeTest {
         val files = listOf(first, second).associateBy { it.uri }
         val plan = onlyPlan(files)
         assertEquals(2, plan.output.count)
-        plan.run(true, false, files::get, { true }, { it == first.uri }, { _, _ -> true }, { false })
+        plan.run(true, false, files::get, { true }, { it == first.uri }, { _, _ -> true }, deleteEmpty = { false })
         val retry = onlyPlan(files)
         assertTrue(retry.incomplete)
         assertEquals(listOf("2"), retry.output.names)

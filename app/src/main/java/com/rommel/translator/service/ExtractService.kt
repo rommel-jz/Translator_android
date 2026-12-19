@@ -61,6 +61,7 @@ import com.rommel.translator.prefs.ExtractionOptions
 import com.rommel.translator.archive.InstallCleanup
 import com.rommel.translator.archive.PasswordCracker
 import com.rommel.translator.archive.SafOutput
+import com.rommel.translator.archive.SourceAccess
 import com.rommel.translator.archive.SourceCleanup
 import com.rommel.translator.archive.extractionProgress
 import com.rommel.translator.archive.isDecoderMemoryLimit
@@ -604,6 +605,7 @@ class ExtractService : Service() {
             val cleanupEnabled = canClean() && batch.cleanupAfterInstall && InstallCleanup.enabled(this@ExtractService)
             val deleteRequested = canClean() && batch.deleteSources && SourceCleanup.enabled(this@ExtractService)
             val nestedEnabled = whole && ExtractionOptions.enabled(this@ExtractService, ExtractionOptions.NESTED)
+            val access = SourceAccess.capture(this@ExtractService, req.volumeUris)
             val sources = req.volumeUris.mapNotNull { CleanupDocuments.snapshot(this@ExtractService, it) }
             val checkpointFile = PendingExtractStore.zipCheckpoint(this@ExtractService, id, index)
             try {
@@ -654,7 +656,9 @@ class ExtractService : Service() {
             val deleteAfterExtract: Boolean
             var stage: String
             var outputVerified = true
-            val recorder = InstallCleanup.Recorder(this@ExtractService, workDir) {
+            val outputParent = req.outputParentDocId?.takeIf { it.isNotBlank() }
+                ?: DocumentsContract.getTreeDocumentId(req.outputTreeUri)
+            val recorder = InstallCleanup.Recorder(this@ExtractService, workDir, outputParent, access.generation) {
                 !isActive && !cancelled && checkpointFile.exists()
             }
             val published = recorder.use { log ->
@@ -749,7 +753,7 @@ class ExtractService : Service() {
             // 到这里所有目标流都已关闭。清理失败单独报告，不重跑已经成功的解压任务。
             val cleanup = SourceCleanup.remove(
                 sources, req.volumeUris.size, deleteAfterExtract && canClean() && SourceCleanup.enabled(this@ExtractService),
-                outputVerified,
+                outputVerified, access = access,
                 snapshot = { CleanupDocuments.snapshot(this@ExtractService, Uri.parse(it)) },
                 canDelete = { CleanupDocuments.supportsDelete(this@ExtractService, Uri.parse(it)) },
                 delete = {
@@ -763,7 +767,7 @@ class ExtractService : Service() {
                 running = false, paused = false, done = true, percent = 100,
                 stage = stage, currentFile = "", transferText = "", outputUri = outUri, outputFolderName = published.title,
                 sourceDeletePlan = SourceCleanup.quickDeletePlan(
-                    sources, req.volumeUris.size, whole && complete, outputVerified, cleanup.deleted
+                    sources, req.volumeUris.size, whole && complete, outputVerified, cleanup.deleted, access
                 )
             )
             // 记住解压成功的密码

@@ -11,6 +11,9 @@ internal class ManualPlan private constructor(
     private val file: File,
     val title: String,
     val rootUri: String,
+    private val location: OutputLocation?,
+    private val generation: Long,
+    private val recorded: SourceAccess?,
     val output: Summary,
     val source: Summary,
     val folderCount: Int,
@@ -53,6 +56,8 @@ internal class ManualPlan private constructor(
             file: File, seenSources: MutableSet<String> = mutableSetOf(),
             directoryExists: (String) -> Boolean = { true },
             directoryChildren: (String) -> List<String>? = { null },
+            rootMatches: (String, OutputLocation?) -> Boolean? = { _, saved -> saved == null },
+            access: SourceAccess? = null,
             snapshot: (String) -> TrackedFile?
         ): ManualPlan {
             val output = Summary()
@@ -60,15 +65,16 @@ internal class ManualPlan private constructor(
             val included = BitSet()
             return DataInputStream(file.inputStream().buffered()).use { input ->
                 var index = 0
-                val plan = InstallCleanupPlan.readFrom(input) { entry ->
-                    if (entry.modified > 0 && snapshot(entry.uri) == entry) {
+                var recorded: SourceAccess? = null
+                val plan = InstallCleanupPlan.readFrom(input, onGeneration = { recorded = access?.at(it) }) { entry ->
+                    if (entry.modified > 0 && recorded?.permits(entry.uri) != false && snapshot(entry.uri) == entry) {
                         included.set(index)
                         output.add(entry)
                     }
                     index++
                 }
                 check(plan.directories.isNotEmpty())
-                if (plan.sourceCount == plan.sources.size &&
+                if (plan.sourceCount == plan.sources.size && recorded?.permitsGroup(plan.sources) != false &&
                     plan.sources.all { it.uri !in seenSources && it.modified > 0 && snapshot(it.uri) == it }) {
                     plan.sources.forEach(source::add)
                 }
@@ -81,7 +87,11 @@ internal class ManualPlan private constructor(
                 val root = plan.directories.first()
                 val exists = if (directoryOnly || output.count < index) query { directoryExists(root) } else false
                 var review = exists == null || output.count < index && exists == true
-                if (directoryOnly && exists == true) {
+                val verified = (output.count == 0 && exists != true) || query { rootMatches(root, plan.location) } == true
+                if (!verified) {
+                    included.clear()
+                    review = true
+                } else if (directoryOnly && exists == true) {
                     // 清单按父目录优先排列。仅检查从根目录仍能到达的已登记目录，绝不跟随陌生目录。
                     val known = plan.directories.toHashSet()
                     val reachable = hashSetOf(root)
@@ -113,7 +123,8 @@ internal class ManualPlan private constructor(
                 }
                 if (source.count > 0) plan.sources.mapTo(seenSources) { it.uri }
                 val folders = if (directoryOnly) included.cardinality() else 0
-                ManualPlan(file, title, plan.directories.first(), output, source, folders, review, included)
+                ManualPlan(file, title, root, plan.location, plan.generation, recorded, if (verified) output else Summary(),
+                    source, folders, review, included)
             }
         }
     }
@@ -126,11 +137,13 @@ internal class ManualPlan private constructor(
         canDelete: (String) -> Boolean,
         delete: (String) -> Boolean,
         hasDescendant: (root: String, id: String) -> Boolean?,
+        rootMatches: (String, OutputLocation?) -> Boolean? = { _, saved -> saved == null },
         deleteEmpty: (String) -> Boolean
     ): Result {
         val outputSelected = cleanOutput && hasOutput
         val sourceSelected = cleanSource && source.count > 0
         if (!outputSelected && !sourceSelected) return Result(0, 0, false, "")
+        if (outputSelected && query { rootMatches(rootUri, location) } != true) return Result(0, 0, false, rootUri)
         val previous = File(file.parentFile, "${file.name}.used")
         check(file.renameTo(previous)) { "清单已变化，请刷新后再试" }
         val next = File(file.parentFile, "${file.name}.pending")
@@ -140,30 +153,35 @@ internal class ManualPlan private constructor(
         var keepPlan = false
         try {
             val result = DataOutputStream(next.outputStream().buffered()).use { stream ->
-                val writer = InstallCleanupPlan.Writer(stream)
+                val writer = InstallCleanupPlan.Writer(stream, generation)
                 var index = 0
                 val plan = previous.inputStream().buffered().use { input ->
                     InstallCleanupPlan.readFrom(input) { item ->
                         val selected = included[index++] && outputSelected
                         val actual = if (selected) snapshot(item.uri) else null
                         val belongs = if (selected && actual == item) hasDescendant(rootUri, item.uri) else null
-                        if (belongs == true && canDelete(item.uri) && delete(item.uri)) {
+                        val removal = if (belongs == true && canDelete(item.uri)) {
+                            SourceAccess.removeOutput(recorded, item.uri, delete)
+                        } else null
+                        if (removal == SourceAccess.Removal.DELETED) {
                             bytes += item.size
                             count++
-                        } else if (actual == null || actual == item && belongs != false) {
+                        } else if (removal != SourceAccess.Removal.RETIRED &&
+                            (actual == null || actual == item && belongs != false)) {
                             writer.add(item)
                             retained++
                         }
                     }
                 }
+                val stillHere = !outputSelected || query { rootMatches(rootUri, location) } == true
                 val removed = SourceCleanup.remove(
-                    plan.sources, plan.sourceCount, sourceSelected, true, snapshot, canDelete, delete
+                    plan.sources, plan.sourceCount, sourceSelected, stillHere, snapshot, canDelete, recorded, delete
                 ).deleted
                 count += removed
                 bytes += plan.sources.take(removed).sumOf { it.size }
                 val directories = plan.directories.toMutableList()
                 val root = directories.first()
-                if (outputSelected && retained == 0 && (count > removed || folderCount > 0)) {
+                if (outputSelected && stillHere && retained == 0 && (count > removed || folderCount > 0)) {
                     for (i in directories.indices.reversed()) {
                         if (folderCount > 0 && !included[i]) continue
                         if (i != 0 && hasDescendant(root, directories[i]) != true) continue
@@ -176,7 +194,8 @@ internal class ManualPlan private constructor(
                 val keepDirectories = !rootRemoved && (hasOutput || reviewRequired)
                 if (retained > 0 || remaining.isNotEmpty() || keepDirectories) {
                     // 即使已删除结果目录也保留根 URI 作为批次标识，后续仅处理余下原卷。
-                    writer.finish(if (rootRemoved) listOf(root) else directories, remaining, plan.sourceCount - removed)
+                    writer.finish(if (rootRemoved) listOf(root) else directories, remaining, plan.sourceCount - removed,
+                        plan.location)
                     stream.writeUTF(title)
                     stream.writeBoolean(keepDirectories)
                     keepPlan = true

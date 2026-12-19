@@ -65,8 +65,11 @@ internal object InstallCleanup {
     }
 
     /** 只有完整发布的批次才允许登记安装后自动清理。 */
-    class Recorder(private val context: Context, workDir: File, willResume: () -> Boolean = { false }) : AutoCloseable {
-        private val journal = OutputJournal(workDir, willResume) { file, incomplete ->
+    class Recorder(
+        private val context: Context, workDir: File, parentId: String, generation: Long,
+        willResume: () -> Boolean = { false }
+    ) : AutoCloseable {
+        private val journal = OutputJournal(workDir, willResume, parentId, generation) { file, incomplete ->
             ManualCleanup.register(context, file, incomplete)
         }
 
@@ -120,6 +123,7 @@ internal object InstallCleanup {
         val store = prefs(context)
         val key = "installed:$id"
         val retryKey = RETRY + id
+        val runningKey = "cleaning:$id"
         val retryState = store.getString(retryKey, null)
         val origin = store.getString(ORIGIN + id, null)
         fun allowed() = WatchControl.config(context).value.allowRegisteredCleanup(origin, receipt == null)
@@ -131,29 +135,40 @@ internal object InstallCleanup {
         if (batchId(context, apk) != id) return CleanupResult.Keep
         val file = File(records(context), id)
         fun read(visit: (TrackedFile) -> Unit = {}) =
-            file.inputStream().buffered().use { InstallCleanupPlan.readFrom(it, visit) }
+            file.inputStream().buffered().use { InstallCleanupPlan.readFrom(it, visit = visit) }
         val plan = runCatching { read() }.getOrNull() ?: return CleanupResult.Keep
         if (plan.directories.isEmpty() || plan.apks.any { store.getString(it.uri, null) != id }) return CleanupResult.Keep
         fun active() = batchId(context, apk) == id && !ExtractStatus.state.value.running && allowed()
-        val result = if (!allowed()) CleanupResult.Keep else plan.afterInstall(
+        // 上次在删除中途退出时，旧位图可能仍允许删除已经放回的同名文件。停用这批清单。
+        val result = if (!allowed() || store.getBoolean(runningKey, false)) CleanupResult.Keep else plan.afterInstall(
             apk.toString(), enabled(context), true, installed,
             snapshot = { CleanupDocuments.snapshot(context, Uri.parse(it)) },
             forEachOutput = { visit -> read(visit) },
             deleteFile = { active() && delete(context, Uri.parse(it)) },
-            deleteIfEmpty = { if (active()) deleteEmptyDirectory(context, Uri.parse(it)) else null },
+            deleteIfEmpty = { child ->
+                if (active()) deleteEmptyDirectory(context, Uri.parse(child), plan.directories.first()) { active() }
+                else null
+            },
+            hasDescendant = { root, child ->
+                if (active()) CleanupDocuments.isDescendant(context, root, child) else null
+            },
+            beginCleanup = { active() && store.edit().putBoolean(runningKey, true).commit() },
+            rootMatches = { root, location -> CleanupDocuments.rootMatches(context, root, location) },
             canDeleteSource = { CleanupDocuments.supportsDelete(context, Uri.parse(it)) },
-            retryState = retryState
+            retryState = retryState,
+            access = SourceAccess.capture(context)
         )
         if (batchId(context, apk) != id) return result
         when {
             result is CleanupResult.Wait -> store.edit().putStringSet(key, result.installed).apply()
             result == CleanupResult.Unavailable || (result is CleanupResult.Done && result.retryState != null) -> {
                 // 空位图表示需先恢复访问权限，再核对所有 APK。
-                val progress = (result as? CleanupResult.Done)?.retryState.orEmpty()
-                store.edit().putStringSet(key, installed + apk.toString()).putString(retryKey, progress).commit()
+                val progress = (result as? CleanupResult.Done)?.retryState ?: retryState.orEmpty()
+                check(store.edit().putStringSet(key, installed + apk.toString()).putString(retryKey, progress)
+                    .remove(runningKey).commit()) { "未能保存清理进度" }
             }
             else -> {
-                val edit = store.edit().remove(key).remove(retryKey).remove(ORIGIN + id)
+                val edit = store.edit().remove(key).remove(retryKey).remove(ORIGIN + id).remove(runningKey)
                 plan.apks.forEach { edit.remove(it.uri) }
                 edit.apply()
                 file.delete()
@@ -173,7 +188,9 @@ internal object InstallCleanup {
     }.getOrDefault(false)
 
     /** 仅删除空目录。权限或存储服务临时异常时返回 null，保留手动重试机会。 */
-    internal fun deleteEmptyDirectory(context: Context, uri: Uri, manual: Boolean = false): Boolean? = runCatching {
+    internal fun deleteEmptyDirectory(
+        context: Context, uri: Uri, root: String, active: () -> Boolean
+    ): Boolean? = runCatching {
         val resolver = context.contentResolver
         val type = resolver.getType(uri) ?: return null
         if (type != Document.MIME_TYPE_DIR) return false
@@ -184,9 +201,8 @@ internal object InstallCleanup {
             !it.moveToFirst()
         } ?: return null
         if (!empty) return false
-        val deleted = if (manual) {
-            ManualCleanup.active.value && !ExtractStatus.state.value.running && CleanupDocuments.delete(context, uri)
-        } else delete(context, uri)
-        if (deleted) true else null
+        // 读取目录可能需要等待存储服务。删除前再次检查位置及当前任务。
+        if (uri.toString() != root && CleanupDocuments.isDescendant(context, root, uri.toString()) != true) return null
+        if (active() && CleanupDocuments.delete(context, uri)) true else null
     }.getOrNull()
 }

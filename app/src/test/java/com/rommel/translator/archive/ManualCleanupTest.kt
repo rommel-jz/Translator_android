@@ -31,7 +31,7 @@ class ManualCleanupTest {
                 removed.add(uri)
                 current.remove(uri) != null
             }
-        }, { root, file -> file.startsWith("$root/") }, { dir -> current.keys.none { it.startsWith("$dir/") } })
+        }, { root, file -> file.startsWith("$root/") }, deleteEmpty = { dir -> current.keys.none { it.startsWith("$dir/") } })
 
     @Test
     fun `预览和未勾选都不删除 仅勾选原卷时不碰结果`() {

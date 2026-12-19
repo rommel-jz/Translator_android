@@ -7,18 +7,20 @@ import java.io.File
 internal class OutputJournal(
     workDir: File,
     private val willResume: () -> Boolean = { false },
+    private val parentId: String? = null,
+    generation: Long = 0,
     private val saveManual: (File, Boolean) -> Boolean
 ) : AutoCloseable {
     private val pending = File(workDir, "cleanup.pending")
     private val stream = runCatching { DataOutputStream(pending.outputStream().buffered()) }.getOrNull()
-    private var writer = stream?.let { InstallCleanupPlan.Writer(it) }
+    private var writer = stream?.let { InstallCleanupPlan.Writer(it, generation) }
     private val directories = mutableListOf<String>()
     private var title = ""
     private var verified = true
     private var hasFiles = false
 
     fun directory(outputTitle: String, uri: String) {
-        title = outputTitle
+        if (directories.isEmpty()) title = outputTitle
         directories.add(uri)
     }
 
@@ -49,7 +51,8 @@ internal class OutputJournal(
         if (directories.isEmpty()) return false
         writer = null
         return runCatching {
-            log.finish(directories, sources, sourceCount)
+            val location = parentId?.let { OutputLocation(it, title) }
+            log.finish(directories, sources, sourceCount, location)
             val data = requireNotNull(stream)
             if (install == null) {
                 data.writeUTF(title)

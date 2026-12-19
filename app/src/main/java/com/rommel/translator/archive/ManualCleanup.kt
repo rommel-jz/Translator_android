@@ -94,12 +94,16 @@ internal object ManualCleanup {
         val coroutine = currentCoroutineContext()
         // 重复解压同一份原包时只展示一次原包大小。
         val seenSources = mutableSetOf<String>()
+        val access = SourceAccess.capture(context)
         val plans = history(records(context)).take(LIMIT).mapNotNull { file ->
             coroutine.ensureActive()
             runCatching {
-                ManualPlan.inspect(file, seenSources, directoryExists = { uri ->
+                ManualPlan.inspect(file, seenSources, access = access, directoryExists = { uri ->
                     coroutine.ensureActive()
                     context.contentResolver.getType(Uri.parse(uri)) == Document.MIME_TYPE_DIR
+                }, rootMatches = { root, location ->
+                    coroutine.ensureActive()
+                    CleanupDocuments.rootMatches(context, root, location)
                 }, directoryChildren = { uri ->
                     directoryChildren(context, Uri.parse(uri)) { coroutine.ensureActive() }
                 }) { uri ->
@@ -121,14 +125,16 @@ internal object ManualCleanup {
             fun safe() = coroutine.isActive && ExtractStatus.state.value === result && !installing()
             if (!safe()) return "任务状态已变化，已保留原包"
             val cleanup = SourceCleanup.remove(
-                plan.sources, plan.sources.size, enabled = true, verified = true,
+                plan.sources, plan.sources.size, enabled = true, verified = true, access = plan.access,
                 snapshot = { CleanupDocuments.snapshot(context, Uri.parse(it)) },
                 canDelete = { safe() && CleanupDocuments.supportsDelete(context, Uri.parse(it)) },
                 delete = { safe() && CleanupDocuments.delete(context, Uri.parse(it)) }
             )
-            if (cleanup.deleted > 0) {
+            if (cleanup.deleted > 0 || cleanup.retired) {
                 ExtractStatus.update { active ->
-                    if (active.sourceDeletePlan === plan) active.copy(sourceDeletePlan = plan.afterDeleting(cleanup.deleted))
+                    if (active.sourceDeletePlan === plan) active.copy(
+                        sourceDeletePlan = if (cleanup.retired) null else plan.afterDeleting(cleanup.deleted)
+                    )
                     else active
                 }
             }
@@ -158,7 +164,12 @@ internal object ManualCleanup {
                         hasDescendant = { root, child ->
                             if (safe()) CleanupDocuments.isDescendant(context, root, child) else null
                         },
-                        deleteEmpty = { safe() && InstallCleanup.deleteEmptyDirectory(context, Uri.parse(it), true) == true }
+                        rootMatches = { root, location ->
+                            if (safe()) CleanupDocuments.rootMatches(context, root, location) else null
+                        },
+                        deleteEmpty = {
+                            safe() && InstallCleanup.deleteEmptyDirectory(context, Uri.parse(it), batch.rootUri, ::safe) == true
+                        }
                     )
                 }.getOrNull() ?: continue
                 deleted += result.files + result.folders

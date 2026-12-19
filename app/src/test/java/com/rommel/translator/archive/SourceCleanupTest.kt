@@ -148,7 +148,10 @@ class SourceCleanupTest {
             SourceCleanup.sourcesForInstall(before, true), 0)
         val result = plan.afterInstall(
             apk.path, true, true, emptySet(), ::snapshot, outputs::forEach,
-            deleteFile = { File(it).delete() }, deleteIfEmpty = { File(it).delete() }
+            deleteFile = { File(it).delete() }, deleteIfEmpty = { File(it).delete() },
+            beginCleanup = { true },
+            rootMatches = { _, _ -> true },
+            hasDescendant = { root, item -> File(item).canonicalFile.startsWith(File(root).canonicalFile) }
         ) as CleanupResult.Done
         assertEquals(2, result.deleted)
         assertTrue(!apk.exists() && !note.exists())
