@@ -40,8 +40,10 @@ import com.rommel.translator.archive.ArchiveExtractor
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ArchivePreparer
 import com.rommel.translator.archive.ExtractRequest
+import com.rommel.translator.archive.InstallCleanup
 import com.rommel.translator.archive.PasswordCracker
 import com.rommel.translator.archive.SafOutput
+import com.rommel.translator.archive.isDecoderMemoryLimit
 import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
 import com.rommel.translator.prefs.RecentExtract
@@ -210,6 +212,10 @@ class ExtractService : Service() {
             updateNotification("准备压缩包", 0)
             updateOverlay("准备压缩包", 0, req.archiveName)
 
+            val cleanupEnabled = InstallCleanup.enabled(this@ExtractService)
+            val sources = if (cleanupEnabled) req.volumeUris.mapNotNull {
+                InstallCleanup.snapshot(this@ExtractService, it)
+            } else emptyList()
             val prepared = ArchivePreparer.prepare(
                 this@ExtractService, req.volumeUris, req.format, req.archiveName, workDir
             ) { p ->
@@ -287,22 +293,33 @@ class ExtractService : Service() {
 
             ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "") }
             updateOverlay("写入输出目录", 80)
-            val outUri = SafOutput.publishToTree(
-                this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName,
-                req.outputParentDocId
-            ) { p ->
+            val trackForInstall = cleanupEnabled && InstallCleanup.enabled(this@ExtractService) &&
+                outDir.walkTopDown().any { it.isFile && it.extension.equals("apk", ignoreCase = true) }
+            val recorder = if (trackForInstall) InstallCleanup.Recorder(this@ExtractService, workDir) else null
+            var stage = "解压完成"
+            val published = recorder.use { log ->
+                val output = SafOutput.publishToTree(
+                    this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName,
+                    req.outputParentDocId, log?.let { it::add }
+                ) { p ->
+                    ensureActive()
+                    waitIfPaused()
+                    val mapped = 80 + (p * 20 / 100)
+                    ExtractStatus.update { it.copy(percent = mapped, stage = "写入输出目录", currentFile = "") }
+                    updateNotification("写入输出目录", mapped)
+                    updateOverlay("写入输出目录", mapped)
+                }
                 ensureActive()
-                waitIfPaused()
-                val mapped = 80 + (p * 20 / 100)
-                ExtractStatus.update { it.copy(percent = mapped, stage = "写入输出目录", currentFile = "") }
-                updateNotification("写入输出目录", mapped)
-                updateOverlay("写入输出目录", mapped)
+                if (log != null && !log.register(output, sources, req.volumeUris.size)) {
+                    stage = "解压完成，无法核对文件，已跳过自动清理"
+                }
+                output
             }
-
+            val outUri = published.uri
             ExtractStatus.update {
                 it.copy(
                     running = false, paused = false, done = true, percent = 100,
-                    stage = "解压完成", currentFile = "", outputUri = outUri
+                    stage = stage, currentFile = "", outputUri = outUri, outputFolderName = published.title
                 )
             }
             PendingExtractStore.clear(this@ExtractService)
@@ -317,19 +334,19 @@ class ExtractService : Service() {
                     this@ExtractService,
                     RecentExtract(
                         archiveName = req.archiveName,
-                        outputTitle = req.outputFolderName,
+                        outputTitle = published.title,
                         outputTreeUri = req.outputTreeUri.toString(),
                         outputDocId = outDocId,
                         timestamp = System.currentTimeMillis()
                     )
                 )
             }
-            updateOverlay("解压完成", 100, req.outputFolderName)
+            updateOverlay("解压完成", 100, published.title)
             postFinalNotification(
-                "解压完成", "已解压到：${req.outputFolderName}（点击查看）",
+                "解压完成", "已解压到：${published.title}（点击查看）",
                 openResultTree = req.outputTreeUri.toString(),
                 openResultDoc = outDocId,
-                openResultTitle = req.outputFolderName
+                openResultTitle = published.title
             )
         } catch (e: CancellationException) {
             ExtractStatus.update {
@@ -361,6 +378,7 @@ class ExtractService : Service() {
         val raw = (e.message ?: "").trim()
         val lower = raw.lowercase()
         return when {
+            e.isDecoderMemoryLimit() -> "压缩包的解码内存需求超过应用上限，请用更小的字典重新打包或在电脑上解压"
             raw.contains("密码本中没有可用密码") -> "压缩包已加密，密码本中没有可用密码，请手动输入密码"
             raw.contains("未找到常见简单密码") -> "未找到常见简单密码，请手动输入密码"
             lower.contains("bad 7z signature") ->

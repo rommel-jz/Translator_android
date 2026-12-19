@@ -2,6 +2,14 @@ package com.rommel.translator.archive
 
 import android.net.Uri
 
+// 解码器的字典不应占满整个应用堆，给界面、目录和流缓冲区保留至少四分之一的预算。
+internal val decoderMemoryLimitKiB =
+    (Runtime.getRuntime().maxMemory() / 4096 * 3).coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
+
+internal fun Throwable.isDecoderMemoryLimit(): Boolean = generateSequence(this) { it.cause }.any {
+    it is org.apache.commons.compress.MemoryLimitException || it is org.tukaani.xz.MemoryLimitException
+}
+
 /** 解压引擎实际识别的压缩格式（最终以文件头嗅探为准） */
 enum class ArchiveFormat(val label: String) {
     ZIP("ZIP"),

@@ -1,6 +1,8 @@
 package com.rommel.translator.prefs
 
 import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -47,7 +49,17 @@ object RecentExtractStore {
         val current = list(context).filterNot {
             it.outputTreeUri == entry.outputTreeUri && it.outputDocId == entry.outputDocId
         }
-        val items = (listOf(entry) + current).take(MAX)
+        save(context, (listOf(entry) + current).take(MAX))
+    }
+
+    fun removeOutput(context: Context, uri: Uri) {
+        val docId = DocumentsContract.getDocumentId(uri)
+        save(context, list(context).filterNot {
+            it.outputDocId == docId && Uri.parse(it.outputTreeUri).authority == uri.authority
+        })
+    }
+
+    private fun save(context: Context, items: List<RecentExtract>) {
         val arr = JSONArray()
         items.forEach {
             arr.put(

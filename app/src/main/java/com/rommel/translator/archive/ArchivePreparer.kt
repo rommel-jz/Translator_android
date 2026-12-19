@@ -3,6 +3,7 @@ package com.rommel.translator.archive
 import android.content.Context
 import android.net.Uri
 import java.io.File
+import java.io.FileInputStream
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.util.zip.CRC32
@@ -61,18 +62,29 @@ object ArchivePreparer {
         require(openers.isNotEmpty()) { "没有可读取的压缩包文件" }
         workDir.mkdirs()
 
-        val totalBytes = sizes.sum().coerceAtLeast(1L)
+        var totalBytes = sizes.sum().coerceAtLeast(1L)
         var copied = 0L
         var lastPercent = -1
         val partFiles = ArrayList<File>()
         try {
+            val buf = ByteArray(BUF)
             openers.forEachIndexed { index, open ->
                 val part = File(workDir, "vol_$index.tmp")
                 open().use { ins ->
+                    // 可定位的单文件直接跳到压缩包，避免先缓存整个视频再复制一份。
+                    val match = if (openers.size == 1 && ins is FileInputStream && VolumeResolver.isMediaName(archiveName)) {
+                        runCatching {
+                            val channel = ins.channel
+                            if (channel.position() != 0L || (sizes[0] > 0 && sizes[0] != channel.size())) null
+                            else MediaArchiveDetector.detect(channel)?.also { channel.position(it.start) }
+                        }.getOrNull()
+                    } else null
+                    if (match != null) totalBytes = match.endExclusive - match.start
                     part.outputStream().buffered(BUF).use { out ->
-                        val buf = ByteArray(BUF)
                         while (true) {
-                            val n = ins.read(buf)
+                            val want = if (match == null) buf.size else minOf(buf.size.toLong(), totalBytes - copied).toInt()
+                            if (want == 0) break
+                            val n = ins.read(buf, 0, want)
                             if (n < 0) break
                             out.write(buf, 0, n)
                             copied += n
@@ -83,6 +95,7 @@ object ArchivePreparer {
                             }
                         }
                     }
+                    if (match != null && copied != totalBytes) throw IllegalStateException("压缩包读取不完整")
                 }
                 partFiles.add(part)
             }
@@ -190,94 +203,97 @@ object ArchivePreparer {
         return Prepared(file = slice, format = embedded.format)
     }
 
-    private const val EMBEDDED_SCAN_CHUNK = 256 * 1024
+    private const val EMBEDDED_SCAN_CHUNK = 64 * 1024
 
     /**
      * 顺序扫描文件，寻找内嵌的 7z / RAR / XZ / TAR 签名（offset > 0）。
      * 7z 起始头、XZ 流头、TAR 头都用校验和验证，避免在普通数据（图片/视频）里误报。
      */
     internal fun findEmbeddedArchive(file: File): EmbeddedArchive? {
-        val length = file.length()
-        if (length < 8) return null
-        val overlap = 8
-        val buf = ByteArray(EMBEDDED_SCAN_CHUNK + overlap)
-        try {
+        return try {
             RandomAccessFile(file, "r").use { raf ->
-                var start = 0L
-                while (start < length) {
-                    raf.seek(start)
-                    val want = minOf(buf.size.toLong(), length - start).toInt()
-                    var off = 0
-                    while (off < want) {
-                        val n = raf.read(buf, off, want - off)
-                        if (n < 0) break
-                        off += n
-                    }
-                    if (off < 8) break
-                    // i 最多到 off-8，保证 RAR5 的 8 字节签名完整落在缓冲区内
-                    for (i in 0 until off - 7) {
-                        val abs = start + i
-                        if (abs == 0L) continue
-                        val b0 = buf[i].toInt() and 0xFF
-                        if (b0 == 0x37) {
-                            // 7z: 37 7A BC AF 27 1C
-                            if (buf[i + 1] == 0x7A.toByte() && buf[i + 2] == 0xBC.toByte() &&
-                                buf[i + 3] == 0xAF.toByte() && buf[i + 4] == 0x27.toByte() &&
-                                buf[i + 5] == 0x1C.toByte() && validSevenZStart(file, abs)
-                            ) {
-                                return EmbeddedArchive(ArchiveFormat.SEVEN_Z, abs)
-                            }
-                        } else if (b0 == 0x52) {
-                            // RAR4: Rar!\x1a\x07\x00；RAR5: Rar!\x1a\x07\x01\x00
-                            if (buf[i + 1] == 0x61.toByte() && buf[i + 2] == 0x72.toByte() &&
-                                buf[i + 3] == 0x21.toByte() && buf[i + 4] == 0x1A.toByte() &&
-                                buf[i + 5] == 0x07.toByte()
-                            ) {
-                                if (buf[i + 6] == 0x00.toByte()) {
-                                    return EmbeddedArchive(ArchiveFormat.RAR, abs)
-                                }
-                                if (buf[i + 6] == 0x01.toByte() && buf[i + 7] == 0x00.toByte()) {
-                                    return EmbeddedArchive(ArchiveFormat.RAR, abs)
-                                }
-                            }
-                        } else if (b0 == 0xFD) {
-                            // XZ: FD 37 7A 58 5A 00
-                            if (buf[i + 1] == 0x37.toByte() && buf[i + 2] == 0x7A.toByte() &&
-                                buf[i + 3] == 0x58.toByte() && buf[i + 4] == 0x5A.toByte() &&
-                                buf[i + 5] == 0x00.toByte() && validXzStart(file, abs)
-                            ) {
-                                return EmbeddedArchive(ArchiveFormat.XZ, abs)
-                            }
-                        } else if (b0 == 0x75) {
-                            // TAR 头 ustar 魔数（在头内偏移 257），起点 = 当前位置 - 257
-                            if (buf[i + 1] == 0x73.toByte() && buf[i + 2] == 0x74.toByte() &&
-                                buf[i + 3] == 0x61.toByte() && buf[i + 4] == 0x72.toByte()
-                            ) {
-                                val tarStart = abs - 257
-                                if (tarStart > 0 && validTarHeaderAt(file, tarStart)) {
-                                    return EmbeddedArchive(ArchiveFormat.TAR, tarStart)
-                                }
-                            }
-                        }
-                    }
-                    if (want < buf.size) break
-                    start += EMBEDDED_SCAN_CHUNK
+                val chunk = ByteArray(EMBEDDED_SCAN_CHUNK + 8)
+                findEmbeddedArchive(raf.length()) { offset, size ->
+                    raf.seek(offset)
+                    val buffer = if (size == chunk.size) chunk else ByteArray(size)
+                    raf.readFully(buffer)
+                    buffer
                 }
             }
         } catch (_: Exception) {
-            return null
+            null
+        }
+    }
+
+    /** 文件夹探测和完整解压使用同一套签名及校验规则，探测时可限定读取范围。 */
+    internal fun findEmbeddedArchive(
+        length: Long,
+        startAt: Long = 0,
+        readAt: (Long, Int) -> ByteArray
+    ): EmbeddedArchive? {
+        var start = startAt
+        while (start < length) {
+            val want = minOf(EMBEDDED_SCAN_CHUNK + 8L, length - start).toInt()
+            val buf = readAt(start, want)
+            val off = buf.size
+            if (off < 8) break
+            // i 最多到 off-8，保证 RAR5 的 8 字节签名完整落在缓冲区内
+            for (i in 0 until off - 7) {
+                val abs = start + i
+                if (abs == 0L) continue
+                val b0 = buf[i].toInt() and 0xFF
+                if (b0 == 0x37) {
+                    // 7z: 37 7A BC AF 27 1C
+                    if (buf[i + 1] == 0x7A.toByte() && buf[i + 2] == 0xBC.toByte() &&
+                        buf[i + 3] == 0xAF.toByte() && buf[i + 4] == 0x27.toByte() &&
+                        buf[i + 5] == 0x1C.toByte() && validSevenZStart(readAt, abs)
+                    ) {
+                        return EmbeddedArchive(ArchiveFormat.SEVEN_Z, abs)
+                    }
+                } else if (b0 == 0x52) {
+                    // RAR4: Rar!\x1a\x07\x00；RAR5: Rar!\x1a\x07\x01\x00
+                    if (buf[i + 1] == 0x61.toByte() && buf[i + 2] == 0x72.toByte() &&
+                        buf[i + 3] == 0x21.toByte() && buf[i + 4] == 0x1A.toByte() &&
+                        buf[i + 5] == 0x07.toByte()
+                    ) {
+                        if (buf[i + 6] == 0x00.toByte() && abs + 20 <= length) {
+                            return EmbeddedArchive(ArchiveFormat.RAR, abs)
+                        }
+                        if (buf[i + 6] == 0x01.toByte() && buf[i + 7] == 0x00.toByte() && abs + 15 <= length) {
+                            return EmbeddedArchive(ArchiveFormat.RAR, abs)
+                        }
+                    }
+                } else if (b0 == 0xFD) {
+                    // XZ: FD 37 7A 58 5A 00
+                    if (buf[i + 1] == 0x37.toByte() && buf[i + 2] == 0x7A.toByte() &&
+                        buf[i + 3] == 0x58.toByte() && buf[i + 4] == 0x5A.toByte() &&
+                        buf[i + 5] == 0x00.toByte() && validXzStart(readAt, abs)
+                    ) {
+                        return EmbeddedArchive(ArchiveFormat.XZ, abs)
+                    }
+                } else if (b0 == 0x75) {
+                    // TAR 头 ustar 魔数（在头内偏移 257），起点 = 当前位置 - 257
+                    if (buf[i + 1] == 0x73.toByte() && buf[i + 2] == 0x74.toByte() &&
+                        buf[i + 3] == 0x61.toByte() && buf[i + 4] == 0x72.toByte()
+                    ) {
+                        val tarStart = abs - 257
+                        if (tarStart > 0 && validTarHeaderAt(readAt, tarStart)) {
+                            return EmbeddedArchive(ArchiveFormat.TAR, tarStart)
+                        }
+                    }
+                }
+            }
+            if (off <= EMBEDDED_SCAN_CHUNK) break
+            start += EMBEDDED_SCAN_CHUNK
         }
         return null
     }
 
     /** 校验 7z 起始头（版本号与 StartHeader CRC），避免在普通数据里误报 */
-    private fun validSevenZStart(file: File, offset: Long): Boolean {
+    private fun validSevenZStart(readAt: (Long, Int) -> ByteArray, offset: Long): Boolean {
         return try {
-            val head = ByteArray(32)
-            RandomAccessFile(file, "r").use { raf ->
-                raf.seek(offset)
-                raf.readFully(head)
-            }
+            val head = readAt(offset, 32)
+            if (head.size < 32) return false
             if ((head[6].toInt() and 0xFF) != 0) return false
             val stored = (head[8].toLong() and 0xFF) or
                 ((head[9].toLong() and 0xFF) shl 8) or
@@ -292,13 +308,10 @@ object ArchivePreparer {
     }
 
     /** 校验 XZ 流头（stream flags 与 CRC32），避免在普通数据里误报 */
-    private fun validXzStart(file: File, offset: Long): Boolean {
+    private fun validXzStart(readAt: (Long, Int) -> ByteArray, offset: Long): Boolean {
         return try {
-            val head = ByteArray(12)
-            RandomAccessFile(file, "r").use { raf ->
-                raf.seek(offset)
-                raf.readFully(head)
-            }
+            val head = readAt(offset, 12)
+            if (head.size < 12) return false
             if ((head[6].toInt() and 0xFF) != 0) return false
             val stored = (head[8].toLong() and 0xFF) or
                 ((head[9].toLong() and 0xFF) shl 8) or
@@ -313,14 +326,11 @@ object ArchivePreparer {
     }
 
     /** 校验 TAR 头（ustar 魔数 + 512 字节头校验和） */
-    private fun validTarHeaderAt(file: File, tarStart: Long): Boolean {
+    private fun validTarHeaderAt(readAt: (Long, Int) -> ByteArray, tarStart: Long): Boolean {
         if (tarStart < 0) return false
         return try {
-            val hdr = ByteArray(512)
-            RandomAccessFile(file, "r").use { raf ->
-                raf.seek(tarStart)
-                raf.readFully(hdr)
-            }
+            val hdr = readAt(tarStart, 512)
+            if (hdr.size < 512) return false
             if (hdr[257] != 0x75.toByte() || hdr[258] != 0x73.toByte() ||
                 hdr[259] != 0x74.toByte() || hdr[260] != 0x61.toByte() ||
                 hdr[261] != 0x72.toByte()
@@ -411,6 +421,10 @@ object ArchivePreparer {
     fun sniffFormat(file: File): ArchiveFormat? {
         val head = ByteArray(512)
         val n = file.inputStream().use { it.read(head) }
+        return sniffFormat(head, n)
+    }
+
+    internal fun sniffFormat(head: ByteArray, n: Int = head.size): ArchiveFormat? {
         if (n < 4) return null
         fun b(i: Int) = head[i].toInt() and 0xFF
 

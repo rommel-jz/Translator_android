@@ -77,6 +77,7 @@ import com.rommel.translator.archive.ArchivePreview
 import com.rommel.translator.archive.ArchivePreviewLoader
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
+import com.rommel.translator.archive.InstallCleanup
 import com.rommel.translator.archive.SafFileRepository
 import com.rommel.translator.archive.VolumeResolver
 import com.rommel.translator.prefs.FolderPrefs
@@ -159,7 +160,13 @@ fun ExtractScreen() {
     var downloadBytes by remember { mutableStateOf(0L) }
     var downloadedApk by remember { mutableStateOf<File?>(null) }
 
-    val installApk = rememberApkInstaller()
+    var cleanupEnabled by remember { mutableStateOf(InstallCleanup.enabled(context)) }
+    var confirmCleanup by rememberSaveable { mutableStateOf(false) }
+    val installApk = rememberApkInstaller {
+        browserTarget = null
+        selectedTab = TAB_HOME
+        refreshKey++
+    }
 
     fun installUpdate(file: File) {
         try {
@@ -329,7 +336,8 @@ fun ExtractScreen() {
         startIncomingExtraction(groups.first(), targetTree)
     }
 
-    LaunchedEffect(treeUriString, refreshKey, resumeTick) {
+    LaunchedEffect(treeUriString, refreshKey, resumeTick, selectedTab, browserTarget) {
+        if (selectedTab != TAB_HOME || browserTarget != null) return@LaunchedEffect
         val s = treeUriString ?: return@LaunchedEffect
         loading = true
         val uri = Uri.parse(s)
@@ -353,6 +361,7 @@ fun ExtractScreen() {
     LaunchedEffect(Unit) {
         // 旧版打开过的 APK 可能仍占用数 GB 缓存。
         launch(Dispatchers.IO) {
+            InstallCleanup.discardUnusedRecords(context)
             File(context.cacheDir, "open_tmp").listFiles()?.forEach {
                 if (it.extension.equals("apk", ignoreCase = true)) it.delete()
             }
@@ -722,6 +731,55 @@ fun ExtractScreen() {
                             }
                         }
                     }
+                }
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "安装成功后自动清理",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = cleanupEnabled,
+                                onCheckedChange = { enabled ->
+                                    if (enabled) confirmCleanup = true
+                                    else {
+                                        InstallCleanup.setEnabled(context, false)
+                                        cleanupEnabled = false
+                                        scope.launch(Dispatchers.IO) { InstallCleanup.discardUnusedRecords(context) }
+                                    }
+                                }
+                            )
+                        }
+                        Text(
+                            "只对开启后新解压的文件生效。通过译盒安装全部 APK 并收到成功确认后，删除本次解出的文件、原压缩包和同组分卷。取消、失败或未收到确认时保留文件。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (confirmCleanup) {
+                    AlertDialog(
+                        onDismissRequest = { confirmCleanup = false },
+                        title = { Text("开启安装后自动清理？") },
+                        text = { Text("安装成功后会直接删除本次解出的 APK、说明等文件，以及原压缩包和全部分卷。用作压缩包的原图或视频也会删除。此操作无法撤销。") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                InstallCleanup.setEnabled(context, true)
+                                cleanupEnabled = true
+                                confirmCleanup = false
+                            }) { Text("确认开启") }
+                        },
+                        dismissButton = { TextButton(onClick = { confirmCleanup = false }) { Text("取消") } }
+                    )
                 }
 
                 // 密码本

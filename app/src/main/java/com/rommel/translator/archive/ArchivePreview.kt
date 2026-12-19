@@ -124,14 +124,13 @@ object ArchivePreviewer {
             // 2. Commons Compress 随机读取中央目录（兼容 zip64 / 偏移异常）
             try {
                 CommonsZipFile(source, charset?.name() ?: "UTF-8").use { zf ->
-                    val entries = zf.entries.toList()
-                    return entries.map { e ->
+                    return zf.entries.asSequence().map { e ->
                         PreviewEntry(
                             name = e.name,
                             size = if (e.size >= 0) e.size else -1L,
                             isDirectory = e.isDirectory
                         )
-                    }
+                    }.toList()
                 }
             } catch (e: Exception) {
                 errors.add(e)
@@ -186,7 +185,7 @@ object ArchivePreviewer {
     }
 
     private fun list7z(file: File, password: String?): List<PreviewEntry> {
-        val builder = SevenZFile.builder().setFile(file)
+        val builder = SevenZFile.builder().setMaxMemoryLimitKb(decoderMemoryLimitKiB).setFile(file)
         if (!password.isNullOrEmpty()) builder.setPassword(password.toCharArray())
         builder.get().use { sz ->
             return sz.entries.map { e ->

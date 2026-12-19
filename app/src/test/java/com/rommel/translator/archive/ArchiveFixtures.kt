@@ -6,6 +6,8 @@ import net.lingala.zip4j.model.enums.CompressionMethod
 import net.lingala.zip4j.model.enums.EncryptionMethod
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile
+import org.apache.commons.compress.archivers.sevenz.SevenZMethod
+import org.apache.commons.compress.archivers.sevenz.SevenZMethodConfiguration
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.compressors.CompressorStreamFactory
@@ -79,9 +81,12 @@ object ArchiveFixtures {
     }
 
     /** 用 Commons Compress 生成 7Z */
-    fun write7z(file: File, entries: Map<String, ByteArray>) {
+    fun write7z(file: File, entries: Map<String, ByteArray>, dictionarySize: Int? = null) {
         file.parentFile?.mkdirs()
         SevenZOutputFile(file).use { out ->
+            if (dictionarySize != null) {
+                out.setContentMethods(listOf(SevenZMethodConfiguration(SevenZMethod.LZMA2, dictionarySize)))
+            }
             entries.forEach { (name, data) ->
                 val entry = SevenZArchiveEntry().apply {
                     setName(name)

@@ -3,60 +3,54 @@ package com.rommel.translator.archive
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
-import java.io.FileInputStream
 
 /** 用 SAF 目录树列举其中的压缩包（分卷自动聚合） */
 object SafFileRepository {
 
-    fun listArchiveFiles(context: Context, treeUri: Uri): List<ArchiveFile> {
-        val tree = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
-        val raw = tree.listFiles().mapNotNull { doc ->
-            val name = doc.name ?: return@mapNotNull null
-            if (!doc.isFile) return@mapNotNull null
-            val size = doc.length()
-            val isArchive = VolumeResolver.isArchiveName(name)
-            val isDisguised = !isArchive &&
-                VolumeResolver.isVideoLikeName(name) &&
-                hasAppendedZip(context, doc.uri, size)
-            if (!isArchive && !isDisguised) return@mapNotNull null
-            ArchiveFile(
-                name = name,
-                uri = doc.uri,
-                size = size,
-                format = ArchiveFormat.UNKNOWN
-            )
+    private val probeSlot = Semaphore(1)
+
+    suspend fun listArchiveFiles(context: Context, treeUri: Uri): List<ArchiveFile> {
+        val parentId = DocumentsContract.getTreeDocumentId(treeUri)
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE
+        )
+        val raw = ArrayList<ArchiveFile>()
+        context.contentResolver.query(children, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                currentCoroutineContext().ensureActive()
+                if (cursor.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                val name = cursor.getString(1) ?: continue
+                val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, cursor.getString(0) ?: continue)
+                val format = when {
+                    VolumeResolver.isMediaName(name) -> detectMediaArchive(context, uri) ?: continue
+                    VolumeResolver.isArchiveName(name) -> ArchiveFormat.UNKNOWN
+                    else -> continue
+                }
+                raw.add(ArchiveFile(name, uri, cursor.getLong(3), format))
+            }
         }
         return VolumeResolver.groupFiles(raw)
     }
 
-    /** 检测视频等文件末尾是否拼接了 ZIP（MP4 + ZIP 伪装包，支持 Zip64 / locator） */
-    private fun hasAppendedZip(context: Context, uri: Uri, size: Long): Boolean {
-        if (size < 22) return false
-        return try {
-            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                FileInputStream(pfd.fileDescriptor).use { fis ->
-                    val channel = fis.channel
-                    val readAt: (Long, Int) -> ByteArray = { offset, len ->
-                        val buf = ByteArray(len)
-                        val bb = java.nio.ByteBuffer.wrap(buf)
-                        channel.position(offset)
-                        var total = 0
-                        while (bb.hasRemaining()) {
-                            val n = channel.read(bb)
-                            if (n <= 0) break
-                            total += n
-                        }
-                        if (total == len) buf else buf.copyOf(total)
-                    }
-                    // 与解压/预览共用同一套 ZIP 偏移分析（含 Zip64、尾部附加数据）
-                    ArchiveExtractor.findZipLayout(size, readAt) != null
-                }
-            } ?: false
+    /** 同时只打开一个媒体文件。云端或管道文件无法随机读取时，文件页仍提供手动尝试解压。 */
+    suspend fun detectMediaArchive(context: Context, uri: Uri): ArchiveFormat? = probeSlot.withPermit {
+        try {
+            val descriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: return@withPermit null
+            ParcelFileDescriptor.AutoCloseInputStream(descriptor).use {
+                MediaArchiveDetector.detect(it.channel)?.format
+            }
         } catch (_: Exception) {
-            false
+            null
         }
     }
 
@@ -82,6 +76,11 @@ object SafFileRepository {
 
 /** 把解压到应用私有目录的结果复制到用户通过 SAF 选择的输出目录 */
 object SafOutput {
+    data class Published(
+        val uri: Uri,
+        val title: String,
+        val directories: List<Uri>
+    )
 
     fun publishToTree(
         context: Context,
@@ -89,36 +88,48 @@ object SafOutput {
         treeUri: Uri,
         folderName: String,
         parentDocId: String? = null,
+        onFileWritten: ((Uri) -> Unit)? = null,
         onProgress: (Int) -> Unit
-    ): Uri {
+    ): Published {
         val resolver = context.contentResolver
         val rootDocId = parentDocId?.takeIf { it.isNotBlank() }
             ?: DocumentsContract.getTreeDocumentId(treeUri)
         val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
 
-        val existing = findChild(resolver, treeUri, rootDocId, folderName)
+        val trackForInstall = onFileWritten != null
+        // 自动清理的任务独占一个新目录，避免覆盖或接管同名目录中的旧文件。
+        var title = folderName
+        var existing = findChild(resolver, treeUri, rootDocId, title)
+        var suffix = 1
+        while (trackForInstall && existing != null) {
+            title = "$folderName (${suffix++})"
+            existing = findChild(resolver, treeUri, rootDocId, title)
+        }
+        val createdDirs = mutableListOf<Uri>()
         val outDocUri = if (existing != null && existing.isDirectory) {
             existing.uri
         } else {
             DocumentsContract.createDocument(
-                resolver, parentDocUri, DocumentsContract.Document.MIME_TYPE_DIR, folderName
-            ) ?: throw IllegalStateException("无法在输出目录创建文件夹：$folderName")
+                resolver, parentDocUri, DocumentsContract.Document.MIME_TYPE_DIR, title
+            ) ?: throw IllegalStateException("无法在输出目录创建文件夹：$title")
         }
+        if (trackForInstall) createdDirs.add(outDocUri)
         val outDirId = DocumentsContract.getDocumentId(outDocUri)
 
-        val files = sourceDir.walkTopDown().filter { it.isFile }.toList()
-        val total = files.size.coerceAtLeast(1)
+        val files = sourceDir.walkTopDown().filter { it.isFile }
+        val total = files.count().coerceAtLeast(1)
         files.forEachIndexed { idx, f ->
             val rel = f.relativeTo(sourceDir).path.replace('\\', '/')
-            val docUri = ensureChild(resolver, treeUri, outDirId, rel)
+            val docUri = ensureChild(resolver, treeUri, outDirId, rel, if (trackForInstall) createdDirs else null)
             val ok = resolver.openOutputStream(docUri, "wt")?.use { os ->
                 f.inputStream().use { it.copyTo(os) }
                 true
             } ?: false
             if (!ok) throw IllegalStateException("无法写入文件：$rel")
+            onFileWritten?.invoke(docUri)
             onProgress((idx + 1) * 100 / total)
         }
-        return outDocUri
+        return Published(outDocUri, title, createdDirs)
     }
 
     private data class ChildRef(val uri: Uri, val docId: String, val isDirectory: Boolean)
@@ -155,7 +166,8 @@ object SafOutput {
         resolver: ContentResolver,
         treeUri: Uri,
         outDirId: String,
-        relPath: String
+        relPath: String,
+        createdDirs: MutableList<Uri>?
     ): Uri {
         val parts = relPath.split('/').filter { it.isNotEmpty() }
         var curDocId = outDirId
@@ -169,12 +181,15 @@ object SafOutput {
                 val created = DocumentsContract.createDocument(
                     resolver, parentUri, DocumentsContract.Document.MIME_TYPE_DIR, dirName
                 ) ?: throw IllegalStateException("无法创建目录：$dirName")
+                createdDirs?.add(created)
                 DocumentsContract.getDocumentId(created)
             }
         }
         val fileName = parts.last()
-        val existingFile = findChild(resolver, treeUri, curDocId, fileName)
-        if (existingFile != null && !existingFile.isDirectory) return existingFile.uri
+        if (createdDirs == null) {
+            val existingFile = findChild(resolver, treeUri, curDocId, fileName)
+            if (existingFile != null && !existingFile.isDirectory) return existingFile.uri
+        }
         val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, curDocId)
         return DocumentsContract.createDocument(
             resolver, parentUri, "application/octet-stream", fileName

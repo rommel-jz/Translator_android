@@ -48,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,7 +67,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.ArchiveFile
+import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
+import com.rommel.translator.archive.SafFileRepository
 import com.rommel.translator.archive.VolumeResolver
 import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.service.ExtractService
@@ -364,6 +367,7 @@ fun FileBrowserScreen(
     var message by remember(current) { mutableStateOf<String?>(null) }
     var textView by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
     var refreshKey by remember { mutableStateOf(0) }
+    val mediaFormats = remember(current, refreshKey) { mutableStateMapOf<String, ArchiveFormat?>() }
     var clipboard by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
     var selection by remember(current) { mutableStateOf<FileSelection?>(null) }
     val selectedItems = selection?.items(entries).orEmpty()
@@ -479,7 +483,7 @@ fun FileBrowserScreen(
 
     fun extractFromBrowser(item: FileEntry) {
         val archives = entries.filter {
-            !it.isDir && VolumeResolver.isArchiveName(it.name) && !VolumeResolver.isVideoLikeName(it.name)
+            !it.isDir && VolumeResolver.isArchiveName(it.name)
         }.map { e ->
             ArchiveFile(
                 name = e.name,
@@ -494,7 +498,7 @@ fun FileBrowserScreen(
                 name = item.name,
                 uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, item.docId),
                 size = item.size,
-                format = VolumeResolver.formatFromName(item.name)
+                format = mediaFormats[item.docId] ?: VolumeResolver.formatFromName(item.name)
             )
         startExtraction(target, PasswordVault.passwordFor(context, target.name))
     }
@@ -823,9 +827,18 @@ fun FileBrowserScreen(
 
             items(entries, key = { it.docId }) { entry ->
                 val checked = selection?.ids?.contains(entry.docId) == true
-                val canExtract = !entry.isDir &&
-                    VolumeResolver.isArchiveName(entry.name) &&
-                    !VolumeResolver.isVideoLikeName(entry.name)
+                // 只探测可见的媒体文件，滚动回来复用本次目录的探测结果。
+                if (!entry.isDir && !loading && VolumeResolver.isMediaName(entry.name)) {
+                    LaunchedEffect(entry, refreshKey) {
+                        if (entry.docId !in mediaFormats) {
+                            mediaFormats[entry.docId] = withContext(Dispatchers.IO) {
+                                SafFileRepository.detectMediaArchive(context, SafBrowser.docUri(treeUri, entry.docId))
+                            }
+                        }
+                    }
+                }
+                val mediaFormat = mediaFormats[entry.docId]
+                val canExtract = !entry.isDir && (mediaFormat != null || VolumeResolver.isArchiveName(entry.name))
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -903,6 +916,7 @@ fun FileBrowserScreen(
                                 if (selecting) {
                                     if (entry.isDir) "文件夹" else formatFileSize(entry.size)
                                 } else if (entry.isDir) "文件夹 · 点击进入"
+                                else if (mediaFormat != null) "${formatFileSize(entry.size)} · 内含 ${mediaFormat.label} 压缩包"
                                 else "${formatFileSize(entry.size)} · ${fileHint(entry)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -970,16 +984,15 @@ fun FileBrowserScreen(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (!item.isDir && VolumeResolver.isArchiveName(item.name) &&
-                        !VolumeResolver.isVideoLikeName(item.name)
-                    ) {
+                    val media = VolumeResolver.isMediaName(item.name)
+                    if (!item.isDir && (VolumeResolver.isArchiveName(item.name) || media)) {
                         TextButton(
                             onClick = {
                                 actionItem = null
                                 extractFromBrowser(item)
                             },
                             modifier = Modifier.fillMaxWidth()
-                        ) { Text("解压") }
+                        ) { Text(if (media && mediaFormats[item.docId] == null) "尝试解压" else "解压") }
                     }
                     if (!item.isDir) {
                         TextButton(

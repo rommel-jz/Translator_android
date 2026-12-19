@@ -159,7 +159,7 @@ internal class ArchiveProbe(
 
     private fun sevenZEncrypted(): Boolean {
         return try {
-            SevenZFile.builder().setFile(archive).get().use { sz ->
+            SevenZFile.builder().setMaxMemoryLimitKb(decoderMemoryLimitKiB).setFile(archive).get().use { sz ->
                 val entry = sz.entries.firstOrNull { !it.isDirectory } ?: return false
                 sz.getInputStream(entry).use { ins ->
                     val buf = ByteArray(4096)
@@ -176,7 +176,7 @@ internal class ArchiveProbe(
 
     private fun accepts7z(password: String): Boolean {
         return try {
-            SevenZFile.builder()
+            SevenZFile.builder().setMaxMemoryLimitKb(decoderMemoryLimitKiB)
                 .setFile(archive)
                 .setPassword(password.toCharArray())
                 .get()

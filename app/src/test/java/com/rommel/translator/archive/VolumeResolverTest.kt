@@ -120,8 +120,10 @@ class VolumeResolverTest {
 
         assertEquals("a", VolumeResolver.baseName("a.tar.gz"))
         assertEquals("a", VolumeResolver.baseName("a.7z"))
-        // 视频后缀伪装包会去掉视频后缀
+        // 媒体后缀伪装包会去掉媒体后缀
         assertEquals("a", VolumeResolver.baseName("a.mp4"))
+        assertEquals("封面", VolumeResolver.baseName("封面.JPEG"))
+        assertEquals("图", VolumeResolver.baseName("图.png"))
     }
 
     @Test
@@ -129,9 +131,12 @@ class VolumeResolverTest {
         assertTrue(VolumeResolver.isArchiveName("a.zip"))
         assertTrue(VolumeResolver.isArchiveName("a.part1.rar"))
         assertTrue(VolumeResolver.isArchiveName("a.7z.001"))
-        assertTrue(VolumeResolver.isArchiveName("movie.mp4"))
-        assertTrue(VolumeResolver.isVideoLikeName("movie.MP4"))
-        assertFalse(VolumeResolver.isVideoLikeName("a.zip"))
+        assertFalse(VolumeResolver.isArchiveName("movie.mp4"))
+        assertFalse(VolumeResolver.isArchiveName("photo.jpg"))
+        for (name in listOf("movie.MP4", "cover.jpg", "a.PnG", "demo.JPEG", "demo.webp")) {
+            assertTrue(VolumeResolver.isMediaName(name))
+        }
+        assertFalse(VolumeResolver.isMediaName("a.zip"))
         assertFalse(VolumeResolver.isArchiveName("readme.txt"))
     }
 }

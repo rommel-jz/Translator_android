@@ -1,10 +1,10 @@
 {
-  "versionCode": 30,
-  "versionName": "0.19.1",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.19.1/Translator_android-v0.19.1-debug.apk",
+  "versionCode": 31,
+  "versionName": "0.20",
+  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.20/Translator_android-v0.20-debug.apk",
   "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.19.1/Translator_android-v0.19.1-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.19.1/Translator_android-v0.19.1-debug.apk"
+    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.20/Translator_android-v0.20-debug.apk",
+    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.20/Translator_android-v0.20-debug.apk"
   ],
-  "notes": "自动识别 AZ.7z(1)(1).001删 这类分卷，无需重命名。同组文件放在同一目录，点任意一卷旁的「解压」即可。数字分卷缺少首卷、中间卷或卷号重复时会提示具体卷号。"
+  "notes": "自动识别 JPG、PNG、MP4 等文件中附带的压缩包，可预览和解压。设置中新增「安装成功后自动清理」，默认关闭。开启后通过译盒安装本次新解出的全部 APK，系统确认成功后清理本次解出的文件、原压缩包和同组分卷。"
 }

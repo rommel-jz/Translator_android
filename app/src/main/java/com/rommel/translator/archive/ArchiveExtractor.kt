@@ -121,6 +121,7 @@ object ArchiveExtractor {
                     // 用户取消：立即停止后续引擎尝试
                     throw e
                 } catch (e: Exception) {
+                    if (e.isDecoderMemoryLimit()) throw e
                     val lower = (e.message ?: "").lowercase()
                     // 密码问题不重试，直接报错
                     if (lower.contains("wrong password") || lower.contains("incorrect password") ||
@@ -204,8 +205,9 @@ object ArchiveExtractor {
         if (length < 22) return null
         return try {
             RandomAccessFile(archive, "r").use { raf ->
+                val window = ByteArray(minOf(length, ZIP_TAIL_SCAN_STANDARD.toLong()).toInt())
                 findZipLayout(length) { offset, size ->
-                    val buf = ByteArray(size)
+                    val buf = if (size == window.size) window else ByteArray(size)
                     raf.seek(offset)
                     raf.readFully(buf)
                     buf
@@ -218,7 +220,7 @@ object ArchiveExtractor {
 
     /**
      * 通过随机读取回调分析 ZIP 结构（也能用于 SAF 文件描述符，不必复制整个文件）。
-     * 返回前置数据长度 shift 与 ZIP 段结束位置；不是“前置数据 + ZIP”结构时返回 null。
+     * 返回前置数据长度 shift 与 ZIP 段结束位置。普通 ZIP 的 shift 为 0。
      */
     internal fun findZipLayout(
         length: Long,
@@ -226,14 +228,17 @@ object ArchiveExtractor {
     ): ZipLayout? {
         if (length < 22) return null
         try {
-            val firstTail = minOf(length, ZIP_TAIL_SCAN_STANDARD.toLong()).toInt()
-            var eocd = findEocd(length, firstTail, readAt)
-            // 末尾附加了额外数据的非标准 ZIP：扩大尾部搜索范围
-            if (eocd == null && length > ZIP_TAIL_SCAN_STANDARD) {
-                val extTail = minOf(length, ZIP_TAIL_SCAN_EXTENDED.toLong()).toInt()
-                eocd = findEocd(length, extTail, readAt)
+            // 每次最多读取约 64 KiB，相邻窗口重叠 21 字节，覆盖跨窗口的 22 字节 EOCD。
+            val lowerBound = (length - ZIP_TAIL_SCAN_EXTENDED).coerceAtLeast(0L)
+            var end = length
+            var eocd: EocdFields?
+            while (true) {
+                val size = minOf(end - lowerBound, ZIP_TAIL_SCAN_STANDARD.toLong()).toInt()
+                eocd = findEocd(end, size, readAt)
+                if (eocd != null) break
+                if (end - size == lowerBound) return null
+                end -= size - 21
             }
-            if (eocd == null) return null
             // 分卷 ZIP（EOCD 记录的分卷号 > 0）交给 zip4j 的分卷逻辑处理
             if (eocd.diskNumber > 0 || eocd.cdStartDisk > 0) return null
 
@@ -276,7 +281,7 @@ object ArchiveExtractor {
             }
             if (cdSize < 0 || cdActual < 0 || cdActual >= length) return null
             val shift = cdActual - cdOffset
-            if (shift <= 0 || shift >= length) return null
+            if (shift < 0 || shift >= length) return null
 
             // 校验：真实位置确实是中央目录头，移位后的 ZIP 起点确实是本地文件头
             val check = readAt(cdActual, 4)
@@ -298,6 +303,7 @@ object ArchiveExtractor {
      */
     internal fun normalizeZipWithPrefix(archive: File): File? {
         val layout = findZipLayout(archive) ?: return null
+        if (layout.shift == 0L) return null
         val parent = archive.parentFile ?: return null
         val out = File(parent, "zip_slice_${System.nanoTime()}.tmp")
         return try {
@@ -409,6 +415,10 @@ object ArchiveExtractor {
             ((props[2].toInt() and 0xFF) shl 8) or
             ((props[3].toInt() and 0xFF) shl 16) or
             ((props[4].toInt() and 0xFF) shl 24)
+        val needed = LZMAInputStream.getMemoryUsage(dictSize, propsByte)
+        if (needed > decoderMemoryLimitKiB) {
+            throw org.tukaani.xz.MemoryLimitException(needed, decoderMemoryLimitKiB)
+        }
         // ZIP 规范要求 LZMA 流带结束标记，传 -1 让解压流按结束标记读取
         return LZMAInputStream(raw, -1L, propsByte, dictSize)
     }
@@ -421,10 +431,13 @@ object ArchiveExtractor {
         charset: java.nio.charset.Charset?
     ) {
         CommonsZipFile(archive, charset?.name() ?: "UTF-8").use { zf ->
-            val entries = zf.entries.toList()
-            val files = entries.filter { !it.isDirectory }
-            val totalBytes = files.sumOf { if (it.size > 0) it.size else 0L }
-            val totalCount = entries.size.coerceAtLeast(1)
+            var totalBytes = 0L
+            var totalCount = 0
+            for (entry in zf.entries) {
+                totalCount++
+                if (!entry.isDirectory && entry.size > 0) totalBytes += entry.size
+            }
+            val buf = ByteArray(64 * 1024)
             var doneBytes = 0L
             var lastPercent = -1
             fun report(percent: Int, name: String) {
@@ -434,7 +447,7 @@ object ArchiveExtractor {
                     onProgress(p, name)
                 }
             }
-            entries.forEachIndexed { i, entry ->
+            zf.entries.asSequence().forEachIndexed { i, entry ->
                 val target = safeResolve(destDir, entry.name)
                 if (target != null) {
                     if (entry.isDirectory) {
@@ -449,7 +462,7 @@ object ArchiveExtractor {
                                 // ZIP 方法 95（XZ）：Commons Compress 不提供解压器，用 raw 流套 XZ 解压
                                 val raw = zf.getRawInputStream(entry)
                                     ?: throw IllegalStateException("无法读取压缩条目：${entry.name}")
-                                XZCompressorInputStream(BufferedInputStream(raw))
+                                XZCompressorInputStream(BufferedInputStream(raw), false, decoderMemoryLimitKiB)
                             }
                             !encrypted && entry.method == ZIP_METHOD_LZMA -> {
                                 // ZIP 方法 14（LZMA）：用 XZ for Java 的 LZMAInputStream 解压 raw 流
@@ -461,8 +474,7 @@ object ArchiveExtractor {
                         }
                         input.use { ins ->
                             target.outputStream().buffered().use { out ->
-                                val buf = ByteArray(64 * 1024)
-                                while (true) {
+                                    while (true) {
                                     val n = ins.read(buf)
                                     if (n < 0) break
                                     out.write(buf, 0, n)
@@ -493,6 +505,7 @@ object ArchiveExtractor {
         val length = archive.length().coerceAtLeast(1L)
         val counting = CountingFileInputStream(archive)
         ZipArchiveInputStream(counting, charset?.name() ?: "UTF-8").use { zis ->
+            val buf = ByteArray(64 * 1024)
             while (true) {
                 val entry = zis.nextZipEntry ?: break
                 val name = entry.name
@@ -503,7 +516,6 @@ object ArchiveExtractor {
                     } else {
                         target.parentFile?.mkdirs()
                         target.outputStream().buffered().use { out ->
-                            val buf = ByteArray(64 * 1024)
                             while (true) {
                                 val n = zis.read(buf)
                                 if (n < 0) break
@@ -529,6 +541,7 @@ object ArchiveExtractor {
         val length = archive.length().coerceAtLeast(1L)
         val counting = CountingFileInputStream(archive)
         java.util.zip.ZipInputStream(counting, charset ?: Charsets.UTF_8).use { zis ->
+            val buf = ByteArray(64 * 1024)
             while (true) {
                 val entry = zis.nextEntry ?: break
                 val name = entry.name
@@ -539,7 +552,6 @@ object ArchiveExtractor {
                     } else {
                         target.parentFile?.mkdirs()
                         target.outputStream().buffered().use { out ->
-                            val buf = ByteArray(64 * 1024)
                             while (true) {
                                 val n = zis.read(buf)
                                 if (n < 0) break
@@ -597,6 +609,7 @@ object ArchiveExtractor {
         val pwd = password?.takeIf { it.isNotEmpty() }?.toCharArray()
         val counting = CountingFileInputStream(archive)
         Zip4jInputStream(counting, pwd, charset ?: Charsets.UTF_8).use { zis ->
+            val buf = ByteArray(64 * 1024)
             while (true) {
                 val header = zis.nextEntry ?: break
                 val name = header.fileName
@@ -607,7 +620,6 @@ object ArchiveExtractor {
                     } else {
                         target.parentFile?.mkdirs()
                         target.outputStream().buffered().use { out ->
-                            val buf = ByteArray(64 * 1024)
                             while (true) {
                                 val n = zis.read(buf)
                                 if (n < 0) break
@@ -646,12 +658,13 @@ object ArchiveExtractor {
         destDir: File,
         onProgress: (Int, String) -> Unit
     ) {
-        val builder = SevenZFile.builder().setFile(archive)
+        val builder = SevenZFile.builder().setMaxMemoryLimitKb(decoderMemoryLimitKiB).setFile(archive)
         val pwd = password?.takeIf { it.isNotEmpty() }
         if (pwd != null) builder.setPassword(pwd.toCharArray())
 
         builder.get().use { sz ->
-            val total = sz.entries.toList().size.coerceAtLeast(1)
+            val total = sz.entries.count().coerceAtLeast(1)
+            val buf = ByteArray(64 * 1024)
             var i = 0
             while (true) {
                 val entry = sz.nextEntry ?: break
@@ -662,7 +675,6 @@ object ArchiveExtractor {
                     } else {
                         target.parentFile?.mkdirs()
                         target.outputStream().buffered().use { out ->
-                            val buf = ByteArray(64 * 1024)
                             while (true) {
                                 val n = sz.read(buf)
                                 if (n < 0) break
@@ -735,7 +747,7 @@ object ArchiveExtractor {
         val inner = File(archive.parentFile ?: destDir, "stream_inner.tmp")
         if (inner.exists()) inner.delete()
         try {
-            CompressorStreamFactory()
+            CompressorStreamFactory(false, decoderMemoryLimitKiB)
                 .createCompressorInputStream(BufferedInputStream(archive.inputStream()))
                 .use { cin ->
                     inner.outputStream().buffered().use { out -> cin.copyTo(out) }

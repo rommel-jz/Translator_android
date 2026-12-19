@@ -23,12 +23,16 @@ object VolumeResolver {
         ".zip", ".rar", ".7z", ".tar", ".tgz", ".gz", ".bz2", ".tbz2", ".xz", ".txz"
     )
 
-    private val VIDEO_SUFFIXES = listOf(".mp4", ".mkv", ".avi", ".mov", ".webm")
+    private val VIDEO_SUFFIXES = listOf(".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".3gp", ".flv", ".wmv", ".mpg", ".mpeg")
+    private val MEDIA_SUFFIXES = VIDEO_SUFFIXES + listOf(
+        ".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".gif", ".heic", ".heif", ".avif", ".tif", ".tiff"
+    )
+    private val OUTPUT_SUFFIXES = ARCHIVE_SUFFIXES + MEDIA_SUFFIXES
 
-    /** 视频类文件：可能被用来伪装“视频 + 末尾拼接 ZIP”的压缩包 */
-    fun isVideoLikeName(name: String): Boolean {
+    /** 媒体后缀只用于选择要检查的文件，实际格式由内容确定。 */
+    fun isMediaName(name: String): Boolean {
         val lower = name.lowercase()
-        return VIDEO_SUFFIXES.any { lower.endsWith(it) }
+        return MEDIA_SUFFIXES.any { lower.endsWith(it) }
     }
 
     private data class Key(val group: String, val display: String, val order: Int, val numberWidth: Int = 0)
@@ -81,8 +85,7 @@ object VolumeResolver {
         return if (candidate != name && isArchiveOrPart(candidate)) candidate else name
     }
 
-    fun isArchiveName(name: String): Boolean =
-        isVideoLikeName(name) || isArchiveOrPart(logicalName(name))
+    fun isArchiveName(name: String): Boolean = isArchiveOrPart(logicalName(name))
 
     /** 分组结果（纯文件名，不含 Uri，便于在 JVM 单元测试中直接验证） */
     data class VolumeGroup(
@@ -149,7 +152,7 @@ object VolumeResolver {
                 name = group.displayName,
                 uri = volumes.first().uri,
                 size = members.sumOf { it.size },
-                format = group.format,
+                format = if (group.format == ArchiveFormat.UNKNOWN && members.size == 1) members.first().format else group.format,
                 volumes = volumes,
                 volumeIssue = group.volumeIssue
             )
@@ -175,7 +178,7 @@ object VolumeResolver {
     fun baseName(name: String): String {
         val display = keyOf(logicalName(name)).display
         val plain = display.replaceFirst(COPY_NUMBERS, "")
-        val suffix = (ARCHIVE_SUFFIXES + VIDEO_SUFFIXES).firstOrNull { plain.endsWith(it, ignoreCase = true) }
+        val suffix = OUTPUT_SUFFIXES.firstOrNull { plain.endsWith(it, ignoreCase = true) }
             ?: return display
         return display.removeRange(plain.length - suffix.length, plain.length).ifBlank { name }
     }
