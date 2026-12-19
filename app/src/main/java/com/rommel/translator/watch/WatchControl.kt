@@ -3,6 +3,7 @@ package com.rommel.translator.watch
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import com.rommel.translator.archive.BatchProgress
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.TrackedFile
 import com.rommel.translator.prefs.ExtractionOptions
@@ -122,7 +123,8 @@ internal object WatchControl {
 
     /** 排队后可能换文件、移除目录或关闭监听。核对不通过时不能继续写出、安装或自动清理。 */
     suspend fun verify(
-        context: Context, request: ExtractRequest, sources: List<TrackedFile>, checkGroup: Boolean = true
+        context: Context, request: ExtractRequest, sources: List<TrackedFile>, checkGroup: Boolean = true,
+        allowWaiting: Boolean = false
     ) {
         val token = request.watchToken
         if (token == null) {
@@ -137,23 +139,19 @@ internal object WatchControl {
         val root = DocumentsContract.getTreeDocumentId(tree)
         val parent = request.watchParentDocId ?: root
         check(parent == root || config.recursive(folder)) { "已停止监听子文件夹" }
-        check(sources.isNotEmpty() && sources.size == request.volumeUris.size && fingerprint(sources) == request.watchFingerprint) {
-            "下载文件发生变化，将在稳定后重新检查"
-        }
-        if (checkGroup) {
+        WatchPlanner.verifyQueued(request.archiveName, watchFiles(sources), request.volumeUris.size,
+            request.watchFingerprint, allowWaiting, checkGroup) { key ->
             // 输出到默认文件夹时仍然只在源文件所在的那一层核对分卷。
             val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
-            val key = WatchPlanner.groupKey(sources.first().name)
-            val current = WatchPlanner.groups(listWatchFiles(context, uri, key)).singleOrNull()
-            check(current?.fingerprint == request.watchFingerprint) { "分卷有变化或仍在下载，已保留原包" }
+            listWatchFiles(context, uri, key)
         }
     }
 
-    /** 恢复队列时也补记整批，避免入队后进程中断导致重复调度。 */
-    fun noteQueued(context: Context, requests: List<ExtractRequest>) {
+    /** 保留队列下标，恢复时用已落盘的进度区分待稳定项和已处理项。 */
+    fun noteQueued(context: Context, requests: List<ExtractRequest>, progress: BatchProgress) {
         for (folder in config(context).value.folders) {
-            val ids = requests.filter { it.watchToken == folder.token }.mapNotNull { it.watchFingerprint }
-            if (ids.isNotEmpty()) ledger(context, folder).markHandled(ids)
+            val ids = requests.map { if (it.watchToken == folder.token) it.watchFingerprint else null }
+            if (ids.any { it != null }) ledger(context, folder).recordQueue(ids, progress)
         }
     }
 

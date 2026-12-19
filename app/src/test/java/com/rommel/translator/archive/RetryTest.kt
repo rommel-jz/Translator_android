@@ -4,6 +4,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RetryTest {
+    @Test fun `下载等待不算完成失败或取消 恢复单包和批量进度时保留原下标`() {
+        val waiting = BatchProgress().waitForDownload()
+        val single = waiting.restoredSingleState("a.zip")
+        assertEquals("等待下载完成", single.stage)
+        assertFalse(single.done)
+        assertNull(single.error)
+        assertFalse(waiting.advance("b.zip", null).shouldOfferInstall(true, 1))
+        val mixed = waiting.advance("b.zip", null).skip().advance("d.zip", "空间不足")
+        assertEquals(4, mixed.completed)
+        assertEquals(1, mixed.succeeded)
+        assertEquals(1, mixed.cancelled)
+        assertEquals(1, mixed.failed)
+        assertTrue(mixed.summary(4).contains("等待下载 1"))
+        assertEquals(listOf(3), mixed.retryItems { index, _ -> index })
+    }
+
     @Test fun `单包收尾时被系统中断 重开后保留本次完成状态`() {
         val done = BatchProgress().advance("a.zip", null).restoredSingleState("a.zip")
         assertEquals(100, done.percent)

@@ -70,6 +70,7 @@ import com.rommel.translator.prefs.RecentExtract
 import com.rommel.translator.prefs.RecentExtractStore
 import com.rommel.translator.watch.DownloadMonitor
 import com.rommel.translator.watch.WatchControl
+import com.rommel.translator.watch.WatchDownloadPending
 import com.rommel.translator.watch.WatchInstallOffer
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CancellationException
@@ -261,7 +262,7 @@ class ExtractService : Service() {
                                     ExtractStatus.reset()
                                     false
                                 } else {
-                                    beginQueue(id)
+                                    beginQueue(id, freshWatch = true)
                                     true
                                 }
                             }
@@ -301,7 +302,7 @@ class ExtractService : Service() {
         active.refresh()
     }
 
-    private fun beginQueue(id: String) {
+    private fun beginQueue(id: String, freshWatch: Boolean = false) {
         ExtractStatus.update { ExtractState(running = true, stage = "准备解压") }
         val prefs = getSharedPreferences("extract_prefs", MODE_PRIVATE)
         overlayEnabled = prefs.getBoolean("overlay_enabled", false)
@@ -315,7 +316,7 @@ class ExtractService : Service() {
         WatchInstallOffer.clear(this)
         watchBatch = PendingExtractStore.isWatched(this)
         // 先进入 runQueue 的 try/finally，再调度到 IO，立即取消也能清理状态并回到监听。
-        job = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { runQueue(id) }
+        job = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { runQueue(id, freshWatch) }
     }
 
     override fun onDestroy() {
@@ -329,7 +330,7 @@ class ExtractService : Service() {
         val state: ExtractState, val complete: Boolean, val apps: List<ExtractedApk>, val appCount: Int
     )
 
-    private suspend fun runQueue(id: String) {
+    private suspend fun runQueue(id: String, freshWatch: Boolean) {
         var stats = BatchProgress()
         var total = 0
         var end = ExtractState()
@@ -339,7 +340,7 @@ class ExtractService : Service() {
             kotlinx.coroutines.yield()
             var batch = PendingExtractStore.load(this, id) ?: error("未找到解压队列")
             TaskQueue.open(id, batch)
-            if (watchBatch) WatchControl.noteQueued(this, batch.requests)
+            if (watchBatch) WatchControl.noteQueued(this, batch.requests, batch.progress)
             total = batch.requests.size
             stats = batch.progress
             if (total == 1 && stats.completed == 1) {
@@ -356,7 +357,9 @@ class ExtractService : Service() {
                 val outcome = try {
                     TaskQueue.checkCancellation()
                     val current = if (batch.retry) WatchControl.refreshManualVolumes(this, req) else req
-                    val item = runExtract(id, current, index + 1, batch)
+                    // 恢复游标首项可能已经写出部分文件，暂存写回没有 ZIP 断点可供判断。
+                    val item = runExtract(id, current, index + 1, batch,
+                        allowWaiting = freshWatch || index > batch.progress.completed)
                     end = item.state
                     appCount += item.appCount
                     apps.addAll(item.apps.take(MAX_APKS - apps.size))
@@ -370,6 +373,11 @@ class ExtractService : Service() {
                         paused = false
                         end = ExtractState(stage = "已取消", archiveName = req.archiveName)
                         "已取消"
+                    } else if (e is WatchDownloadPending) {
+                        stats = stats.waitForDownload()
+                        end = ExtractState(stage = "等待下载完成", archiveName = req.archiveName,
+                            batchSummary = "文件稳定后将自动重新检查")
+                        end.stage
                     } else {
                         val msg = friendlyError(e, !req.password.isNullOrEmpty())
                         stats = stats.advance(req.archiveName, msg)
@@ -378,12 +386,14 @@ class ExtractService : Service() {
                     }
                 }
                 PendingExtractStore.checkpoint(this, id, stats)
+                // 先保存游标。若此处进程中断，恢复队列时也会解除相同指纹的处理标记。
+                if (stats.waitingAt(index)) WatchControl.noteQueued(this, batch.requests, stats)
                 val updated = TaskQueue.advance(id, outcome)
                 batch = batch.copy(requests = updated)
                 total = updated.size
             }
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            val summary = if (total > 1) stats.summary(total) else ""
+            val summary = if (total > 1) stats.summary(total) else end.batchSummary
             if (total > 1) end = ExtractState(done = stats.succeeded + stats.partial > 0)
             end = end.copy(
                 batchTotal = total, batchIndex = total, batchSummary = summary,
@@ -418,7 +428,9 @@ class ExtractService : Service() {
                     runCatching {
                         postFinalNotification(
                             if (result.autoInstallPending) "解压完成 · 点此确认安装" else result.stage,
-                            if (result.autoInstallPending) result.apks.single().name else result.batchSummary.ifEmpty {
+                            if (result.autoInstallPending) result.apks.single().name
+                            else if (total == 1 && stats.waitingAt(0)) result.archiveName
+                            else result.batchSummary.ifEmpty {
                                 result.error ?: if (target == null) result.archiveName else "已解压到：${result.outputFolderName}（点击查看）"
                             },
                             result.outputTreeUri?.toString(), target?.let(DocumentsContract::getDocumentId),
@@ -551,7 +563,9 @@ class ExtractService : Service() {
         return Staged(complete, nested, effectivePassword)
     }
 
-    private suspend fun runExtract(id: String, req: ExtractRequest, index: Int, batch: PendingExtractStore.Batch): PublishedItem = withContext(Dispatchers.IO) {
+    private suspend fun runExtract(
+        id: String, req: ExtractRequest, index: Int, batch: PendingExtractStore.Batch, allowWaiting: Boolean
+    ): PublishedItem = withContext(Dispatchers.IO) {
         val total = batch.requests.size
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Translator:extract").apply {
@@ -561,6 +575,7 @@ class ExtractService : Service() {
         val workDir = File(cacheDir, "extract_work").apply { deleteRecursively(); mkdirs() }
         val outDir = File(cacheDir, "extract_out").apply { deleteRecursively(); mkdirs() }
         try {
+            waitIfPaused()
             ExtractStatus.update {
                 it.copy(
                     running = true, paused = paused, done = false, error = null, percent = 0,
@@ -581,7 +596,14 @@ class ExtractService : Service() {
             val deleteRequested = canClean() && batch.deleteSources && SourceCleanup.enabled(this@ExtractService)
             val nestedEnabled = whole && ExtractionOptions.enabled(this@ExtractService, ExtractionOptions.NESTED)
             val sources = req.volumeUris.mapNotNull { CleanupDocuments.snapshot(this@ExtractService, it) }
-            WatchControl.verify(this@ExtractService, req, sources)
+            val checkpointFile = PendingExtractStore.zipCheckpoint(this@ExtractService, id, index)
+            try {
+                WatchControl.verify(this@ExtractService, req, sources, allowWaiting =
+                    allowWaiting && req.watchToken != null && !batch.retry && !checkpointFile.exists())
+            } catch (e: WatchDownloadPending) {
+                waitIfPaused()
+                throw e
+            }
             if (req.watchToken == null && sources.size == req.volumeUris.size) runCatching {
                 WatchControl.noteManual(this@ExtractService, sources)
             }
@@ -619,7 +641,6 @@ class ExtractService : Service() {
             val deleteAfterExtract: Boolean
             var stage: String
             var outputVerified = true
-            val checkpointFile = PendingExtractStore.zipCheckpoint(this@ExtractService, id, index)
             val recorder = InstallCleanup.Recorder(this@ExtractService, workDir) {
                 !isActive && !cancelled && checkpointFile.exists()
             }

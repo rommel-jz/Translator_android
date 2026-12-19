@@ -19,6 +19,7 @@ internal data class WatchGroup(
 internal data class WatchMark(val firstSeen: Long, val handled: Boolean)
 internal data class WatchScan(val groups: List<WatchGroup>, val waiting: String?)
 internal class WatchLimitExceeded(message: String) : Exception(message)
+internal class WatchDownloadPending : IllegalStateException("等待下载完成")
 
 /** 只比较元数据，等候期间不打开文件，也不保留上轮的文件列表。 */
 internal object WatchPlanner {
@@ -36,6 +37,36 @@ internal object WatchPlanner {
         if (pending == null) name else name.take(pending.range.first).removePrefix(".")
 
     fun groupKey(name: String): String = VolumeResolver.groupKey(originalName(name, temporary.find(name)))
+
+    /** 单包可以用入队名。数字切片和 partNN.rar 的显示名没有卷号，需要用仍可核对的原卷名。 */
+    private fun queuedKey(name: String, sources: List<WatchFile>, volumeCount: Int): String? {
+        if (volumeCount == 1) return groupKey(name)
+        val group = VolumeResolver.groupNames(sources.map { it.name }).singleOrNull() ?: return null
+        if (!group.displayName.equals(name, true)) return null
+        return VolumeResolver.retryVolumeKey(group.names.first())
+    }
+
+    /** 下载途中来源快照可能为空或过时。只在首次写入前，优先看原目录中同组的下载标记。 */
+    inline fun verifyQueued(
+        name: String, sources: List<WatchFile>, volumeCount: Int, expected: String?,
+        allowWaiting: Boolean, checkGroup: Boolean = true, readGroup: (String) -> List<WatchFile>
+    ) {
+        val matches = sources.isNotEmpty() && sources.size == volumeCount && fingerprint(sources) == expected
+        val key = when {
+            !checkGroup -> null
+            matches -> groupKey(sources.first().name)
+            allowWaiting -> queuedKey(name, sources, volumeCount)
+            else -> null
+        }
+        val files = if (key == null) emptyList() else readGroup(key)
+        if (allowWaiting && files.any { it.size <= 0 || temporary.containsMatchIn(it.name) }) {
+            throw WatchDownloadPending()
+        }
+        check(matches) { "下载文件发生变化，将在稳定后重新检查" }
+        if (checkGroup) check(groups(files).singleOrNull()?.fingerprint == expected) {
+            "分卷有变化或仍在下载，已保留原包"
+        }
+    }
 
     /** 手动重试时只补卷，不能用同名新文件顶替已选文档，也不能遗漏未完成的卷。 */
     fun retryVolumeIds(previous: List<String>, files: List<WatchFile>): List<String> {

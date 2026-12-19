@@ -1,5 +1,6 @@
 package com.rommel.translator.watch
 
+import com.rommel.translator.archive.BatchProgress
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -116,11 +117,19 @@ internal class WatchLedger(private val file: File) {
         current
     }
 
-    fun markHandled(ids: Collection<String>) = synchronized(lock) {
+    fun markHandled(ids: Collection<String>) = recordQueue(ids, BatchProgress())
+
+    /** 退回等待的指纹必须清掉旧的处理标记，下次真正看到完整文件才从头计时。 */
+    fun recordQueue(ids: Collection<String?>, progress: BatchProgress) = synchronized(lock) {
         val snapshot = load() ?: return
         val marks = snapshot.active
         var changed = false
-        for (id in ids) {
+        for ((index, id) in ids.withIndex()) {
+            if (id == null) continue
+            if (progress.waitingAt(index)) {
+                if (marks.remove(id) != null || snapshot.history.remove(id)) changed = true
+                continue
+            }
             if (marks[id]?.handled == true || id in snapshot.history) continue
             if (id !in marks && marks.size >= MAX_FILES) continue
             marks[id] = WatchMark(0, true)

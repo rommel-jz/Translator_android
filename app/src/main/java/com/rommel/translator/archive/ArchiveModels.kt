@@ -107,6 +107,8 @@ data class ExtractedApk(
 internal fun BatchProgress.restoredSingleState(name: String): ExtractState {
     require(completed == 1)
     return when {
+        waitingAt(0) -> ExtractState(stage = "等待下载完成", archiveName = name,
+            batchSummary = "文件稳定后将自动重新检查")
         cancelled > 0 -> ExtractState(stage = "已取消", archiveName = name)
         failed > 0 -> ExtractState(stage = "解压失败", archiveName = name,
             error = details.firstOrNull() ?: "上次解压未成功，请检查原包")

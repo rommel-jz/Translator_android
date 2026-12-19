@@ -6,13 +6,18 @@ internal data class BatchProgress(
     val failed: Int = 0,
     val partial: Int = 0,
     val details: List<String> = emptyList(),
-    // 按原始队列下标标记普通失败和密码失败。旧版本未记录的项和已产出结果的项都不重跑。
+    // 按原始队列下标记录失败、取消和等待下载。只有 F/P 允许手动重试。
     val retryState: String = ""
 ) {
     val cancelled get() = retryState.count { it == 'C' }
-    val succeeded get() = completed - failed - partial - cancelled
+    private val waiting get() = retryState.take(completed).count { it == 'W' }
+    val succeeded get() = completed - failed - partial - cancelled - waiting
 
     fun skip() = copy(completed = completed + 1, retryState = retryState.padEnd(completed, '-') + 'C')
+
+    fun waitForDownload() = copy(completed = completed + 1, retryState = retryState.padEnd(completed, '-') + 'W')
+
+    fun waitingAt(index: Int) = index in 0 until completed && retryState.getOrNull(index) == 'W'
 
     /** 提交取消和任务完成可能交错。只推进仍指向该请求的游标，落盘成功后才通知解码器。 */
     fun cancelCurrent(index: Int, persist: (BatchProgress) -> Boolean): Boolean =
@@ -39,6 +44,7 @@ internal data class BatchProgress(
     fun summary(total: Int) = buildString {
         append("成功 $succeeded")
         if (partial > 0) append(" · 部分完成 $partial")
+        if (waiting > 0) append(" · 等待下载 $waiting")
         if (cancelled > 0) append(" · 已取消 $cancelled")
         if (failed > 0) append(" · 失败 $failed")
         if (completed < total) append(" · 未处理 ${total - completed}")
@@ -46,7 +52,7 @@ internal data class BatchProgress(
     }
 
     fun shouldOfferInstall(enabled: Boolean, apkCount: Int) =
-        enabled && completed > 0 && failed == 0 && partial == 0 && cancelled == 0 && apkCount == 1
+        enabled && completed > 0 && failed == 0 && partial == 0 && cancelled == 0 && waiting == 0 && apkCount == 1
 }
 
 internal fun pastedPassword(text: String?): String? =

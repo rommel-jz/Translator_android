@@ -98,8 +98,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 
 private val HeaderStart = Color(0xFF6A5CFF)
 private val HeaderEnd = Color(0xFF4E8CFF)
@@ -156,7 +154,6 @@ fun ExtractScreen() {
     var deleteConfirm by remember(status.sourceDeletePlan) { mutableStateOf(false) }
     var taskDismissed by remember(status.running, status.outputUri, status.stage) { mutableStateOf(false) }
     var resultFirst by remember(incomingFile) { mutableStateOf(false) }
-    var sharingResult by remember { mutableStateOf(false) }
     var recentList by remember { mutableStateOf(RecentExtractStore.list(context)) }
     var vaultEntries by remember { mutableStateOf(PasswordVault.entries(context)) }
 
@@ -929,6 +926,13 @@ fun ExtractScreen() {
             val outputId = if (showTask && latest.done) latest.outputUri?.let {
                 runCatching { DocumentsContract.getDocumentId(it) }.getOrNull()
             } else null
+            var sharingResult by remember(outputTree, outputId) { mutableStateOf(false) }
+            if (sharingResult && outputTree != null && outputId != null) {
+                ResultShareDialog(outputTree, outputId, latest.outputFolderName) { error ->
+                    sharingResult = false
+                    if (error != null) message = error
+                }
+            }
             val shownRecent = remember(recentList, outputId, outputTree) {
                 recentList.filterNot { it.outputDocId == outputId && it.outputTreeUri == outputTree?.toString() }
                     .distinctBy { it.outputTreeUri to it.outputDocId }
@@ -961,25 +965,7 @@ fun ExtractScreen() {
                                     browserTarget = BrowserTarget(outputTree, outputId, latest.outputFolderName)
                                     selectedTab = TAB_FILES
                                 }),
-                                onShare = {
-                                    if (outputTree != null && outputId != null && !sharingResult) {
-                                        sharingResult = true
-                                        scope.launch {
-                                            val res = withContext(Dispatchers.IO) {
-                                                runCatching {
-                                                    zipSafFolderToCache(context, outputTree, outputId,
-                                                        latest.outputFolderName.ifBlank { "解压结果" })
-                                                }
-                                            }
-                                            sharingResult = false
-                                            res.onSuccess { file ->
-                                                if (!shareExtractedResult(context, file)) message = "无法调起分享"
-                                            }.onFailure { e ->
-                                                message = "打包分享失败：${e.message ?: e.javaClass.simpleName}"
-                                            }
-                                        }
-                                    }
-                                },
+                                onShare = { sharingResult = true },
                                 onDelete = { deleteConfirm = true },
                                 onDismiss = { taskDismissed = true }
                             )
@@ -1277,72 +1263,6 @@ private fun BottomNav(current: Int, onSelect: (Int) -> Unit) {
         }
     }
 }
-
-/** 把 SAF 输出文件夹打包成缓存里的 ZIP，用于「分享结果」 */
-private fun zipSafFolderToCache(
-    context: Context,
-    treeUri: Uri,
-    docId: String,
-    folderTitle: String
-): File {
-    val resolver = context.contentResolver
-    val safeName = folderTitle.replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { "解压结果" }
-    val outDir = File(context.cacheDir, "share_tmp").apply { deleteRecursively(); mkdirs() }
-    val outFile = File(outDir, "$safeName.zip")
-    val projection = arrayOf(
-        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-        DocumentsContract.Document.COLUMN_MIME_TYPE
-    )
-
-    fun childrenOf(parentDocId: String): List<Triple<String, String, Boolean>> {
-        val result = ArrayList<Triple<String, String, Boolean>>()
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
-        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-            val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            while (cursor.moveToNext()) {
-                val id = if (idIdx >= 0 && !cursor.isNull(idIdx)) cursor.getString(idIdx) else continue
-                val name = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else continue
-                val mime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) cursor.getString(mimeIdx) else ""
-                result.add(Triple(id, name, mime == DocumentsContract.Document.MIME_TYPE_DIR))
-            }
-        }
-        return result
-    }
-
-    ZipOutputStream(outFile.outputStream().buffered()).use { zos ->
-        fun walk(parentDocId: String, prefix: String) {
-            childrenOf(parentDocId).forEach { (id, name, isDir) ->
-                val rel = if (prefix.isEmpty()) name else "$prefix/$name"
-                if (isDir) {
-                    walk(id, rel)
-                } else {
-                    val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
-                    zos.putNextEntry(ZipEntry(rel))
-                    resolver.openInputStream(childUri)?.use { it.copyTo(zos) }
-                    zos.closeEntry()
-                }
-            }
-        }
-        walk(docId, "")
-    }
-    return outFile
-}
-
-/** 把打包好的结果 ZIP 通过系统分享出去 */
-private fun shareExtractedResult(context: Context, file: File): Boolean = runCatching {
-    val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
-    val send = Intent(Intent.ACTION_SEND).apply {
-        type = "application/zip"
-        putExtra(Intent.EXTRA_STREAM, uri)
-        clipData = android.content.ClipData.newRawUri(file.name, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    context.startActivity(Intent.createChooser(send, "分享解压结果"))
-    true
-}.getOrDefault(false)
 
 private data class BrowserTarget(val treeUri: Uri, val docId: String, val title: String)
 
