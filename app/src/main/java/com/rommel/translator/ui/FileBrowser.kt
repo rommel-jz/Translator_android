@@ -77,6 +77,9 @@ import com.rommel.translator.archive.SafFileRepository
 import com.rommel.translator.archive.VolumeResolver
 import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.service.ExtractService
+import com.rommel.translator.watch.WatchControl
+import com.rommel.translator.watch.WatchFile
+import com.rommel.translator.service.TaskQueue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -103,20 +106,27 @@ object SafBrowser {
         DocumentsContract.Document.COLUMN_LAST_MODIFIED
     )
 
-    fun listChildren(context: Context, treeUri: Uri, parentDocId: String): List<FileEntry> {
+    fun listChildren(context: Context, treeUri: Uri, parentDocId: String, requireComplete: Boolean = false): List<FileEntry> {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val result = ArrayList<FileEntry>()
         context.contentResolver.query(childrenUri, PROJECTION, null, null, null)?.use { cursor ->
+            if (requireComplete) {
+                check(!cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING) &&
+                    !cursor.extras.containsKey(DocumentsContract.EXTRA_ERROR)) { "目录尚未读取完整，请稍后重试" }
+            }
             val idxId = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val idxName = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
             val idxMime = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
             val idxSize = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
             val idxModified = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
             while (cursor.moveToNext()) {
+                if (requireComplete) check(idxId >= 0 && !cursor.isNull(idxId) && idxName >= 0 &&
+                    !cursor.isNull(idxName) && idxMime >= 0 && !cursor.isNull(idxMime)) { "文件信息不完整" }
                 val id = (if (idxId >= 0) cursor.getString(idxId) else null) ?: continue
                 val name = (if (idxName >= 0) cursor.getString(idxName) else null) ?: id
                 val mime = (if (idxMime >= 0) cursor.getString(idxMime) else null) ?: ""
-                val size = if (idxSize >= 0 && !cursor.isNull(idxSize)) cursor.getLong(idxSize) else 0L
+                val size = if (idxSize >= 0 && !cursor.isNull(idxSize)) cursor.getLong(idxSize)
+                    else if (requireComplete) -1L else 0L
                 val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
                 val modified = if (idxModified >= 0 && !cursor.isNull(idxModified)) cursor.getLong(idxModified) else 0L
                 result.add(FileEntry(id, name, mime, size, isDir, modified))
@@ -374,6 +384,9 @@ fun FileBrowserScreen(
     var actionItem by remember { mutableStateOf<FileEntry?>(null) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var deleteTargets by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
+    var compressTargets by remember(current) { mutableStateOf<List<FileEntry>>(emptyList()) }
+    var duplicates by remember(current) { mutableStateOf<List<DuplicateGroup>>(emptyList()) }
+    val storage = remember(context, treeUri, current) { BrowserFileStorage(context, treeUri, current.first) }
     var showNewFolder by remember { mutableStateOf(false) }
     var busyText by remember { mutableStateOf<String?>(null) }
     val extractState by ExtractStatus.state.collectAsState()
@@ -454,18 +467,17 @@ fun FileBrowserScreen(
         }
     }
 
-    fun startRequests(requests: List<ExtractRequest>) {
+    suspend fun startRequests(requests: List<ExtractRequest>) {
         if (ExtractStatus.state.value.running) {
-            message = "已有解压任务在进行中"
-            return
-        }
-        val single = requests.singleOrNull()
-        if (single == null) ExtractService.startBatch(context, requests)
-        else ExtractService.start(context, single)
-        if (!ExtractStatus.state.value.running) {
-            // 清理中或系统拒绝启动服务时保留原选择，便于直接重试。
-            ExtractStatus.state.value.error?.let { message = it }
-            return
+            val error = TaskQueue.append(context, requests)
+            message = error ?: "已追加 ${requests.size} 个任务，可在首页任务中心查看"
+            if (error != null) return
+        } else {
+            ExtractService.startBatch(context, requests)
+            if (!ExtractStatus.state.value.running) {
+                ExtractStatus.state.value.error?.let { message = it }
+                return
+            }
         }
         selection = null
         searching = false
@@ -475,10 +487,6 @@ fun FileBrowserScreen(
     }
 
     fun extractFromBrowser(items: List<FileEntry>, batch: Boolean = false) {
-        if (ExtractStatus.state.value.running) {
-            message = "已有解压任务在进行中"
-            return
-        }
         val directory = entries
         val cached = probedFormats.toMap()
         runOperation("识别压缩包", refresh = false) {
@@ -506,6 +514,9 @@ fun FileBrowserScreen(
                         format = target.format,
                         volumeUris = target.parts.map { SafBrowser.docUri(treeUri, it.docId) },
                         manualVolumeKey = VolumeResolver.retryVolumeKey(target.parts.first().name),
+                        manualFingerprint = WatchControl.manualFingerprint(target.parts.map {
+                            WatchFile(it.docId, it.name, it.size, it.modified)
+                        }),
                         password = PasswordVault.passwordFor(context, target.name),
                         outputTreeUri = treeUri,
                         outputFolderName = VolumeResolver.baseName(target.name) + "_extracted",
@@ -658,6 +669,12 @@ fun FileBrowserScreen(
                     preferences.edit().putString("file_sort", it.name).apply()
                 },
                 onNewFolder = { showNewFolder = true },
+                onFindDuplicates = {
+                    runOperation("检查重复文件", refresh = false) {
+                        duplicates = withContext(Dispatchers.IO) { storage.scan() }
+                        if (duplicates.isEmpty()) message = "当前文件夹未发现重复文件。已跳过子目录、空文件和无法核对的项目。"
+                    }
+                },
                 loading = loading
             )
         }
@@ -670,10 +687,16 @@ fun FileBrowserScreen(
             ) {
                 TextButton(
                     onClick = { extractFromBrowser(selectedItems, batch = true) },
-                    enabled = hasItems && !extractState.running,
+                    enabled = hasItems,
                     contentPadding = PaddingValues(horizontal = 4.dp),
+                    modifier = Modifier.weight(1.35f)
+                ) { Text(if (extractState.running) "加入队列" else "批量解压", fontWeight = FontWeight.SemiBold) }
+                TextButton(
+                    onClick = { compressTargets = selectedItems },
+                    enabled = hasItems,
+                    contentPadding = PaddingValues(horizontal = 2.dp),
                     modifier = Modifier.weight(1f)
-                ) { Text("批量解压", fontWeight = FontWeight.SemiBold) }
+                ) { Text("压缩") }
                 TextButton(
                     onClick = { copyToClipboard(selectedItems) },
                     enabled = hasItems,
@@ -684,7 +707,7 @@ fun FileBrowserScreen(
                     onClick = { shareEntries(selectedItems) },
                     enabled = hasItems && !hasFolder,
                     modifier = Modifier.weight(1f)
-                ) { Text(if (hasFolder) "分享文件" else "分享") }
+                ) { Text("分享") }
                 TextButton(
                     onClick = { deleteTargets = selectedItems },
                     enabled = hasItems,
@@ -975,6 +998,7 @@ fun FileBrowserScreen(
                             if (apkInfo != null) {
                                 Text(apkInfo.description, style = MaterialTheme.typography.bodySmall,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                ApkVersionComparison(apkInfo)
                             }
                             Spacer(Modifier.height(2.dp))
                             Text(
@@ -1047,6 +1071,32 @@ fun FileBrowserScreen(
         )
     }
 
+    if (compressTargets.isNotEmpty()) {
+        val items = compressTargets
+        CompressDialog(items, { compressTargets = emptyList() }) { name, speed, password ->
+            compressTargets = emptyList()
+            runOperation("压缩") {
+                val saved = withContext(Dispatchers.IO) { storage.compress(items, name, speed, password) }
+                selection = null
+                message = "已在当前文件夹创建 $saved"
+            }
+        }
+    }
+
+    if (duplicates.isNotEmpty()) {
+        val groups = duplicates
+        DuplicateDialog(groups, { duplicates = emptyList() }) { ids ->
+            duplicates = emptyList()
+            runOperation("复核并删除重复文件") {
+                val removed = withContext(Dispatchers.IO) { storage.remove(groups, ids) }
+                clipboard = clipboard.filterNot { it.docId in removed }
+                val skipped = ids.size - removed.size
+                message = "已删除 ${removed.size} 个重复文件" +
+                    if (skipped > 0) "，有 $skipped 项已变化、正在使用或无法删除，已跳过" else ""
+            }
+        }
+    }
+
     // 操作菜单
     actionItem?.let { item ->
         AlertDialog(
@@ -1055,7 +1105,7 @@ fun FileBrowserScreen(
                 Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     val candidate = VolumeResolver.isProbeCandidate(item.name)
                     if (!item.isDir && (VolumeResolver.isArchiveName(item.name) || candidate)) {
                         TextButton(
@@ -1075,6 +1125,10 @@ fun FileBrowserScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("分享") }
                     }
+                    TextButton(
+                        onClick = { actionItem = null; compressTargets = listOf(item) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("压缩为 ZIP") }
                     TextButton(
                         onClick = {
                             copyToClipboard(listOf(item))
@@ -1218,6 +1272,7 @@ private fun BrowserTools(
     sort: BrowserSort,
     onSort: (BrowserSort) -> Unit,
     onNewFolder: () -> Unit,
+    onFindDuplicates: () -> Unit,
     loading: Boolean
 ) {
     Row(
@@ -1244,6 +1299,7 @@ private fun BrowserTools(
                 shape = RoundedCornerShape(12.dp)
             ) { Text("新建文件夹") }
             Spacer(Modifier.weight(1f))
+            TextButton(onClick = onFindDuplicates, enabled = !loading) { Text("查重") }
             TextButton(onClick = onToggleSearch) { Text("搜索") }
             Box {
                 var expanded by remember { mutableStateOf(false) }

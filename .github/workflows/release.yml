@@ -17,13 +17,10 @@ jobs:
       - name: Read version
         id: v
         run: |
-          VN=$(sed -n 's/.*versionName = "\(.*\)"/\1/p' app/build.gradle.kts | head -n1)
-          VC=$(sed -n 's/.*versionCode = \([0-9]*\)/\1/p' app/build.gradle.kts | head -n1)
+          VN=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([[:alnum:]_.-]*\)".*/\1/p' app/build.gradle.kts | head -n1)
+          test -n "$VN"
           echo "tag=v$VN" >> "$GITHUB_OUTPUT"
           echo "apk=release/Translator_android-v$VN-debug.apk" >> "$GITHUB_OUTPUT"
-          echo "version_name=$VN" >> "$GITHUB_OUTPUT"
-          echo "version_code=$VC" >> "$GITHUB_OUTPUT"
-          echo "版本：v$VN (versionCode=$VC)"
 
       - name: Check existing release
         id: check
@@ -37,27 +34,23 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Validate version and APK
+      - name: Set up Java
         if: steps.check.outputs.exists == 'false'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Verify manifest, package, version and signing certificate
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
         run: |
-          python3 - <<'PY'
-          import json, os, re, sys
-          gradle = open('app/build.gradle.kts', encoding='utf-8').read()
-          vc = int(re.search(r'versionCode\s*=\s*(\d+)', gradle).group(1))
-          vn = re.search(r'versionName\s*=\s*"([^"]+)"', gradle).group(1)
-          u = json.load(open('update.json', encoding='utf-8'))
-          ok = True
-          if u.get('versionCode') != vc or u.get('versionName') != vn:
-              print(f"::error::update.json 版本 ({u.get('versionCode')}/{u.get('versionName')}) 与 build.gradle ({vc}/{vn}) 不一致")
-              ok = False
-          apk = f"release/Translator_android-v{vn}-debug.apk"
-          if not os.path.exists(apk):
-              print(f"::error::缺少 {apk}，请把编译好的 APK 放到 release/ 目录")
-              ok = False
-          if not ok:
-              sys.exit(1)
-          print(f"校验通过：{apk}")
-          PY
+          ./scripts/prepare-release.ps1 -VerifyOnly
+          ./scripts/test-release.ps1
+
+      - name: Run unit tests
+        if: steps.check.outputs.exists == 'false'
+        run: ./gradlew --no-daemon testDebugUnitTest
 
       - name: Create release
         if: steps.check.outputs.exists == 'false'
@@ -66,6 +59,7 @@ jobs:
         run: |
           gh release create "${{ steps.v.outputs.tag }}" \
             "${{ steps.v.outputs.apk }}" \
+            --target "$GITHUB_SHA" \
             --title "译盒 ${{ steps.v.outputs.tag }}" \
             --notes "自动发布：${{ steps.v.outputs.tag }}。更新说明见仓库 update.json。" \
             --latest

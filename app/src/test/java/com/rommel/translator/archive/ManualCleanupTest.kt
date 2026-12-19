@@ -100,15 +100,15 @@ class ManualCleanupTest {
     @Test
     fun `重复解压同组原包时不重复统计原包`() {
         val seen = mutableSetOf<String>()
-        val first = ManualPlan.inspect(manifest(), seen, current::get)
-        val second = ManualPlan.inspect(manifest(), seen, current::get)
+        val first = ManualPlan.inspect(manifest(), seen, snapshot = current::get)
+        val second = ManualPlan.inspect(manifest(), seen, snapshot = current::get)
         assertEquals(2, first.source.count)
         assertEquals(0, second.source.count)
         assertEquals(2, second.output.count)
     }
 
     @Test
-    fun `只清理二十四小时前已知目录的缓存 跳过新文件更新包和符号链接`() {
+    fun `只清理二十四小时前已知目录的缓存 跳过新文件和更新包`() {
         val root = temp.newFolder()
         val now = System.currentTimeMillis()
         fun old(path: String) = File(root, path).apply {
@@ -118,15 +118,29 @@ class ManualCleanupTest {
         }
         val archive = old("share_tmp/result.zip")
         val partial = old("extract_work/archive.tmp")
-        val update = old("update/update.apk")
+        old("update/update.apk")
         old("open_tmp/other.apk")
         old("download.zip")
         File(root, "share_tmp/new.zip").writeText("test")
-        java.nio.file.Files.createSymbolicLink(File(root, "share_tmp/link.zip").toPath(), update.toPath())
         val candidates = ManualCleanup.idleCache(root, now)
         assertEquals(setOf(archive.path, partial.path), candidates.map { it.uri }.toSet())
         assertEquals(8L, ManualCleanup.Selection(cache = candidates).size)
         assertEquals(0, ManualCleanup.Selection().files)
+    }
+
+    @Test
+    fun `缓存清理不跟随指向目录外的符号链接`() {
+        val root = temp.newFolder()
+        val source = temp.newFile().apply { writeText("keep") }
+        val link = File(root, "share_tmp/link.zip").also { it.parentFile!!.mkdirs() }
+        try {
+            java.nio.file.Files.createSymbolicLink(link.toPath(), source.toPath())
+        } catch (e: java.nio.file.FileSystemException) {
+            if (File.separatorChar != '\\') throw e
+            org.junit.Assume.assumeNoException("本机 Windows 未授予符号链接权限", e)
+        }
+        assertTrue(ManualCleanup.idleCache(root, System.currentTimeMillis() + 90_000_000L).isEmpty())
+        assertEquals("keep", source.readText())
     }
 
     @Test

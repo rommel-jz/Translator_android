@@ -2,7 +2,6 @@ package com.rommel.translator.archive
 
 import android.content.Context
 import com.github.junrar.Archive
-import com.github.junrar.ArchiveOptions
 import net.lingala.zip4j.ZipFile
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -18,8 +17,14 @@ data class PreviewEntry(
     val name: String,
     val size: Long,
     val isDirectory: Boolean = false,
-    val encrypted: Boolean = false
-)
+    val encrypted: Boolean = false,
+    val index: Int = -1
+) {
+    companion object {
+        const val MAX_SELECTED = 500
+        const val MAX_PATH_CHARS = 65536
+    }
+}
 
 /** 解压前预览结果 */
 data class ArchivePreview(
@@ -28,7 +33,9 @@ data class ArchivePreview(
     val totalSize: Long,
     val truncated: Boolean,
     val hasUnknownSize: Boolean = false,
-    val largestFile: Long = totalSize
+    val largestFile: Long = totalSize,
+    val matchCount: Int = totalCount,
+    val selectable: Boolean = false
 )
 
 /**
@@ -39,12 +46,13 @@ object ArchivePreviewer {
 
     /** 可定位的单文件直接读目录。返回 null 时流指针未移动，可继续走缓存路径。 */
     internal fun listSeekable(
-        input: FileInputStream, expectedSize: Long, name: String, password: String?, limit: Int = 200
+        input: FileInputStream, expectedSize: Long, name: String, password: String?, limit: Int = 200,
+        query: String = "", offset: Int = 0, apkOnly: Boolean = false
     ): ArchivePreview? {
         require(limit >= 0)
         val match = ArchivePreparer.seekableMatch(input, expectedSize, name) ?: return null
         val channel = input.channel
-        val result = Collector(limit)
+        val result = Collector(limit, query.trim(), offset, apkOnly)
         when (match.format) {
             ArchiveFormat.ZIP -> {
                 val layout = ArchiveExtractor.findZipLayout(match.endExclusive) { offset, size ->
@@ -71,10 +79,11 @@ object ArchivePreviewer {
         displayName: String,
         password: String?,
         volumeFiles: List<File> = emptyList(),
-        limit: Int = 200
+        limit: Int = 200,
+        query: String = "", offset: Int = 0, apkOnly: Boolean = false
     ): ArchivePreview {
         require(limit >= 0)
-        val result = Collector(limit)
+        val result = Collector(limit, query.trim(), offset, apkOnly)
         if (format == ArchiveFormat.ZIP && volumeFiles.size > 1) {
             // 原生 ZIP 分卷的末卷可从任意数据开始，不凭它的文件头推断格式。
             listSplitZip(file, result)
@@ -103,7 +112,7 @@ object ArchivePreviewer {
                     if (layout != null) listZip(source, layout, result)
                     else listZipStream(source, result)
                 }
-                ArchiveFormat.RAR -> listRar(source, volumeFiles, result)
+                ArchiveFormat.RAR -> listRar(source, volumeFiles, password, result)
                 ArchiveFormat.SEVEN_Z -> try {
                     list7z(SevenZFile.builder().setFile(source), password, result)
                 } catch (e: Exception) {
@@ -126,24 +135,36 @@ object ArchivePreviewer {
         }
     }
 
-    /** 所有格式都只保留显示范围内的文件名，之后仅更新统计值。 */
-    private class Collector(private val limit: Int) {
+    /** 只保留当前页，筛选结果始终携带在整包内的原始文件序号。 */
+    private class Collector(
+        private val limit: Int, private val query: String, private val offset: Int, private val apkOnly: Boolean
+    ) {
+        init { require(offset >= 0) }
         private val entries = ArrayList<PreviewEntry>()
         private var count = 0
+        private var matches = 0
         private var totalSize = 0L
         private var largestFile = 0L
         private var hasUnknownSize = false
+        var selectable = false
 
         inline fun add(size: Long, encrypted: Boolean = false, name: () -> String) {
-            count++
+            val index = count++
             if (size < 0) hasUnknownSize = true else totalSize = Math.addExact(totalSize, size)
             largestFile = maxOf(largestFile, size)
-            if (entries.size < limit) {
-                entries.add(PreviewEntry(name(), size.coerceAtLeast(-1), encrypted = encrypted))
+            if (query.isEmpty() && !apkOnly && (entries.size >= limit || matches < offset)) {
+                matches++
+                return
+            }
+            val path = name()
+            if (apkOnly && !path.endsWith(".apk", true) || !path.contains(query, true)) return
+            if (matches++ >= offset && entries.size < limit) {
+                entries.add(PreviewEntry(path, size.coerceAtLeast(-1), encrypted = encrypted, index = index))
             }
         }
 
-        fun build() = ArchivePreview(entries, count, totalSize, count > limit, hasUnknownSize, largestFile)
+        fun build() = ArchivePreview(entries, count, totalSize, matches > entries.size, hasUnknownSize,
+            largestFile, matches, selectable)
     }
 
     private fun listZip(file: File, layout: ArchiveExtractor.ZipLayout, result: Collector) {
@@ -151,6 +172,7 @@ object ArchivePreviewer {
     }
 
     private fun listZip(channel: FileChannel, layout: ArchiveExtractor.ZipLayout, result: Collector) {
+        result.selectable = true
         val charset = ZipNameEncoding.detect(channel, layout)
         ZipCentralDirectory.visit(channel, layout) { entry ->
             if (!entry.isDirectory) result.add(entry.size, entry.encrypted) { entry.name(charset) }
@@ -160,6 +182,7 @@ object ArchivePreviewer {
 
     /** .z01 + .zip 等原生分卷的中央目录可能跨盘，需要 zip4j 处理。 */
     private fun listSplitZip(file: File, result: Collector) {
+        result.selectable = true
         ZipFile(file).use { zip ->
             for (entry in zip.fileHeaders) {
                 if (!entry.isDirectory) result.add(entry.uncompressedSize, entry.isEncrypted) { entry.fileName }
@@ -179,13 +202,10 @@ object ArchivePreviewer {
         }
     }
 
-    private fun listRar(file: File, volumeFiles: List<File>, result: Collector) {
-        val archive = if (volumeFiles.size > 1) {
-            Archive(OrderedVolumeManager(volumeFiles), ArchiveOptions.builder().build())
-        } else {
-            Archive(file)
-        }
-        archive.use { rar ->
+    private fun listRar(file: File, volumeFiles: List<File>, password: String?, result: Collector) {
+        val parts = volumeFiles.ifEmpty { listOf(file) }
+        Archive(OrderedVolumeManager(parts), rarSelectionOptions(password)).use { rar ->
+            result.selectable = parts.size == 1 && rar.canSelectRarEntries()
             for (entry in rar.fileHeaders) {
                 if (entry.isDirectory) continue
                 val size = if (entry.isUnpSizeUnknown) -1L else entry.fullUnpackSize
@@ -195,6 +215,7 @@ object ArchivePreviewer {
     }
 
     private fun list7z(builder: SevenZFile.Builder, password: String?, result: Collector) {
+        result.selectable = true
         builder.setMaxMemoryLimitKb(decoderMemoryLimitKiB)
         if (!password.isNullOrEmpty()) builder.setPassword(password.toCharArray())
         builder.get().use { sz ->
@@ -205,6 +226,7 @@ object ArchivePreviewer {
     }
 
     private fun listTar(file: File, result: Collector) {
+        result.selectable = true
         TarArchiveInputStream(BufferedInputStream(file.inputStream())).use { tar ->
             while (true) {
                 val entry = tar.nextEntry ?: break
@@ -216,11 +238,13 @@ object ArchivePreviewer {
 
 /** 从 SAF 压缩包加载预览（必要时先整理分卷到缓存目录） */
 object ArchivePreviewLoader {
+    @Synchronized
     fun load(
         context: Context,
         archive: ArchiveFile,
         password: String?,
-        limit: Int = 200
+        limit: Int = 200,
+        query: String = "", offset: Int = 0, apkOnly: Boolean = false
     ): ArchivePreview {
         val workDir = File(context.cacheDir, "preview_work").apply {
             deleteRecursively(); mkdirs()
@@ -233,7 +257,7 @@ object ArchivePreviewLoader {
                 val stream = context.contentResolver.openInputStream(uri) ?: error("无法读取文件：$uri")
                 stream.use { input ->
                     if (input is FileInputStream) {
-                        ArchivePreviewer.listSeekable(input, size, archive.name, password, limit)?.let { return it }
+                        ArchivePreviewer.listSeekable(input, size, archive.name, password, limit, query, offset, apkOnly)?.let { return it }
                     }
                     ArchivePreparer.prepareStreams(
                         listOf({ input }), listOf(size), archive.format, archive.name, workDir
@@ -244,7 +268,7 @@ object ArchivePreviewLoader {
             ) { }
             return ArchivePreviewer.list(
                 prepared.file, prepared.format, archive.name, password,
-                prepared.volumeFiles, limit
+                prepared.volumeFiles, limit, query, offset, apkOnly
             )
         } finally {
             workDir.deleteRecursively()

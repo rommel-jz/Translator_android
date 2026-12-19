@@ -91,6 +91,8 @@ object SafOutput {
         parentDocId: String? = null,
         onFileWritten: ((Uri, Long, File) -> Unit)? = null,
         onBytes: ((Long, Long) -> Unit)? = null,
+        onDirectoryCreated: (String, Uri) -> Unit = { _, _ -> },
+        onIncompleteFile: (Uri) -> Unit = {},
         onProgress: (Int) -> Unit
     ): Published {
         val resolver = context.contentResolver
@@ -98,10 +100,13 @@ object SafOutput {
             ?: DocumentsContract.getTreeDocumentId(treeUri)
         val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
 
-        val files = sourceDir.walkTopDown().onFail { _, error -> throw error }.filter { it.isFile }
+        val items = sourceDir.walkTopDown().onFail { _, error -> throw error }.drop(1)
         val releaseStaging = sourceDir.absoluteFile == File(context.cacheDir, "extract_out").absoluteFile
         var largest = 0L
-        val total = files.sumOf {
+        var expectedEntries = 0
+        val total = items.sumOf {
+            expectedEntries++
+            if (it.isDirectory) return@sumOf 0L
             val length = it.length()
             largest = maxOf(largest, length)
             length
@@ -112,23 +117,20 @@ object SafOutput {
 
         // 始终新建输出目录。即使关闭两项自动清理，也不复用上次的同名文件。
         val title = availableName(childNames(resolver, treeUri, rootDocId), folderName, true)
-        val outDocUri = create(resolver, parentDocUri, title, directory = true)
-        val dirs = linkedMapOf("" to outDocUri)
+        fun createFolder(parent: Uri, name: String): Uri =
+            create(resolver, parent, name, directory = true).also { onDirectoryCreated(title, it) }
+        val outDocUri = createFolder(parentDocUri, title)
         val buffer = ByteArray(64 * 1024)
         var written = 0L
         var count = 0
-        for (file in files) {
-            val rel = file.relativeTo(sourceDir).invariantSeparatorsPath
-            var parent = outDocUri
-            var path = ""
-            for (name in rel.split('/').dropLast(1)) {
-                path += "/$name"
-                parent = dirs.getOrPut(path) { create(resolver, parent, name, directory = true) }
-            }
+        val dirs = writeOutputTree(sourceDir, outDocUri, { parent, name ->
+            onProgress((written * 100 / total.coerceAtLeast(1L)).coerceAtMost(99).toInt())
+            createFolder(parent, name)
+        }) { parent, file ->
             val expected = file.length()
             val target = create(resolver, parent, file.name)
             try {
-                val output = resolver.openOutputStream(target, "wt") ?: error("无法写入文件：$rel")
+                val output = resolver.openOutputStream(target, "wt") ?: error("无法写入文件：${file.name}")
                 output.use { out ->
                     file.inputStream().use { input ->
                         copyOutput(input, out, expected, buffer) { bytes ->
@@ -139,7 +141,7 @@ object SafOutput {
                 }
             } catch (e: Exception) {
                 // 仅撤回本次刚创建且未写完的文件。
-                CleanupDocuments.delete(context, target)
+                if (!CleanupDocuments.delete(context, target)) onIncompleteFile(target)
                 throw e
             }
             onFileWritten?.invoke(target, expected, file)
@@ -151,9 +153,11 @@ object SafOutput {
             count++
             if (expected == 0L) onProgress((written * 100 / total.coerceAtLeast(1L)).coerceAtMost(99).toInt())
         }
-        check(count > 0 && written == total) { "输出文件写入不完整" }
+        check(expectedEntries > 0 && dirs.size - 1 + count == expectedEntries && written == total) {
+            "输出文件或目录写入不完整"
+        }
         onProgress(100)
-        return Published(outDocUri, title, dirs.values.toList())
+        return Published(outDocUri, title, dirs)
     }
 
     /** 外部文件也可能来自当前保存目录，必须先选新名字再打开写入流。 */

@@ -40,8 +40,10 @@ object ArchiveExtractor {
         destDir: File,
         volumeFiles: List<File> = emptyList(),
         onBytes: ((Long, Long) -> Unit)? = null,
+        selected: List<PreviewEntry>? = null,
         onProgress: (percent: Int, currentFile: String) -> Unit
     ): Boolean {
+        val selection = selected?.let(::EntrySelection)
         destDir.mkdirs()
 
         var effectiveFile = archive
@@ -51,7 +53,7 @@ object ArchiveExtractor {
 
         // 分卷 ZIP 的末卷可能以任意数据开头，不能当作单文件重新嗅探。
         if (format == ArchiveFormat.ZIP && volumeFiles.size > 1) {
-            return extractZip4j(archive, password, destDir, onBytes, onProgress, null)
+            return extractZip4j(archive, password, destDir, onBytes, onProgress, null, selection = selection)
         }
         val sniffed = ArchivePreparer.sniffFormat(archive)
         if (sniffed != null) {
@@ -62,7 +64,7 @@ object ArchiveExtractor {
             val normalized = normalizeZipWithPrefix(archive)
             if (normalized != null) {
                 try {
-                    return extractZip(normalized, password, destDir, onBytes, onProgress)
+                    return extractZip(normalized, password, destDir, onBytes, onProgress, selection)
                 } finally {
                     normalized.delete()
                 }
@@ -83,11 +85,20 @@ object ArchiveExtractor {
             }
         }
         return try {
+            check(selection == null || effectiveFormat == ArchiveFormat.ZIP ||
+                effectiveFormat == ArchiveFormat.SEVEN_Z || effectiveFormat == ArchiveFormat.TAR ||
+                effectiveFormat == ArchiveFormat.RAR
+            ) { "格式已变化或不支持选择性解压，请重新预览" }
             when (effectiveFormat) {
-                ArchiveFormat.ZIP -> extractZip(effectiveFile, password, destDir, onBytes, onProgress)
-                ArchiveFormat.SEVEN_Z -> extract7z(effectiveFile, password, destDir, onBytes, onProgress)
-                ArchiveFormat.RAR -> extractRar(effectiveFile, password, destDir, effectiveVolumeFiles, onBytes, onProgress)
-                ArchiveFormat.TAR -> extractTar(effectiveFile, destDir, onBytes, onProgress)
+                ArchiveFormat.ZIP -> extractZip(effectiveFile, password, destDir, onBytes, onProgress, selection)
+                ArchiveFormat.SEVEN_Z -> extract7z(effectiveFile, password, destDir, onBytes, onProgress, selection)
+                ArchiveFormat.RAR -> if (selection == null) {
+                    extractRar(effectiveFile, password, destDir, effectiveVolumeFiles, onBytes, onProgress)
+                } else {
+                    check(effectiveVolumeFiles.size <= 1) { "分卷 RAR 仅支持整包解压" }
+                    extractSelectedRar(effectiveFile, password, destDir, selection, onBytes, onProgress)
+                }
+                ArchiveFormat.TAR -> extractTar(effectiveFile, destDir, onBytes, onProgress, selection)
                 ArchiveFormat.GZIP, ArchiveFormat.BZIP2, ArchiveFormat.XZ ->
                     extractStreamArchive(effectiveFile, displayName, destDir, onBytes, onProgress)
                 ArchiveFormat.UNKNOWN -> throw IllegalStateException("无法识别的压缩格式")
@@ -102,7 +113,8 @@ object ArchiveExtractor {
         password: String?,
         destDir: File,
         onBytes: ((Long, Long) -> Unit)?,
-        onProgress: (Int, String) -> Unit
+        onProgress: (Int, String) -> Unit,
+        selection: EntrySelection? = null
     ): Boolean {
         // 仅靠本地文件头无法区分完整 ZIP 和恰好在条目边界截断的下载。
         val layout = findZipLayout(archive) ?: throw IOException("ZIP 中央目录损坏或不完整，请检查下载和分卷")
@@ -119,8 +131,8 @@ object ArchiveExtractor {
         }
         val charset = ZipNameEncoding.detect(archive, layout)
         // 先按目录选择引擎。任一校验失败都不得再换成忽略校验的引擎。
-        if (encrypted) return extractZip4j(archive, password, destDir, onBytes, onProgress, charset, layout.entryCount)
-        val writer = ZipWriter(destDir, totalBytes, onBytes, onProgress)
+        if (encrypted) return extractZip4j(archive, password, destDir, onBytes, onProgress, charset, layout.entryCount, selection)
+        val writer = ZipWriter(destDir, selection?.bytes ?: totalBytes, onBytes, onProgress, selection)
         if (needsRandomAccess) {
             extractZipByCommonsZipFile(archive, writer, charset, layout.entryCount)
         } else {
@@ -130,7 +142,7 @@ object ArchiveExtractor {
                     val name = entry.name(charset)
                     if (entry.isDirectory) {
                         writer.directory(name)
-                    } else {
+                    } else if (writer.include(name, entry.size)) {
                         val part = BoundedSeekableByteChannelInputStream(
                             entry.offset, layout.centralOffset - entry.offset, source.channel
                         )
@@ -405,17 +417,22 @@ object ArchiveExtractor {
         private val destDir: File,
         private val total: Long,
         private val onBytes: ((Long, Long) -> Unit)?,
-        private val progress: (Int, String) -> Unit
+        private val progress: (Int, String) -> Unit,
+        private val selection: EntrySelection?
     ) {
         private val buffer = ByteArray(64 * 1024)
         private var complete = true
         private var done = 0L
-        private var fileCount = 0
+        private var hasContent = false
         private var previous = -1
 
+        fun include(name: String, size: Long) = selection?.include(name, size) ?: true
+
         fun directory(name: String) {
+            if (selection != null) return
             val dir = safeResolve(destDir, name)
             if (dir == null || !dir.isDirectory && !dir.mkdirs()) complete = false
+            else if (dir != destDir.canonicalFile) hasContent = true
         }
 
         fun write(name: String, input: InputStream, expected: Long, expectedCrc: Long?) {
@@ -447,11 +464,12 @@ object ArchiveExtractor {
             if (size != expected || expectedCrc != null && crc.value != expectedCrc) {
                 throw IOException("ZIP 条目大小或 CRC 校验失败：$name")
             }
-            fileCount++
+            hasContent = true
         }
 
         fun finish(): Boolean {
-            if (fileCount == 0) throw IOException("压缩包内没有可解压的文件")
+            selection?.verify()
+            if (!hasContent) throw IOException("压缩包内没有可解压的内容")
             progress(100, "")
             return complete && done == total
         }
@@ -464,7 +482,7 @@ object ArchiveExtractor {
         charset: java.nio.charset.Charset?,
         entryCount: Long
     ) {
-        CommonsZipFile(archive, charset?.name() ?: "UTF-8").use { zip ->
+        CommonsZipFile.builder().setFile(archive).setCharset(charset ?: Charsets.UTF_8).get().use { zip ->
             var count = 0L
             for (entry in zip.entries) {
                 count++
@@ -472,6 +490,7 @@ object ArchiveExtractor {
                     writer.directory(entry.name)
                     continue
                 }
+                if (!writer.include(entry.name, entry.size)) continue
                 fun raw() = BufferedInputStream(zip.getRawInputStream(entry)
                     ?: throw IOException("无法读取压缩条目：${entry.name}"))
                 val input = when (entry.method) {
@@ -493,7 +512,8 @@ object ArchiveExtractor {
         onBytes: ((Long, Long) -> Unit)?,
         onProgress: (Int, String) -> Unit,
         charset: java.nio.charset.Charset?,
-        expectedCount: Long? = null
+        expectedCount: Long? = null,
+        selection: EntrySelection? = null
     ): Boolean {
         val zip = ZipFile(archive)
         if (charset != null) zip.setCharset(charset)
@@ -504,11 +524,11 @@ object ArchiveExtractor {
         val headers = zip.fileHeaders
         if (expectedCount != null && headers.size.toLong() != expectedCount) throw IOException("ZIP 中央目录不完整")
         val total = headers.sumOf { if (it.isDirectory) 0L else it.uncompressedSize }
-        val writer = ZipWriter(destDir, total, onBytes, onProgress)
+        val writer = ZipWriter(destDir, selection?.bytes ?: total, onBytes, onProgress, selection)
         for (header in headers) {
             if (header.isDirectory) {
                 writer.directory(header.fileName)
-            } else {
+            } else if (writer.include(header.fileName, header.uncompressedSize)) {
                 // zip4j 维护所有打开过的输入流，逐条释放。AE-2 的 CRC 字段未使用。
                 val crc = if (header.aesExtraDataRecord?.aesVersion == AesVersion.TWO) null else header.crc
                 zip.use {
@@ -524,20 +544,22 @@ object ArchiveExtractor {
         password: String?,
         destDir: File,
         onBytes: ((Long, Long) -> Unit)?,
-        onProgress: (Int, String) -> Unit
+        onProgress: (Int, String) -> Unit,
+        selection: EntrySelection? = null
     ): Boolean {
         val builder = SevenZFile.builder().setMaxMemoryLimitKb(decoderMemoryLimitKiB).setFile(archive)
         val pwd = password?.takeIf { it.isNotEmpty() }
         if (pwd != null) builder.setPassword(pwd.toCharArray())
 
         builder.get().use { sz ->
-            val total = sz.entries.sumOf { it.size }.coerceAtLeast(1L)
+            val total = (selection?.bytes ?: sz.entries.sumOf { it.size }).coerceAtLeast(1L)
             val buf = ByteArray(64 * 1024)
             var done = 0L
             var previous = -1
             var complete = true
             while (true) {
                 val entry = sz.nextEntry ?: break
+                if (selection != null && (entry.isDirectory || !selection.include(entry.name, entry.size))) continue
                 val target = safeResolve(destDir, entry.name)
                 if (target == null || (!entry.isDirectory && target.exists())) {
                     complete = false
@@ -566,6 +588,7 @@ object ArchiveExtractor {
                     }
                 }
             }
+            selection?.verify()
             onProgress(100, "")
             return complete
         }
@@ -616,7 +639,8 @@ object ArchiveExtractor {
         archive: File,
         destDir: File,
         onBytes: ((Long, Long) -> Unit)?,
-        onProgress: (Int, String) -> Unit
+        onProgress: (Int, String) -> Unit,
+        selection: EntrySelection? = null
     ): Boolean {
         val length = archive.length().coerceAtLeast(1L)
         var complete = true
@@ -625,6 +649,7 @@ object ArchiveExtractor {
         TarArchiveInputStream(BufferedInputStream(archive.inputStream())).use { tar ->
             while (true) {
                 val entry = tar.nextEntry ?: break
+                if (selection != null && (entry.isDirectory || !selection.include(entry.name, entry.size))) continue
                 if (!entry.isCheckSumOK) throw IOException("TAR 头部校验失败：${entry.name}")
                 val target = safeResolve(destDir, entry.name)
                 if (entry.isSymbolicLink || entry.isLink || target == null || (!entry.isDirectory && target.exists())) {
@@ -646,6 +671,7 @@ object ArchiveExtractor {
                 }
             }
         }
+        selection?.verify()
         onProgress(100, "")
         // TAR 库允许在条目边界结束，缺少两个结束块时仅保留已提取结果。
         return complete && length >= 1024 && RandomAccessFile(archive, "r").use { file ->
@@ -686,7 +712,7 @@ object ArchiveExtractor {
 
             val innerFormat = ArchivePreparer.sniffFormat(inner)
             if (innerFormat == ArchiveFormat.TAR) {
-                return extractTar(inner, destDir, onBytes) { p, name -> onProgress(50 + p / 2, name) }
+                return extractTar(inner, destDir, onBytes, { p, name -> onProgress(50 + p / 2, name) })
             } else {
                 val name = VolumeResolver.streamFileName(displayName)
                 val outFile = safeResolve(destDir, name)

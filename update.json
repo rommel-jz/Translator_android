@@ -1,10 +1,10 @@
 {
-  "versionCode": 36,
-  "versionName": "0.21.4",
-  "apkUrl": "https://github.com/rommel-jz/Translator_android/releases/download/v0.21.4/Translator_android-v0.21.4-debug.apk",
-  "mirrors": [
-    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.4/Translator_android-v0.21.4-debug.apk",
-    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.4/Translator_android-v0.21.4-debug.apk"
-  ],
-  "notes": "下载监听可选子文件夹，缺卷补齐后自动处理。显示 APK 名称、版本、图标和解压速度、预估耗时。支持粘贴密码、只重试失败项，大文件预览和解压减少临时占用。"
+    "versionCode":  42,
+    "versionName":  "0.21.10",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.21.10/Translator_android-v0.21.10-debug.apk",
+    "mirrors":  [
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.10/Translator_android-v0.21.10-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.10/Translator_android-v0.21.10-debug.apk"
+                ],
+    "notes":  "新增包内搜索、选择提取、提取 APK 和已安装版本对比。任务中心可追加、调整和取消任务。文件页可压缩 ZIP、查找重复文件。修复原包删除、空目录、解压残留及密码本问题。监听目录支持独立规则，升级后默认保留原件，自动清理需逐个目录允许。"
 }

@@ -92,7 +92,7 @@ internal fun CleanupCenter() {
                 val cache = list.cache
                 val plans = list.plans
                 Text(
-                    "仅列出最近 20 批可核对的手动清理记录。由安装后自动清理管理的批次不在此显示。",
+                    "仅列出最近 20 批可核对的记录，包括取消或写入失败后留下的文件。未完成任务只清理解压结果，安装后自动清理的批次不在此显示。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (cache.isEmpty() && plans.isEmpty()) {
@@ -110,14 +110,14 @@ internal fun CleanupCenter() {
                                 selected = selected.copy(sources = if (it) selected.sources + plan else selected.sources - plan)
                             }
                         }
-                        if (plan.output.count > 0) {
-                            CleanupChoice("解压文件", plan.output.preview(), size(plan.output.size), plan in selected.outputs) {
+                        if (plan.hasOutput) {
+                            CleanupChoice(plan.outputLabel(), plan.outputPreview(), size(plan.output.size), plan in selected.outputs) {
                                 selected = selected.copy(outputs = if (it) selected.outputs + plan else selected.outputs - plan)
                             }
                         }
                     }
-                    Button(onClick = { confirm = true }, enabled = selected.files > 0, modifier = Modifier.fillMaxWidth()) {
-                        Text(if (selected.files == 0) "请选择要清理的文件" else "清理所选 · ${size(selected.size)}")
+                    Button(onClick = { confirm = true }, enabled = selected.items > 0, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (selected.items == 0) "请选择要清理的内容" else "清理所选 · ${size(selected.size)}")
                     }
                 }
             }
@@ -127,15 +127,15 @@ internal fun CleanupCenter() {
         val choice = selected
         AlertDialog(
             onDismissRequest = { confirm = false },
-            title = { Text("删除 ${choice.files} 个文件？") },
+            title = { Text("删除所选 ${choice.items} 项？") },
             text = {
                 Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("预计释放 ${size(choice.size)}。删除无法撤销，已修改的文件会跳过。")
+                    Text("预计释放 ${size(choice.size)}。删除无法撤销，已修改的文件会跳过。只移除本次创建且仍为空的文件夹。")
                     if (choice.cache.isNotEmpty()) Text("闲置缓存 · ${choice.cache.size} 个文件")
                     for (plan in choice.sources + choice.outputs) {
                         Text(plan.path(), fontWeight = FontWeight.SemiBold)
                         if (plan in choice.sources) Text("原包及分卷 · ${plan.source.preview()}")
-                        if (plan in choice.outputs) Text("解压文件 · ${plan.output.preview()}")
+                        if (plan in choice.outputs) Text("${plan.outputLabel()} · ${plan.outputPreview()}")
                     }
                 }
             },
@@ -148,8 +148,8 @@ internal fun CleanupCenter() {
                             val result = withContext(Dispatchers.IO) {
                                 ManualCleanup.remove(context.applicationContext, choice) { ApkSession.busy.value }
                             }
-                            message = "已清理 ${result.deleted} 个文件，释放 ${size(result.bytes)}" +
-                                if (result.skipped > 0) "，跳过 ${result.skipped} 个文件" else ""
+                            message = "已清理 ${result.deleted} 项，释放 ${size(result.bytes)}" +
+                                if (result.skipped > 0) "，跳过 ${result.skipped} 项" else ""
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {
@@ -166,6 +166,11 @@ internal fun CleanupCenter() {
 }
 
 private fun ManualPlan.Summary.preview() = names.joinToString("、") + if (count > names.size) " 等 $count 个文件" else ""
+
+private fun ManualPlan.outputLabel() = if (incomplete) "未完成的解压任务" else "解压结果"
+
+private fun ManualPlan.outputPreview() =
+    if (folderCount > 0) "$folderCount 个文件夹，仅清理空文件夹" else output.preview()
 
 private fun ManualPlan.path() = runCatching {
     DocumentsContract.getDocumentId(Uri.parse(rootUri)).substringAfter(':').takeIf { it.endsWith(title) }

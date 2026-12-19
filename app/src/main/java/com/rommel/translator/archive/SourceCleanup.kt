@@ -5,6 +5,14 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 
+class SourceDeletePlan internal constructor(internal val sources: List<TrackedFile>) {
+    internal fun afterDeleting(count: Int): SourceDeletePlan? = when {
+        count == 0 -> this
+        count >= sources.size -> null
+        else -> SourceDeletePlan(sources.drop(count))
+    }
+}
+
 /** 仅处理本次解压请求中记录的源文件，保留分卷顺序以便报告未删除的部分。 */
 internal object SourceCleanup {
     private const val KEY = "delete_sources_after_extract"
@@ -21,6 +29,17 @@ internal object SourceCleanup {
     fun sourcesForInstall(sources: List<TrackedFile>, deleteAfterExtract: Boolean) =
         if (deleteAfterExtract) emptyList() else sources
 
+    private fun validGroup(sources: List<TrackedFile>, count: Int) =
+        count > 0 && sources.size == count && sources.distinctBy { it.uri }.size == count &&
+            sources.all { it.modified > 0 }
+
+    fun quickDeletePlan(
+        sources: List<TrackedFile>, count: Int, complete: Boolean, verified: Boolean, deleted: Int
+    ): SourceDeletePlan? {
+        if (!complete || !verified || !validGroup(sources, count)) return null
+        return SourceDeletePlan(sources).afterDeleting(deleted)
+    }
+
     fun remove(
         sources: List<TrackedFile>, count: Int, enabled: Boolean, verified: Boolean,
         snapshot: (String) -> TrackedFile?,
@@ -29,9 +48,9 @@ internal object SourceCleanup {
     ): Result {
         if (!enabled || count == 0) return Result(0, "")
         if (!verified) return Result(0, "无法核对输出文件大小，已保留原包")
-        if (sources.size != count || sources.distinctBy { it.uri }.size != count ||
-            sources.any { it.modified <= 0 || snapshot(it.uri) != it }
-        ) return Result(0, "原包有变化或无法核对，已保留原包")
+        if (!validGroup(sources, count) || sources.any { snapshot(it.uri) != it }) {
+            return Result(0, "原包有变化或无法核对，已保留原包")
+        }
         if (sources.any { !canDelete(it.uri) }) return Result(0, "没有删除权限，已保留原包")
         // 先核对整组，再逐卷复核。存储服务不提供跨文档的原子删除。
         for ((index, source) in sources.withIndex()) {

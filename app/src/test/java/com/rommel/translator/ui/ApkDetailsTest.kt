@@ -19,6 +19,18 @@ class ApkDetailsTest {
         assertEquals("", apkVersion(" ", 0))
     }
 
+    @Test fun `安装包对比按长版本代码判断高低 不按版本名排序`() {
+        assertEquals("安装包较新 · 已安装 v10", apkComparison(4294967297L, 4294967296L, "10"))
+        assertEquals("安装包较旧 · 已安装 v1", apkComparison(4294967296L, 4294967297L, "1"))
+        assertEquals("版本号相同 · 已安装 测试版", apkComparison(12L, 12L, "测试版"))
+    }
+
+    @Test fun `未查到已安装版本时不判定为新安装`() {
+        assertEquals("无法确认已安装版本", apkComparison(12L, null, null))
+        assertEquals("安装包较新 · 当前版本号 2", apkComparison(3L, 2L, null))
+        assertEquals("安装包较旧 · 已安装 v15", apkComparison(14L, 15L, "15\u202e"))
+    }
+
     @Test fun `应用名移除换行和方向覆盖字符 限制超长标签`() {
         assertEquals("前 后", apkText(" 前\n后\u202e "))
         assertEquals("", apkText(null))
@@ -39,6 +51,7 @@ class ApkDetailsTest {
         RandomAccessFile(source, "rw").use { it.setLength(3L shl 30) }
         val alias = withApkPath(temp.root, source) { path ->
             assertTrue(path.endsWith(".apk"))
+            if (File.separatorChar != '\\') assertTrue(Files.isSymbolicLink(File(path).toPath()))
             assertTrue(Files.isSameFile(File(path).toPath(), source.toPath()))
             assertEquals(3L shl 30, File(path).length())
             File(path)

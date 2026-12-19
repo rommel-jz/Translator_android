@@ -7,9 +7,9 @@ import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.prefs.RecentExtractStore
+import com.rommel.translator.watch.WatchControl
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
-import java.io.DataOutputStream
 import java.io.File
 import java.util.UUID
 
@@ -17,6 +17,7 @@ import java.util.UUID
 internal object InstallCleanup {
     private const val ENABLED = "enabled"
     private const val RETRY = "retry:"
+    private const val ORIGIN = "origin:"
     private fun prefs(context: Context) = context.getSharedPreferences("install_cleanup", Context.MODE_PRIVATE)
     private fun records(context: Context) = File(context.noBackupFilesDir, "install_cleanup")
 
@@ -49,7 +50,8 @@ internal object InstallCleanup {
         val store = prefs(context)
         fun waitingForInstall(candidate: Uri): Boolean {
             val batch = batchId(context, candidate) ?: return false
-            return !store.contains(RETRY + batch)
+            return !store.contains(RETRY + batch) &&
+                WatchControl.config(context).value.allowRegisteredCleanup(store.getString(ORIGIN + batch, null), false)
         }
         if (waitingForInstall(uri)) return uri
         val id = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
@@ -62,46 +64,40 @@ internal object InstallCleanup {
             }
     }
 
-    /** 先写入本次工作目录。仅在发布全部完成后启用清单，失败或取消时随工作目录清掉。 */
+    /** 只有完整发布的批次才允许登记安装后自动清理。 */
     class Recorder(private val context: Context, workDir: File) : AutoCloseable {
-        private val file = File(workDir, "cleanup.pending")
-        private val stream = runCatching { file.outputStream().buffered() }.getOrNull()
-        private var writer = stream?.let { InstallCleanupPlan.Writer(it) }
-
-        fun add(entry: TrackedFile?) {
-            val log = writer ?: return
-            if (entry == null || entry.modified <= 0 || runCatching { log.add(entry) }.isFailure) writer = null
+        private val journal = OutputJournal(workDir) { file, incomplete ->
+            ManualCleanup.register(context, file, incomplete)
         }
+
+        fun directory(title: String, uri: Uri) = journal.directory(title, uri.toString())
+        fun add(entry: TrackedFile?) = journal.add(entry)
+        fun incompleteFile(uri: Uri) = add(CleanupDocuments.snapshot(context, uri))
 
         fun register(
             published: SafOutput.Published,
             sources: List<TrackedFile>,
             sourceCount: Int,
-            trackForInstall: Boolean = true
+            trackForInstall: Boolean = true,
+            watchToken: String? = null
         ): Boolean {
-            val log = writer ?: return false
-            if (published.directories.firstOrNull() != published.uri || trackForInstall && log.apkUris.isEmpty()) return false
-            return runCatching {
-                log.finish(published.directories.map(Uri::toString), sources, sourceCount)
-                if (!trackForInstall) DataOutputStream(requireNotNull(stream)).writeUTF(published.title)
-                stream?.close()
-                if (!trackForInstall) return ManualCleanup.register(context, file)
+            if (published.directories.firstOrNull() != published.uri) return false
+            if (!trackForInstall) return journal.register(sources, sourceCount)
+            return journal.register(sources, sourceCount) { file, apks ->
                 synchronized(InstallCleanup) {
-                    if (!enabled(context)) return false
+                    if (!enabled(context) || !WatchControl.allowCleanup(context, watchToken)) return@synchronized false
                     val id = UUID.randomUUID().toString()
                     val dir = records(context).apply { mkdirs() }
-                    if (!file.renameTo(File(dir, id))) return false
-                    val edit = prefs(context).edit()
-                    for (uri in log.apkUris) edit.putString(uri, id)
+                    if (!file.renameTo(File(dir, id))) return@synchronized false
+                    val edit = prefs(context).edit().putString(ORIGIN + id, watchToken.orEmpty())
+                    for (uri in apks) edit.putString(uri, id)
                     edit.apply()
+                    true
                 }
-                true
-            }.getOrDefault(false)
+            }
         }
 
-        override fun close() {
-            runCatching { stream?.close() }
-        }
+        override fun close() = journal.close()
     }
 
     /** 只清除已失去 APK 关联的私有记录，不接触用户文档。 */
@@ -125,6 +121,8 @@ internal object InstallCleanup {
         val key = "installed:$id"
         val retryKey = RETRY + id
         val retryState = store.getString(retryKey, null)
+        val origin = store.getString(ORIGIN + id, null)
+        fun allowed() = WatchControl.config(context).value.allowRegisteredCleanup(origin, receipt == null)
         if (!enabled(context) || ExtractStatus.state.value.running) return CleanupResult.Keep
         // 系统重复回执不可重放失败任务，手动重试也不能启动未收到完整回执的任务。
         if ((receipt == null) != (retryState != null)) return CleanupResult.Keep
@@ -136,8 +134,8 @@ internal object InstallCleanup {
             file.inputStream().buffered().use { InstallCleanupPlan.readFrom(it, visit) }
         val plan = runCatching { read() }.getOrNull() ?: return CleanupResult.Keep
         if (plan.directories.isEmpty() || plan.apks.any { store.getString(it.uri, null) != id }) return CleanupResult.Keep
-        fun active() = batchId(context, apk) == id && !ExtractStatus.state.value.running
-        val result = plan.afterInstall(
+        fun active() = batchId(context, apk) == id && !ExtractStatus.state.value.running && allowed()
+        val result = if (!allowed()) CleanupResult.Keep else plan.afterInstall(
             apk.toString(), enabled(context), true, installed,
             snapshot = { CleanupDocuments.snapshot(context, Uri.parse(it)) },
             forEachOutput = { visit -> read(visit) },
@@ -155,7 +153,7 @@ internal object InstallCleanup {
                 store.edit().putStringSet(key, installed + apk.toString()).putString(retryKey, progress).commit()
             }
             else -> {
-                val edit = store.edit().remove(key).remove(retryKey)
+                val edit = store.edit().remove(key).remove(retryKey).remove(ORIGIN + id)
                 plan.apks.forEach { edit.remove(it.uri) }
                 edit.apply()
                 file.delete()

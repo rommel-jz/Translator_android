@@ -8,6 +8,18 @@ import org.json.JSONObject
 /** 密码本中的一条记录：某个压缩包对应的密码 */
 data class SavedPassword(val archiveKey: String, val password: String)
 
+private const val MAX_COMMON = 30
+
+/** 常用列表只记录仍有压缩包引用的密码，保留原来的使用顺序。 */
+internal class VaultContents(val passwords: Map<String, String>, history: List<String>) {
+    val common = history.filter { it in passwords.values }.distinct().take(MAX_COMMON)
+
+    fun without(key: String) = VaultContents(passwords - key, common)
+
+    fun withSaved(key: String, password: String) =
+        VaultContents(passwords + (key to password), listOf(password) + common)
+}
+
 /**
  * 记住解压成功的密码（按压缩包基础名），以及常用密码列表。
  * 下次选择同名/同系列压缩包时自动填入，并在自动尝试密码时优先使用常用密码。
@@ -16,7 +28,6 @@ object PasswordVault {
     private const val PREFS = "extract_prefs"
     private const val KEY_MAP = "password_map"
     private const val KEY_COMMON = "password_common"
-    private const val MAX_COMMON = 30
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -38,61 +49,59 @@ object PasswordVault {
         }
     }
 
-    fun commonPasswords(context: Context): List<String> {
-        val raw = prefs(context).getString(KEY_COMMON, null) ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).mapNotNull { i ->
-                arr.optString(i, "").takeIf { it.isNotEmpty() }
-            }
+    private fun read(context: Context): VaultContents {
+        val prefs = prefs(context)
+        val passwords = try {
+            val obj = JSONObject(prefs.getString(KEY_MAP, null) ?: "{}")
+            obj.keys().asSequence().mapNotNull { key ->
+                val password = obj.optString(key, "")
+                if (key.isBlank() || password.isEmpty()) null else key to password
+            }.toMap()
+        } catch (_: Exception) {
+            emptyMap()
+        }
+        val history = try {
+            val arr = JSONArray(prefs.getString(KEY_COMMON, null) ?: "[]")
+            (0 until arr.length()).map { arr.optString(it, "") }
         } catch (_: Exception) {
             emptyList()
         }
+        val book = VaultContents(passwords, history)
+        // 旧版单条删除只更新了映射。首次读取时同步清掉已失去引用的记录。
+        if (book.common != history) {
+            prefs.edit().putString(KEY_COMMON, JSONArray(book.common).toString()).apply()
+        }
+        return book
     }
 
+    private fun write(context: Context, book: VaultContents) {
+        prefs(context).edit()
+            .putString(KEY_MAP, JSONObject(book.passwords).toString())
+            .putString(KEY_COMMON, JSONArray(book.common).toString())
+            .apply()
+    }
+
+    @Synchronized
+    fun commonPasswords(context: Context): List<String> = read(context).common
+
+    @Synchronized
     fun save(context: Context, archiveName: String, password: String?) {
         if (password.isNullOrBlank()) return
         val key = keyOf(archiveName)
         if (key.isBlank()) return
-        val map = try {
-            JSONObject(prefs(context).getString(KEY_MAP, "{}") ?: "{}")
-        } catch (_: Exception) {
-            JSONObject()
-        }
-        map.put(key, password)
-        val common = (listOf(password) + commonPasswords(context).filter { it != password })
-            .take(MAX_COMMON)
-        val arr = JSONArray()
-        common.forEach { arr.put(it) }
-        prefs(context).edit()
-            .putString(KEY_MAP, map.toString())
-            .putString(KEY_COMMON, arr.toString())
-            .apply()
+        write(context, read(context).withSaved(key, password))
     }
 
-    fun entries(context: Context): List<SavedPassword> {
-        val raw = prefs(context).getString(KEY_MAP, null) ?: return emptyList()
-        return try {
-            val obj = JSONObject(raw)
-            obj.keys().asSequence().mapNotNull { k ->
-                val pw = obj.optString(k, "")
-                if (k.isBlank() || pw.isEmpty()) null else SavedPassword(k, pw)
-            }.toList()
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
+    @Synchronized
+    fun entries(context: Context): List<SavedPassword> =
+        read(context).passwords.map { (key, password) -> SavedPassword(key, password) }
 
+    @Synchronized
     fun remove(context: Context, archiveKey: String) {
-        val raw = prefs(context).getString(KEY_MAP, null) ?: return
-        try {
-            val obj = JSONObject(raw)
-            obj.remove(archiveKey)
-            prefs(context).edit().putString(KEY_MAP, obj.toString()).apply()
-        } catch (_: Exception) {
-        }
+        write(context, read(context).without(archiveKey))
     }
 
+    @Synchronized
     fun clear(context: Context) {
         prefs(context).edit()
             .remove(KEY_MAP)

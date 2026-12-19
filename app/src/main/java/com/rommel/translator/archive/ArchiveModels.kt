@@ -58,7 +58,11 @@ data class ExtractRequest(
     val watchFingerprint: String? = null,
     val watchParentDocId: String? = null,
     /** 仅首页、文件页从授权目录选择的分卷允许手动重试时补卷。 */
-    val manualVolumeKey: String? = null
+    val manualVolumeKey: String? = null,
+    /** 非空表示按预览目录提取，禁止自动删除源卷。 */
+    val selected: List<PreviewEntry>? = null,
+    /** 文件页入队快照。空串表示元数据不足，只能解压，不能自动清理。旧任务没有此字段。 */
+    val manualFingerprint: String? = null
 )
 
 data class FailedExtraction(val request: ExtractRequest, val needsPassword: Boolean)
@@ -78,16 +82,17 @@ data class ExtractState(
     val outputUri: Uri? = null,
     /** 留空密码时自动尝试出的弱口令（仅本次任务显示） */
     val foundPassword: String? = null,
-    /** 本次解压的压缩包名与源文件 URI（用于完成后删除压缩包等操作） */
     val archiveName: String = "",
-    val sourceUris: List<Uri> = emptyList(),
+    /** 仅完整解压且已核对输出时，保留尚未删除的原包快照。 */
+    val sourceDeletePlan: SourceDeletePlan? = null,
     val batchIndex: Int = 0,
     val batchTotal: Int = 0,
     val batchSummary: String = "",
     val failures: List<FailedExtraction> = emptyList(),
     val apks: List<ExtractedApk> = emptyList(),
     val apkCount: Int = 0,
-    val autoInstallPending: Boolean = false
+    val autoInstallPending: Boolean = false,
+    val watchToken: String? = null
 )
 
 data class ExtractedApk(

@@ -17,6 +17,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.rommel.translator.AppEvents
 import com.rommel.translator.archive.ExtractedApk
 import com.rommel.translator.archive.StorageCheck
 import com.rommel.translator.archive.TrackedFile
@@ -33,6 +34,20 @@ private fun rememberApkDetails(file: TrackedFile): ApkDetails? {
         if (info == null) info = ApkDetailsCache.load(context, file)
     }
     return info
+}
+
+@Composable
+internal fun ApkVersionComparison(info: ApkDetails) {
+    val context = LocalContext.current.applicationContext
+    val resume by AppEvents.resumeTick.collectAsState()
+    var comparison by remember(info.packageName, info.versionCode) { mutableStateOf<String?>(null) }
+    LaunchedEffect(info.packageName, info.versionCode, resume) {
+        comparison = installedComparison(context, info)
+    }
+    comparison?.let {
+        Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }
 
 @Composable
@@ -70,6 +85,7 @@ internal fun ApkSummary(apk: ExtractedApk, compact: Boolean = false) {
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(secondary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = if (compact) 3 else 2, overflow = TextOverflow.Ellipsis)
+            if (info != null) ApkVersionComparison(info)
         }
     }
 }

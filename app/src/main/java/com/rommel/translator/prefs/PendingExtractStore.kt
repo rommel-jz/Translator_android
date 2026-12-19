@@ -4,14 +4,16 @@ import android.content.Context
 import android.net.Uri
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.BatchProgress
+import com.rommel.translator.archive.EntrySelection
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.InstallCleanup
+import com.rommel.translator.archive.PreviewEntry
 import com.rommel.translator.archive.SourceCleanup
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-/** Intent 仅携带任务 ID。清单只写一次，进度单独存放，避免批量解压时反复序列化全部 URI。 */
+/** Intent 仅携带任务 ID。队列清单与进度分别存放，只在追加或调整顺序时重写清单。 */
 internal object PendingExtractStore {
     private const val LEGACY = "single"
     private fun store(context: Context) = context.getSharedPreferences("extract_pending", Context.MODE_PRIVATE)
@@ -28,10 +30,43 @@ internal object PendingExtractStore {
         return if (prefs.contains("pending")) prefs.getString("id", LEGACY) else null
     }
 
-    fun save(context: Context, requests: List<ExtractRequest>, retry: Boolean = false): String {
-        val id = UUID.randomUUID().toString()
+    /** 单独记录数量，部分清单缺失或被截断时拒绝恢复，不能回退为整包解压。 */
+    internal fun checkedSelection(count: Int, entries: List<PreviewEntry>?): List<PreviewEntry>? {
+        if (count == 0 && entries == null) return null
+        require(entries != null && entries.size == count) { "所选文件清单不完整，请重新预览" }
+        EntrySelection(entries)
+        return entries
+    }
+
+    private fun JSONObject.readSelection(strict: Boolean): List<PreviewEntry>? {
+        if (!strict && !has("selectionCount") && !has("selected")) return null
+        val count = get("selectionCount") as? Int ?: error("所选文件数量无效")
+        val entries = if (!has("selected")) null else {
+            val array = getJSONArray("selected")
+            require(array.length() in 1..PreviewEntry.MAX_SELECTED && array.length() == count) {
+                "所选文件清单不完整，请重新预览"
+            }
+            List(count) { i ->
+                val file = array.getJSONObject(i)
+                val size = when (val value = file.get("size")) {
+                    is Long -> value
+                    is Int -> value.toLong()
+                    else -> error("所选文件大小无效")
+                }
+                PreviewEntry(
+                    file.get("name") as? String ?: error("所选文件名称无效"), size,
+                    index = file.get("index") as? Int ?: error("所选文件序号无效")
+                )
+            }
+        }
+        return checkedSelection(count, entries)
+    }
+
+    private fun encode(requests: List<ExtractRequest>): String {
+        require(requests.isNotEmpty())
         val array = JSONArray()
         requests.forEach { request ->
+            require(request.volumeUris.isNotEmpty())
             array.put(JSONObject().apply {
                 put("archiveName", request.archiveName)
                 put("format", request.format.name)
@@ -45,15 +80,39 @@ internal object PendingExtractStore {
                 put("watchFingerprint", request.watchFingerprint)
                 put("watchParentDocId", request.watchParentDocId)
                 put("manualVolumeKey", request.manualVolumeKey)
+                put("manualFingerprint", request.manualFingerprint)
+                val count = request.selected?.size ?: 0
+                put("selectionCount", count)
+                checkedSelection(count, request.selected)?.let { entries ->
+                    val files = JSONArray()
+                    for (entry in entries) {
+                        files.put(JSONObject().put("name", entry.name).put("size", entry.size).put("index", entry.index))
+                    }
+                    put("selected", files)
+                }
             })
         }
-        store(context).edit().putString("pending", array.toString()).putString("id", id)
+        return array.toString()
+    }
+
+    @Synchronized
+    fun save(context: Context, requests: List<ExtractRequest>, retry: Boolean = false): String {
+        val id = UUID.randomUUID().toString()
+        store(context).edit().putString("pending", encode(requests)).putString("id", id)
+            .putBoolean("selectionCounts", true)
             .putBoolean("watched", requests.any { it.watchToken != null })
             .putBoolean("retry", retry)
             .putBoolean("deleteSources", SourceCleanup.enabled(context))
             .putBoolean("cleanupAfterInstall", InstallCleanup.enabled(context))
             .apply()
         return id
+    }
+
+    @Synchronized
+    fun updateRequests(context: Context, id: String, requests: List<ExtractRequest>): Boolean = try {
+        currentId(context) == id && store(context).edit().putString("pending", encode(requests)).commit()
+    } catch (_: Exception) {
+        false
     }
 
     fun checkpoint(context: Context, id: String, progress: BatchProgress) {
@@ -63,10 +122,13 @@ internal object PendingExtractStore {
             .putString("details", JSONArray(progress.details).toString()).commit()
     }
 
+    @Synchronized
     fun load(context: Context, id: String): Batch? {
         if (currentId(context) != id) return null
-        val raw = store(context).getString("pending", null) ?: return null
-        val array = if (id == LEGACY) JSONArray().put(JSONObject(raw)) else JSONArray(raw)
+        val prefs = store(context)
+        val raw = prefs.getString("pending", null) ?: return null
+        val strict = prefs.getBoolean("selectionCounts", false)
+        val array = if (id == LEGACY && raw.trimStart().startsWith("{")) JSONArray().put(JSONObject(raw)) else JSONArray(raw)
         val requests = (0 until array.length()).map { index ->
             val obj = array.getJSONObject(index)
             val volumes = obj.getJSONArray("volumes")
@@ -83,7 +145,9 @@ internal object PendingExtractStore {
                 watchToken = obj.optString("watchToken").takeIf { it.isNotEmpty() },
                 watchFingerprint = obj.optString("watchFingerprint").takeIf { it.isNotEmpty() },
                 watchParentDocId = obj.optString("watchParentDocId").takeIf { it.isNotEmpty() },
-                manualVolumeKey = obj.optString("manualVolumeKey").takeIf { it.isNotEmpty() }
+                manualVolumeKey = obj.optString("manualVolumeKey").takeIf { it.isNotEmpty() },
+                manualFingerprint = if (obj.has("manualFingerprint")) obj.getString("manualFingerprint") else null,
+                selected = obj.readSelection(strict)
             )
         }
         val saved = cursor(context)
@@ -95,11 +159,11 @@ internal object PendingExtractStore {
                 saved.getString("retryState", "").orEmpty()
             )
         } else BatchProgress()
-        val prefs = store(context)
         return Batch(requests, progress, prefs.getBoolean("deleteSources", false),
             prefs.getBoolean("cleanupAfterInstall", false), prefs.getBoolean("retry", false))
     }
 
+    @Synchronized
     fun clear(context: Context, id: String) {
         if (currentId(context) != id) return
         store(context).edit().clear().apply()

@@ -4,6 +4,9 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /** 每个授权目录独立记录监听范围、文件组指纹、第一次见到的时间和处理标记。 */
 internal class WatchLedger(private val file: File) {
@@ -75,7 +78,11 @@ internal class WatchLedger(private val file: File) {
             history.forEach(out::writeUTF)
             out.writeUTF(scope)
         }
-        if (!temp.renameTo(file)) throw IOException("无法保存监听清单")
+        try {
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
     }
 
     fun observe(groups: List<WatchGroup>, now: Long, scope: String = ""): Map<String, WatchMark> = synchronized(lock) {

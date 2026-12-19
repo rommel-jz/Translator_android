@@ -9,7 +9,10 @@ internal data class BatchProgress(
     // 按原始队列下标标记普通失败和密码失败。旧版本未记录的项和已产出结果的项都不重跑。
     val retryState: String = ""
 ) {
-    val succeeded get() = completed - failed - partial
+    val cancelled get() = retryState.count { it == 'C' }
+    val succeeded get() = completed - failed - partial - cancelled
+
+    fun skip() = copy(completed = completed + 1, retryState = retryState.padEnd(completed, '-') + 'C')
 
     fun advance(name: String, error: String?, partial: Boolean = false): BatchProgress {
         val problem = error ?: if (partial) "有内容未能展开或核对，已保留原包" else null
@@ -32,13 +35,14 @@ internal data class BatchProgress(
     fun summary(total: Int) = buildString {
         append("成功 $succeeded")
         if (partial > 0) append(" · 部分完成 $partial")
+        if (cancelled > 0) append(" · 已取消 $cancelled")
         if (failed > 0) append(" · 失败 $failed")
         if (completed < total) append(" · 未处理 ${total - completed}")
         details.forEach { append('\n').append(it) }
     }
 
     fun shouldOfferInstall(enabled: Boolean, apkCount: Int) =
-        enabled && completed > 0 && failed == 0 && partial == 0 && apkCount == 1
+        enabled && completed > 0 && failed == 0 && partial == 0 && cancelled == 0 && apkCount == 1
 }
 
 internal fun pastedPassword(text: String?): String? =

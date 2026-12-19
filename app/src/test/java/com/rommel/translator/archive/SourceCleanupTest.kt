@@ -1,6 +1,7 @@
 package com.rommel.translator.archive
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -33,6 +34,40 @@ class SourceCleanupTest {
         runCleanup(enabled = false)
         runCleanup(verified = false)
         assertTrue(deleted.isEmpty())
+    }
+
+    @Test
+    fun `首页快捷删除只允许完整解压 已核对输出 且所有源卷可核对的任务`() {
+        fun plan(group: List<TrackedFile> = files, complete: Boolean = true,
+                 verified: Boolean = true, deleted: Int = 0) =
+            SourceCleanup.quickDeletePlan(group, files.size, complete, verified, deleted)
+        assertNull(plan(complete = false))
+        assertNull(plan(verified = false))
+        assertNull(plan(files.drop(1)))
+        assertNull(plan(files.dropLast(1) + files.first()))
+        assertNull(plan(files.dropLast(1) + files.last().copy(modified = 0L)))
+        assertNull(plan(deleted = files.size))
+        assertEquals(files.drop(1), requireNotNull(plan(deleted = 1)).sources)
+    }
+
+    @Test
+    fun `首页确认前替换最后一卷时整组保留`() {
+        val plan = requireNotNull(SourceCleanup.quickDeletePlan(files, files.size, true, true, 0))
+        originals[files.last().uri] = files.last().copy(size = 1024L)
+        val result = runCleanup(group = plan.sources)
+        assertTrue(deleted.isEmpty())
+        assertTrue(result.notice.contains("保留"))
+    }
+
+    @Test
+    fun `首页删除中断后只允许重试尚未删除的原卷`() {
+        val plan = requireNotNull(SourceCleanup.quickDeletePlan(files, files.size, true, true, 0))
+        val first = runCleanup(group = plan.sources, fails = files[1].uri)
+        val remaining = requireNotNull(plan.afterDeleting(first.deleted))
+        assertEquals(files.drop(1), remaining.sources)
+        val retry = runCleanup(group = remaining.sources)
+        assertNull(remaining.afterDeleting(retry.deleted))
+        assertEquals(files.map { it.uri }, deleted)
     }
 
     @Test

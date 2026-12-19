@@ -43,6 +43,7 @@ import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ArchivePreparer
 import com.rommel.translator.archive.CleanupDocuments
 import com.rommel.translator.archive.BatchProgress
+import com.rommel.translator.archive.EntrySelection
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.ExtractState
 import com.rommel.translator.archive.ExtractedApk
@@ -319,30 +320,45 @@ class ExtractService : Service() {
         var appCount = 0
         try {
             kotlinx.coroutines.yield()
-            val batch = PendingExtractStore.load(this, id) ?: error("未找到解压队列")
+            var batch = PendingExtractStore.load(this, id) ?: error("未找到解压队列")
+            TaskQueue.open(id, batch)
             if (watchBatch) WatchControl.noteQueued(this, batch.requests)
             total = batch.requests.size
             stats = batch.progress
-            val autoInstall = stats.completed == 0 && batch.requests.all { it.allowAutoInstall } &&
-                ExtractionOptions.enabled(this, ExtractionOptions.INSTALL)
-            for (index in stats.completed until total) {
+            fun canInstall() = batch.requests.all {
+                it.allowAutoInstall && WatchControl.allowInstall(this, it.watchToken)
+            }
+            val autoInstall = stats.completed == 0 && canInstall()
+            while (stats.completed < total) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                val index = stats.completed
                 val req = batch.requests[index]
-                try {
+                val outcome = try {
+                    TaskQueue.checkCancellation()
                     val current = if (batch.retry) WatchControl.refreshManualVolumes(this, req) else req
                     val item = runExtract(current, index + 1, batch)
                     end = item.state
                     appCount += item.appCount
                     apps.addAll(item.apps.take(MAX_APKS - apps.size))
                     stats = stats.advance(req.archiveName, null, !item.complete)
+                    end.stage
                 } catch (e: CancellationException) {
-                    throw e
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (cancelled) throw e
+                    stats = stats.skip()
+                    paused = false
+                    end = ExtractState(stage = "已取消", archiveName = req.archiveName)
+                    "已取消"
                 } catch (e: Exception) {
                     val msg = friendlyError(e, !req.password.isNullOrEmpty())
                     stats = stats.advance(req.archiveName, msg)
-                    if (total == 1) end = ExtractState(stage = "解压失败", error = msg, archiveName = req.archiveName)
+                    end = ExtractState(stage = "解压失败", error = msg, archiveName = req.archiveName)
+                    "解压失败 · ${msg.take(180)}"
                 }
-                if (total > 1) PendingExtractStore.checkpoint(this, id, stats)
+                val updated = TaskQueue.advance(id, outcome)
+                batch = batch.copy(requests = updated)
+                total = updated.size
+                if (total > 1 || stats.cancelled > 0) PendingExtractStore.checkpoint(this, id, stats)
             }
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val summary = if (total > 1) stats.summary(total) else ""
@@ -356,7 +372,8 @@ class ExtractService : Service() {
                 percent = if (total > 1) 100 else end.percent,
                 apks = apps.toList(), apkCount = appCount,
                 autoInstallPending = stats.shouldOfferInstall(autoInstall, appCount) && apps.singleOrNull()?.let { it.modified > 0 } == true &&
-                    ExtractionOptions.enabled(this, ExtractionOptions.INSTALL)
+                    canInstall(),
+                watchToken = batch.requests.firstOrNull()?.watchToken
             )
         } catch (e: CancellationException) {
             end = ExtractState(stage = "已取消", batchTotal = total, apks = apps.toList(), apkCount = appCount,
@@ -365,6 +382,7 @@ class ExtractService : Service() {
         } catch (e: Exception) {
             end = ExtractState(stage = "解压失败", error = friendlyError(e, false))
         } finally {
+            TaskQueue.close(id, cancelled)
             releaseWakeLock()
             mainHandler.removeCallbacks(overlaySyncRunnable)
             hideOverlayCompat()
@@ -411,15 +429,18 @@ class ExtractService : Service() {
                     stage = "准备压缩包", currentFile = "", transferText = "",
                     outputFolderName = req.outputFolderName, outputTreeUri = req.outputTreeUri,
                     outputUri = null, foundPassword = null,
-                    archiveName = req.archiveName, sourceUris = req.volumeUris
+                    archiveName = req.archiveName, sourceDeletePlan = null
                 )
             }
             updateNotification("准备压缩包", 0)
             updateOverlay("准备压缩包", 0, req.archiveName)
 
-            val cleanupEnabled = batch.cleanupAfterInstall && InstallCleanup.enabled(this@ExtractService)
-            val deleteRequested = batch.deleteSources && SourceCleanup.enabled(this@ExtractService)
-            val nestedEnabled = ExtractionOptions.enabled(this@ExtractService, ExtractionOptions.NESTED)
+            val whole = req.selected == null
+            fun canClean() = whole && req.manualFingerprint != "" &&
+                WatchControl.allowCleanup(this@ExtractService, req.watchToken)
+            val cleanupEnabled = canClean() && batch.cleanupAfterInstall && InstallCleanup.enabled(this@ExtractService)
+            val deleteRequested = canClean() && batch.deleteSources && SourceCleanup.enabled(this@ExtractService)
+            val nestedEnabled = whole && ExtractionOptions.enabled(this@ExtractService, ExtractionOptions.NESTED)
             val sources = req.volumeUris.mapNotNull { CleanupDocuments.snapshot(this@ExtractService, it) }
             WatchControl.verify(this@ExtractService, req, sources)
             if (req.watchToken == null && sources.size == req.volumeUris.size) runCatching {
@@ -503,7 +524,9 @@ class ExtractService : Service() {
 
             val cached = prepared.volumeFiles.ifEmpty { listOf(prepared.file) }
             ExtractStatus.update { it.copy(stage = "检查剩余空间", currentFile = req.archiveName, transferText = "") }
-            StorageCheck.estimateOutput(prepared, req.archiveName, effectivePassword)?.let { info ->
+            val estimate = if (req.selected == null) StorageCheck.estimateOutput(prepared, req.archiveName, effectivePassword)
+                else EntrySelection(req.selected).estimate()
+            estimate?.let { info ->
                 val shared = StorageCheck.isPrimary(req.outputTreeUri)
                 val required = StorageCheck.remainingNeeded(cached.sumOf { it.length() }, info.totalSize,
                     shared, info.largestFile)
@@ -516,7 +539,7 @@ class ExtractService : Service() {
             ExtractStatus.update { it.copy(percent = extractBase, stage = "解压中", currentFile = "") }
             updateNotification("解压中", extractBase)
             updateOverlay("解压中", extractBase, req.archiveName)
-            val outerComplete = ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, effectivePassword, outDir, prepared.volumeFiles, onBytes = meter()) { p, file ->
+            val outerComplete = ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, effectivePassword, outDir, prepared.volumeFiles, onBytes = meter(), selected = req.selected) { p, file ->
                 ensureActive()
                 waitIfPaused()
                 val mapped = extractionProgress(extractBase, p)
@@ -526,8 +549,8 @@ class ExtractService : Service() {
             }
             ensureActive()
             waitIfPaused()
-            if (outDir.walkTopDown().none { it.isFile }) {
-                throw IllegalStateException("压缩包内没有可解压的文件，可能已损坏、不完整或格式特殊")
+            if (outDir.walkTopDown().drop(1).none { it.isFile || it.isDirectory }) {
+                throw IllegalStateException("压缩包内没有可解压的内容，可能已损坏、不完整或格式特殊")
             }
             // 解码器已关闭，先释放本次准备阶段的私有副本，为写入目标目录腾出空间。
             cached.filter { it.parentFile == workDir }.forEach { it.delete() }
@@ -553,32 +576,35 @@ class ExtractService : Service() {
             val trackForInstall = complete && cleanupEnabled && InstallCleanup.enabled(this@ExtractService) &&
                 outDir.walkTopDown().any { it.isFile && it.extension.equals("apk", ignoreCase = true) }
             val deleteAfterExtract = complete && deleteRequested && SourceCleanup.enabled(this@ExtractService)
-            val recorder = if (complete) InstallCleanup.Recorder(this@ExtractService, workDir) else null
+            val recorder = InstallCleanup.Recorder(this@ExtractService, workDir)
             val apps = mutableListOf<TrackedFile>()
             var appCount = 0
-            var stage = if (complete) "解压完成" else "未能确认全部内容完整，已保留原包并跳过自动清理"
+            var stage = when {
+                !complete -> "未能确认全部内容完整，已保留原包并跳过自动清理"
+                !whole -> "已提取所选 ${req.selected!!.size} 项，已保留原包"
+                else -> "解压完成"
+            }
             if (nested.extracted > 0) stage += "，已展开 ${nested.extracted} 个内包"
             if (nested.skipped > 0) stage += "，跳过 ${nested.skipped} 个内包"
             var lastWritePercent = -1
             var outputVerified = true
             val published = recorder.use { log ->
-                val checkWritten: ((Uri, Long, File) -> Unit)? = if (deleteAfterExtract || log != null) {
-                    { uri, expectedSize, file ->
-                        val entry = CleanupDocuments.snapshot(this@ExtractService, uri)
-                        if (entry?.size != expectedSize) outputVerified = false
-                        if (entry != null && entry.name.endsWith(".apk", true)) {
-                            appCount++
-                            if (entry.size == expectedSize && entry.size > 0 && apps.size < MAX_APKS) {
-                                apps += entry
-                                ApkDetailsCache.capture(this@ExtractService, file, entry)
-                            }
+                val checkWritten: (Uri, Long, File) -> Unit = { uri, expectedSize, file ->
+                    val entry = CleanupDocuments.snapshot(this@ExtractService, uri)
+                    if (entry?.size != expectedSize) outputVerified = false
+                    log.add(entry?.takeIf { it.size == expectedSize })
+                    if (complete && entry != null && entry.name.endsWith(".apk", true)) {
+                        appCount++
+                        if (entry.size == expectedSize && entry.size > 0 && apps.size < MAX_APKS) {
+                            apps += entry
+                            ApkDetailsCache.capture(this@ExtractService, file, entry)
                         }
-                        log?.add(entry?.takeIf { it.size == expectedSize })
                     }
-                } else null
+                }
                 val output = SafOutput.publishToTree(
                     this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName,
-                    req.outputParentDocId, checkWritten, onBytes = meter()
+                    req.outputParentDocId, checkWritten, onBytes = meter(),
+                    onDirectoryCreated = log::directory, onIncompleteFile = log::incompleteFile
                 ) { p ->
                     ensureActive()
                     waitIfPaused()
@@ -594,31 +620,36 @@ class ExtractService : Service() {
                     val latest = req.volumeUris.mapNotNull { CleanupDocuments.snapshot(this@ExtractService, it) }
                     WatchControl.verify(this@ExtractService, req, latest)
                 }
-                val deferred = SourceCleanup.sourcesForInstall(sources, deleteAfterExtract)
-                if (log != null && !log.register(output, deferred, if (deleteAfterExtract) 0 else req.volumeUris.size, trackForInstall)) {
+                waitIfPaused()
+                ensureActive()
+                TaskQueue.finishWriting()
+                val deferred = SourceCleanup.sourcesForInstall(sources, deleteAfterExtract || !whole)
+                if (!outputVerified) stage = "无法核对输出文件大小，已保留原包并跳过自动清理"
+                if (complete && outputVerified && !log.register(output, deferred, if (deleteAfterExtract || !whole) 0 else req.volumeUris.size,
+                        trackForInstall, watchToken = req.watchToken)) {
                     stage += if (trackForInstall) "，无法登记安装后清理" else "，未登记清理清单"
                 }
                 output
             }
-            waitIfPaused()
-            ensureActive()
             // 到这里所有目标流都已关闭。清理失败单独报告，不重跑已经成功的解压任务。
             val cleanup = SourceCleanup.remove(
-                sources, req.volumeUris.size, deleteAfterExtract && SourceCleanup.enabled(this@ExtractService),
+                sources, req.volumeUris.size, deleteAfterExtract && canClean() && SourceCleanup.enabled(this@ExtractService),
                 outputVerified,
                 snapshot = { CleanupDocuments.snapshot(this@ExtractService, Uri.parse(it)) },
                 canDelete = { CleanupDocuments.supportsDelete(this@ExtractService, Uri.parse(it)) },
                 delete = {
-                    ensureActive()
-                    SourceCleanup.enabled(this@ExtractService) && CleanupDocuments.delete(this@ExtractService, Uri.parse(it))
+                    isActive && canClean() && SourceCleanup.enabled(this@ExtractService) &&
+                        CleanupDocuments.delete(this@ExtractService, Uri.parse(it))
                 }
             )
-            if (cleanup.notice.isNotBlank()) stage += "，${cleanup.notice}"
+            if (outputVerified && cleanup.notice.isNotBlank()) stage += "，${cleanup.notice}"
             val outUri = published.uri
             val result = ExtractStatus.state.value.copy(
                 running = false, paused = false, done = true, percent = 100,
                 stage = stage, currentFile = "", transferText = "", outputUri = outUri, outputFolderName = published.title,
-                sourceUris = req.volumeUris.drop(cleanup.deleted)
+                sourceDeletePlan = SourceCleanup.quickDeletePlan(
+                    sources, req.volumeUris.size, whole && complete, outputVerified, cleanup.deleted
+                )
             )
             // 记住解压成功的密码
             if (effectivePassword != null && complete && outputVerified) {
@@ -674,7 +705,9 @@ class ExtractService : Service() {
     }
 
     private fun waitIfPaused() {
+        TaskQueue.checkCancellation()
         while (paused) {
+            TaskQueue.checkCancellation()
             if (job?.isActive != true) throw CancellationException("cancelled")
             try {
                 Thread.sleep(200)

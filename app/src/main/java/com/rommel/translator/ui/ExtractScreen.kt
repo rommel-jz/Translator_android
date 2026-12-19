@@ -67,7 +67,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import androidx.documentfile.provider.DocumentFile
 import com.rommel.translator.AppEvents
 import com.rommel.translator.AppForegroundState
 import com.rommel.translator.ExtractStatus
@@ -76,13 +75,13 @@ import com.rommel.translator.IncomingFileBus
 import com.rommel.translator.UiCommand
 import com.rommel.translator.UiCommandBus
 import com.rommel.translator.archive.SafOutput
-import com.rommel.translator.archive.StorageCheck
 import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ArchivePreview
 import com.rommel.translator.archive.ArchivePreviewLoader
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.InstallCleanup
+import com.rommel.translator.archive.ManualCleanup
 import com.rommel.translator.archive.SourceCleanup
 import com.rommel.translator.archive.SafFileRepository
 import com.rommel.translator.archive.VolumeResolver
@@ -151,8 +150,9 @@ fun ExtractScreen() {
     var savingIncoming by remember { mutableStateOf(false) }
     var previewLoading by remember { mutableStateOf(false) }
     var previewInfo by remember { mutableStateOf<ArchivePreview?>(null) }
-    var previewArchiveName by remember { mutableStateOf("") }
-    var deleteConfirm by remember(status.running, status.outputUri) { mutableStateOf(false) }
+    var previewSource by remember { mutableStateOf<Pair<ArchiveFile, ExtractRequest>?>(null) }
+    var taskCenter by rememberSaveable { mutableStateOf(false) }
+    var deleteConfirm by remember(status.sourceDeletePlan) { mutableStateOf(false) }
     var taskDismissed by remember(status.running, status.outputUri, status.stage) { mutableStateOf(false) }
     var resultFirst by remember(incomingFile) { mutableStateOf(false) }
     var sharingResult by remember { mutableStateOf(false) }
@@ -532,6 +532,13 @@ fun ExtractScreen() {
         cleanupFromWatch = false
     }
     BackHandler(enabled = detail != null) { leaveSettingsPage() }
+    if (taskCenter) {
+        TaskCenter(onClose = { taskCenter = false }, onFiles = {
+            taskCenter = false
+            selectedTab = TAB_FILES
+        })
+        return
+    }
     val pageScroll = key(selectedTab, detail) { rememberScrollState() }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -561,6 +568,11 @@ fun ExtractScreen() {
                         else MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold
                 )
+                if (selectedTab == TAB_HOME) {
+                    TextButton(onClick = { taskCenter = true }) {
+                        Text("任务中心", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                }
                 if (selectedTab == TAB_HOME && treeUriString != null) {
                     TextButton(onClick = { refreshKey++ }) {
                         Text("刷新", color = Color.White, fontWeight = FontWeight.SemiBold)
@@ -1137,14 +1149,20 @@ fun ExtractScreen() {
                                             }
                                             previewLoading = false
                                             res.onSuccess {
-                                                previewArchiveName = archive.name
+                                                val uri = target ?: return@onSuccess
+                                                previewSource = archive to ExtractRequest(
+                                                    archive.name, archive.format,
+                                                    archive.volumes.map { part -> part.uri }.ifEmpty { listOf(archive.uri) },
+                                                    pwd, Uri.parse(uri), outFolder,
+                                                    manualVolumeKey = archive.volumes.firstOrNull()?.name?.let(VolumeResolver::retryVolumeKey)
+                                                )
                                                 previewInfo = it
                                             }.onFailure { e ->
                                                 message = "预览失败：${e.message ?: e.javaClass.simpleName}"
                                             }
                                         }
                                     },
-                                    enabled = !previewLoading
+                                    enabled = !previewLoading && target != null
                                 ) { Text(if (previewLoading) "读取中…" else "预览") }
                             }
                         }
@@ -1168,38 +1186,39 @@ fun ExtractScreen() {
         )
     }
 
-    previewInfo?.let { info ->
-        PreviewDialog(
-            name = previewArchiveName,
-            info = info,
-            onClose = { previewInfo = null }
-        )
+    val source = previewSource
+    val info = previewInfo
+    if (source != null && info != null) {
+        fun closePreview() {
+            previewInfo = null
+            previewSource = null
+        }
+        ArchiveContentsDialog(source.first, source.second.password, info, canExtract = !status.running,
+            onExtract = { entries ->
+                taskDismissed = false
+                ensureNotifPermission()
+                ExtractService.start(context, source.second.copy(selected = entries))
+                if (ExtractStatus.state.value.running) closePreview()
+            }, onClose = ::closePreview)
     }
 
-    if (deleteConfirm) {
+    val result = status
+    if (deleteConfirm && result.sourceDeletePlan != null) {
+        val sources = result.sourceDeletePlan.sources
+        val target = if (sources.size == 1) "「${sources.single().name}」"
+            else "「${result.archiveName}」的 ${sources.size} 个分卷"
         AlertDialog(
             onDismissRequest = { deleteConfirm = false },
             title = { Text("删除压缩包") },
-            text = { Text("解压已完成，删除原压缩包「${status.archiveName}」吗？") },
+            text = { Text("确定删除$target 吗？删除后无法撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     deleteConfirm = false
-                    val result = status
                     scope.launch {
-                        val failed = withContext(Dispatchers.IO) {
-                            result.sourceUris.filter { uri ->
-                                if (ExtractStatus.state.value !== result) return@filter true
-                                runCatching {
-                                    val doc = DocumentFile.fromSingleUri(context, uri)
-                                    doc?.delete() == true || context.contentResolver.delete(uri, null, null) > 0
-                                }.getOrDefault(false).not()
-                            }
-                        }
-                        ExtractStatus.update { active ->
-                            if (active === result) active.copy(sourceUris = failed) else active
+                        message = withContext(Dispatchers.IO) {
+                            ManualCleanup.removeSources(context, result) { ApkSession.busy.value }
                         }
                         refreshKey++
-                        message = if (failed.isEmpty()) "已删除压缩包" else "有 ${failed.size} 个文件未能删除"
                     }
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
@@ -1208,78 +1227,6 @@ fun ExtractScreen() {
             }
         )
     }
-}
-
-@Composable
-private fun PreviewDialog(
-    name: String,
-    info: ArchivePreview,
-    onClose: () -> Unit
-) {
-    val context = LocalContext.current
-    var available by remember(info) { mutableStateOf<Long?>(null) }
-    LaunchedEffect(info) {
-        available = withContext(Dispatchers.IO) { context.cacheDir.usableSpace }
-    }
-    AlertDialog(
-        onDismissRequest = onClose,
-        title = {
-            Text(
-                "预览：$name",
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    "共 ${info.totalCount} 个文件，解压后约 ${formatSize(info.totalSize)}" +
-                        if (info.hasUnknownSize) "（部分大小未知）" else "",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-                available?.let { free ->
-                    val warning = StorageCheck.problem(info.totalSize, free, "手机存储")
-                    Text(
-                        warning ?: "手机可用 ${formatSize(free)}，解压前会复查临时和输出空间",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (warning == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
-                    )
-                }
-                Spacer(Modifier.height(4.dp))
-                info.entries.forEach { e ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            e.name,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            if (e.size >= 0) formatSize(e.size) else "未知",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                if (info.truncated) {
-                    Text(
-                        "……仅显示前 ${info.entries.size} 个",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onClose) { Text("关闭") }
-        }
-    )
 }
 
 @Composable

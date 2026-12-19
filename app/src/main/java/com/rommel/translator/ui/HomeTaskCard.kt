@@ -215,7 +215,7 @@ private fun ResultMenu(
                     onClick = { expanded = false; showPassword = true }
                 )
             }
-            if (hasOutput && status.sourceUris.isNotEmpty()) {
+            if (hasOutput && status.sourceDeletePlan != null) {
                 DropdownMenuItem(
                     text = { Text("删除原压缩包", color = MaterialTheme.colorScheme.error) },
                     leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = MaterialTheme.colorScheme.error) },

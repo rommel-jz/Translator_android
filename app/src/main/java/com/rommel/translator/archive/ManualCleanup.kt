@@ -2,6 +2,7 @@ package com.rommel.translator.archive
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract.Document
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.prefs.RecentExtractStore
 import kotlinx.coroutines.currentCoroutineContext
@@ -11,7 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import java.io.File
 
-/** 仅展示由译盒写入并完整登记的普通批次。安装后清理及重试清单由 InstallCleanup 独占。 */
+/** 仅展示可核对的普通批次和未完成输出。安装后清理及重试清单由 InstallCleanup 独占。 */
 internal object ManualCleanup {
     private const val LIMIT = 20
     private const val DAY = 24 * 60 * 60 * 1000L
@@ -24,11 +25,12 @@ internal object ManualCleanup {
         .filter { it.isFile && it.extension == "list" }
         .sortedByDescending { it.lastModified() }
 
-    fun register(context: Context, pending: File) = register(records(context), pending)
+    fun register(context: Context, pending: File, incomplete: Boolean = false) =
+        register(records(context), pending, incomplete)
 
-    internal fun register(dir: File, pending: File): Boolean {
+    internal fun register(dir: File, pending: File, incomplete: Boolean = false): Boolean {
         dir.mkdirs()
-        if (!pending.renameTo(ManualPlan.newFile(dir))) return false
+        if (!pending.renameTo(ManualPlan.newFile(dir, incomplete))) return false
         // 仅轮换私有清单，不碰用户文件。
         history(dir).drop(LIMIT).forEach { it.delete() }
         return true
@@ -45,6 +47,8 @@ internal object ManualCleanup {
         val cache: List<TrackedFile> = emptyList()
     ) {
         val files get() = outputs.sumOf { it.output.count } + sources.sumOf { it.source.count } + cache.size
+        val folders get() = outputs.sumOf { it.folderCount }
+        val items get() = files + folders
         val size get() = outputs.sumOf { it.output.size } + sources.sumOf { it.source.size } + cache.sumOf { it.size }
     }
 
@@ -73,14 +77,43 @@ internal object ManualCleanup {
         val plans = history(records(context)).take(LIMIT).mapNotNull { file ->
             coroutine.ensureActive()
             runCatching {
-                ManualPlan.inspect(file, seenSources) { uri ->
+                ManualPlan.inspect(file, seenSources, directoryExists = { uri ->
+                    coroutine.ensureActive()
+                    context.contentResolver.getType(Uri.parse(uri)) == Document.MIME_TYPE_DIR
+                }) { uri ->
                     coroutine.ensureActive()
                     CleanupDocuments.snapshot(context, Uri.parse(uri))
                 }
-            }.getOrNull()?.takeIf { it.output.count + it.source.count > 0 }
+            }.getOrNull()?.takeIf { it.hasOutput || it.source.count > 0 }
         }
         coroutine.ensureActive()
         return Inventory(plans, idleCache(context.cacheDir, System.currentTimeMillis()))
+    }
+
+    /** 首页快捷删除与清理中心互斥，确认后仍须复核解压前记录的整组源卷。 */
+    suspend fun removeSources(context: Context, result: ExtractState, installing: () -> Boolean): String {
+        val plan = result.sourceDeletePlan ?: return "无法核对原包，已保留原包"
+        if (!working.compareAndSet(false, true)) return "已有清理任务在运行"
+        try {
+            val coroutine = currentCoroutineContext()
+            fun safe() = coroutine.isActive && ExtractStatus.state.value === result && !installing()
+            if (!safe()) return "任务状态已变化，已保留原包"
+            val cleanup = SourceCleanup.remove(
+                plan.sources, plan.sources.size, enabled = true, verified = true,
+                snapshot = { CleanupDocuments.snapshot(context, Uri.parse(it)) },
+                canDelete = { safe() && CleanupDocuments.supportsDelete(context, Uri.parse(it)) },
+                delete = { safe() && CleanupDocuments.delete(context, Uri.parse(it)) }
+            )
+            if (cleanup.deleted > 0) {
+                ExtractStatus.update { active ->
+                    if (active.sourceDeletePlan === plan) active.copy(sourceDeletePlan = plan.afterDeleting(cleanup.deleted))
+                    else active
+                }
+            }
+            return cleanup.notice
+        } finally {
+            working.value = false
+        }
     }
 
     /** 提交后只允许删除用户刚确认的条目。解压或安装开始时停止删除，保留剩余记录。 */
@@ -103,7 +136,7 @@ internal object ManualCleanup {
                         deleteEmpty = { safe() && InstallCleanup.deleteEmptyDirectory(context, Uri.parse(it), true) == true }
                     )
                 }.getOrNull() ?: continue
-                deleted += result.files
+                deleted += result.files + result.folders
                 bytes += result.bytes
                 val uri = Uri.parse(result.root)
                 if (result.removedRoot) RecentExtractStore.removeOutput(context, uri)
@@ -112,7 +145,7 @@ internal object ManualCleanup {
                         state.running -> state
                         result.removedRoot || batch in selection.outputs && result.files > 0 ->
                             state.afterOutputCleanup(result.root)
-                        state.outputUri == uri && batch in selection.sources -> state.copy(sourceUris = emptyList())
+                        state.outputUri == uri && batch in selection.sources -> state.copy(sourceDeletePlan = null)
                         else -> state
                     }
                 }
@@ -130,7 +163,7 @@ internal object ManualCleanup {
                     }
                 }
             }
-            return Report(deleted, bytes, selection.files - deleted)
+            return Report(deleted, bytes, selection.items - deleted)
         } finally {
             working.value = false
         }

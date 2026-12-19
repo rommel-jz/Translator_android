@@ -1,6 +1,7 @@
 package com.rommel.translator.ui
 
 import android.content.Context
+import android.content.pm.PackageInfo
 import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -19,13 +20,17 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.util.UUID
 
 private const val ICON_PX = 96
 
-internal data class ApkDetails(val label: String, val version: String, val icon: Bitmap?) {
+internal data class ApkDetails(
+    val label: String, val version: String, val icon: Bitmap?,
+    val packageName: String, val versionCode: Long
+) {
     val description = listOf(label, version).filter { it.isNotBlank() }.joinToString(" · ")
 }
 
@@ -42,6 +47,29 @@ internal fun apkVersion(raw: String?, code: Long): String {
     }
 }
 
+@Suppress("DEPRECATION")
+private fun PackageInfo.code(): Long =
+    if (Build.VERSION.SDK_INT >= 28) longVersionCode else versionCode.toLong()
+
+internal fun apkComparison(archiveCode: Long, installedCode: Long?, installedName: String?): String {
+    if (installedCode == null) return "无法确认已安装版本"
+    val comparison = when {
+        archiveCode > installedCode -> "安装包较新"
+        archiveCode < installedCode -> "安装包较旧"
+        else -> "版本号相同"
+    }
+    val current = if (apkText(installedName).isEmpty()) "当前版本号 $installedCode"
+        else "已安装 ${apkVersion(installedName, installedCode)}"
+    return "$comparison · $current"
+}
+
+/** 系统可能限制应用可见性。只查询这个包名，未查到不等同于未安装。 */
+@Suppress("DEPRECATION")
+internal suspend fun installedComparison(context: Context, apk: ApkDetails): String = withContext(Dispatchers.IO) {
+    val installed = previewOrNull { context.packageManager.getPackageInfo(apk.packageName, 0) }
+    apkComparison(apk.versionCode, installed?.code(), installed?.versionName)
+}
+
 internal fun apkIconSample(width: Int, height: Int): Int? {
     if (width !in 1..8192 || height !in 1..8192) return null
     var sample = 1
@@ -56,8 +84,10 @@ internal fun <T> withApkPath(cacheDir: File, source: File, read: (String) -> T):
         Files.createSymbolicLink(alias, source.toPath())
     } catch (error: IOException) {
         // 设备空间不足导致链接创建失败时，暂存文件本身已有 APK 路径。
-        if (!source.extension.equals("apk", ignoreCase = true)) throw error
-        return read(source.absolutePath)
+        if (source.extension.equals("apk", ignoreCase = true)) return read(source.absolutePath)
+        // Windows 普通用户可能没有符号链接权限。同卷硬链接也能验证不复制大文件。
+        if (File.separatorChar != '\\') throw error
+        Files.createLink(alias, source.toPath())
     }
     return try {
         read(alias.toString())
@@ -106,7 +136,20 @@ internal object ApkDetailsCache {
                 previewOrNull {
                     context.contentResolver.openFileDescriptor(Uri.parse(file.uri), "r")?.use { fd ->
                         if (fd.statSize != file.size) return@use null
-                        val info = read(context, File("/proc/self/fd/${fd.fd}"))
+                        val info = read(context, File("/proc/self/fd/${fd.fd}")) ?: run {
+                            coroutine.ensureActive()
+                            context.contentResolver.openInputStream(Uri.parse(file.uri))?.use { input ->
+                                if (input !is FileInputStream) return@use null
+                                withApkMetadata(context.cacheDir, input.channel) { stub ->
+                                    @Suppress("DEPRECATION")
+                                    val pkg = context.packageManager.getPackageArchiveInfo(stub.path, 0)
+                                        ?: return@withApkMetadata null
+                                    val code = pkg.code()
+                                    ApkDetails(apkText(pkg.packageName), apkVersion(pkg.versionName, code),
+                                        null, pkg.packageName, code)
+                                }
+                            }
+                        }
                         if (info != null && file.modified > 0) cache.put(file, info)
                         info
                     }
@@ -126,9 +169,9 @@ internal object ApkDetailsCache {
             val resources = previewOrNull { pm.getResourcesForApplication(app) }
             val name = app.nonLocalizedLabel ?: previewOrNull { resources?.getText(app.labelRes) }
             val label = apkText(name).ifBlank { apkText(info.packageName) }
-            val code = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+            val code = info.code()
             val icon = if (resources == null || app.icon == 0) null else previewOrNull { resources.icon(app.icon) }
-            ApkDetails(label, apkVersion(info.versionName, code), icon)
+            ApkDetails(label, apkVersion(info.versionName, code), icon, info.packageName, code)
         }
     }
 

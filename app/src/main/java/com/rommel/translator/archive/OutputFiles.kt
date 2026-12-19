@@ -1,5 +1,6 @@
 package com.rommel.translator.archive
 
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 
@@ -19,6 +20,25 @@ internal fun availableName(existing: Set<String>, name: String, isDirectory: Boo
 
 internal fun extractionProgress(base: Int, percent: Int): Int =
     base + percent.coerceIn(0, 100) * (80 - base) / 100
+
+/** 按父目录优先的顺序发布，单独的空目录也必须创建。只保留目录索引。 */
+internal fun <T : Any> writeOutputTree(
+    source: File,
+    root: T,
+    createDirectory: (T, String) -> T,
+    writeFile: (T, File) -> Unit
+): List<T> {
+    val directories = linkedMapOf(source to root)
+    for (item in source.walkTopDown().onFail { _, error -> throw error }.drop(1)) {
+        val parent = directories.getValue(requireNotNull(item.parentFile))
+        if (item.isDirectory) directories[item] = createDirectory(parent, item.name)
+        else {
+            check(item.isFile) { "无法读取解压内容：${item.name}" }
+            writeFile(parent, item)
+        }
+    }
+    return directories.values.toList()
+}
 
 /** 流式写入并校验源长度，调用方可在每块之间响应暂停和取消。 */
 internal fun copyOutput(

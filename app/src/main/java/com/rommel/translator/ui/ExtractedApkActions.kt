@@ -16,7 +16,7 @@ import androidx.compose.ui.unit.dp
 import com.rommel.translator.AppForegroundState
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.*
-import com.rommel.translator.prefs.ExtractionOptions
+import com.rommel.translator.watch.WatchControl
 import com.rommel.translator.watch.WatchInstallOffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -41,7 +41,7 @@ internal fun OfferInstallation(status: ExtractState, resumeTick: Int, onInstall:
             ApkSession.busy.value || ManualCleanup.active.value) return@LaunchedEffect
         WatchInstallOffer.clear(context)
         ExtractStatus.update { it.copy(autoInstallPending = false) }
-        if (ready && ExtractionOptions.enabled(context, ExtractionOptions.INSTALL)) {
+        if (ready && WatchControl.allowInstall(context, status.watchToken)) {
             onInstall(Uri.parse(apk.uri))
         }
     }

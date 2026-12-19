@@ -72,7 +72,7 @@ internal fun CleanupSettings() {
         AlertDialog(
             onDismissRequest = { confirmDeleteSources = false },
             title = { Text("解压后立即删除原包？") },
-            text = { Text("下次解压成功后立即删除原包和同组分卷，包括作为压缩包使用的图片、视频或文档。监听和外部分享触发的解压也会生效，无需安装 APK。删除无法撤销。") },
+            text = { Text("完整解压成功后立即删除原包和分卷，包括作为压缩包使用的图片、视频或文档。外部分享和允许清理的监听目录也适用。勾选提取会保留原包。删除无法撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     SourceCleanup.setEnabled(context, true)
@@ -87,8 +87,8 @@ internal fun CleanupSettings() {
         AlertDialog(
             onDismissRequest = { confirmCleanup = false },
             title = { Text("开启安装后自动清理？") },
-            text = { Text(if (deleteSources) "安装成功后还会删除本次解出的 APK、说明等文件。监听目录也会生效，删除无法撤销。"
-                else "安装成功后删除本次解出的文件、原包和全部分卷，包括用作压缩包的图片、视频或文档。监听目录也会生效，删除无法撤销。") },
+            text = { Text(if (deleteSources) "安装成功后还会删除本次解出的 APK、说明等文件。只对完整解压和允许清理的监听目录生效。删除无法撤销。"
+                else "安装成功后删除本次完整解出的文件、原包和全部分卷，包括用作压缩包的图片、视频或文档。勾选提取不自动清理。监听目录需单独允许清理。删除无法撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     InstallCleanup.setEnabled(context, true)

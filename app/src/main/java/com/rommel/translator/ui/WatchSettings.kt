@@ -13,7 +13,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Notifications
@@ -25,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
@@ -38,6 +43,8 @@ import com.rommel.translator.watch.WatchConfig
 import com.rommel.translator.watch.WatchControl
 import com.rommel.translator.watch.WatchFolder
 import com.rommel.translator.watch.WatchPlanner
+import com.rommel.translator.watch.WatchReminder
+import com.rommel.translator.watch.WatchRules
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -76,6 +83,9 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
         notifications = it
     }
     val defaultFolder = FolderPrefs.defaultFolder(context)
+    val reminder by WatchReminder.latest.collectAsState()
+    var install by remember { mutableStateOf(ExtractionOptions.enabled(context, ExtractionOptions.INSTALL)) }
+    var editing by remember(config) { mutableStateOf<WatchFolder?>(null) }
     val deleteSource = SourceCleanup.enabled(context)
     val cleanInstalled = InstallCleanup.enabled(context)
     val cleanupSummary = when {
@@ -92,9 +102,8 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
-    fun enableOrAdd(next: WatchConfig) {
-        // 新授权的文件夹也会沿用全局清理选项，先让用户看清删除范围。
-        if (next.enabled && (deleteSource || cleanInstalled)) confirm = next else save(next)
+    fun applyRules(next: WatchConfig) {
+        if (next.needsCleanupConsent(config)) confirm = next else save(next)
     }
 
     var enableAfterPick by rememberSaveable { mutableStateOf(false) }
@@ -111,7 +120,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
                 Toast.makeText(context, "文件夹已在列表中，已更新授权", Toast.LENGTH_SHORT).show()
                 if (config.enabled) WatchControl.checkNow(context)
             } else {
-                enableOrAdd(config.copy(enabled = config.enabled || enable, folders = config.folders + folder))
+                applyRules(config.copy(enabled = config.enabled || enable, folders = config.folders + folder))
             }
         }
     }
@@ -125,15 +134,19 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
     }
 
     WatchSection {
-        OptionSwitch("监听新下载", "后台监听会显示常驻通知。仅处理新增或更新的压缩包，文件稳定 30 秒后再解压。", config.enabled) {
+        OptionSwitch("监听新下载", "后台监听会显示常驻通知。仅处理新增或更新的压缩包，文件稳定 30 秒后按目录规则处理。", config.enabled) {
             if (it && config.folders.isEmpty()) pick(enable = true)
-            else enableOrAdd(config.copy(enabled = it))
+            else applyRules(config.copy(enabled = it))
         }
         if (config.enabled) {
             HorizontalDivider()
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(status.ifBlank { "正在启动监听" }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                 TextButton(onClick = { WatchControl.checkNow(context) }) { Text("立即检查") }
+            }
+            if (reminder.isNotBlank()) {
+                Text("最近提醒 · $reminder", style = MaterialTheme.typography.bodySmall,
+                    maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
             if (!notifications) {
                 TextButton(onClick = {
@@ -152,15 +165,29 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
             Text("监听文件夹", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             TextButton(enabled = !adding, onClick = { pick(enable = false) }) { Text("添加文件夹") }
         }
-        Text("请选择实际下载目录，例如 QuarkDownloads。同组分卷请放在同一个文件夹。",
+        Text("同组分卷放在同一目录。点「规则」单独设置处理方式，默认保留原包。",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         for (folder in config.folders) {
+            HorizontalDivider(Modifier.padding(top = 8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(folder.name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodyMedium)
+                Column(Modifier.weight(1f).clickable { editing = folder }.padding(vertical = 8.dp)) {
+                    Text(folder.name, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    val summary = buildList {
+                        add(if (config.recursive(folder)) "含子目录" else "仅本层")
+                        if (folder.rules.notifyOnly) add("仅提醒") else {
+                            add(if (config.defaultOutput(folder)) "解压到默认目录" else "原地解压")
+                            if (folder.rules.install ?: install) add("安装确认")
+                            add(if (folder.rules.allowCleanup) "跟随全局清理" else "保留原包")
+                        }
+                    }
+                    Text(summary.joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                TextButton(onClick = { editing = folder }) { Text("规则") }
                 TextButton(onClick = {
                     val remaining = config.folders - folder
-                    save(config.copy(folders = remaining, enabled = config.enabled && remaining.isNotEmpty()))
+                    applyRules(config.copy(folders = remaining, enabled = config.enabled && remaining.isNotEmpty()))
                 }) { Text("移除") }
             }
         }
@@ -171,17 +198,20 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
                 Text(if (first) "直接监听首页当前文件夹" else "添加首页当前文件夹")
             }
         }
-        OptionSwitch(
-            "包含子文件夹",
-            "最多向下检查 ${WatchPlanner.MAX_DEPTH} 层，跳过隐藏目录和解压结果。首次开启会跳过已有文件，自动清理也会应用到子文件夹。",
-            config.includeSubfolders
-        ) { enabled ->
-            val next = config.copy(includeSubfolders = enabled)
-            if (enabled) enableOrAdd(next) else save(next)
-        }
     }
 
     WatchSection {
+        Text("默认规则", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 6.dp))
+        OptionSwitch(
+            "包含子文件夹",
+            "最多向下检查 ${WatchPlanner.MAX_DEPTH} 层，跳过隐藏目录和解压结果。首次开启会跳过已有文件。",
+            config.includeSubfolders
+        ) { enabled ->
+            val next = config.copy(includeSubfolders = enabled)
+            applyRules(next)
+        }
+        HorizontalDivider()
         OptionSwitch("解压到默认文件夹",
             if (config.useDefault && defaultFolder != null)
                 FolderPrefs.defaultFolderName(context).ifBlank { "默认文件夹" }
@@ -193,7 +223,6 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
             } else save(config.copy(useDefault = enabled))
         }
         HorizontalDivider()
-        var install by remember { mutableStateOf(ExtractionOptions.enabled(context, ExtractionOptions.INSTALL)) }
         OptionSwitch("解压后打开安装确认", "与设置首页共用。只解出一个 APK 时生效，后台完成后点通知继续。", install) {
             ExtractionOptions.set(context, ExtractionOptions.INSTALL, it)
             install = it
@@ -203,22 +232,93 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("自动清理", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Text(cleanupSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("仅在允许清理的目录生效。$cleanupSummary", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+    editing?.let { folder ->
+        WatchRuleDialog(folder, config, install, defaultFolder != null, onCancel = { editing = null }) { rules ->
+            editing = null
+            applyRules(config.copy(folders = config.folders.map { if (it == folder) it.copy(rules = rules) else it }))
         }
     }
     confirm?.let { next ->
         AlertDialog(
             onDismissRequest = { confirm = null },
-            title = { Text("监听文件夹也会自动清理") },
+            title = { Text("允许按全局设置清理？") },
             text = {
-                val scopeName = if (next.includeSubfolders) "监听目录及其子文件夹" else "监听目录"
-                Text("${scopeName}将按「空间与清理」的设置，$cleanupSummary。原包包括识别为压缩包的图片、视频和文档，删除后无法撤销。")
+                val names = next.folders.filter { it.rules.allowCleanup && !it.rules.notifyOnly }
+                    .joinToString("、") { it.name + if (next.recursive(it)) "（含子目录）" else "" }
+                val removed = if (next.folders.size < config.folders.size)
+                    "移除单独监听的子目录后，仍在父目录监听范围内的新下载会沿用父目录规则。\n\n" else ""
+                Text("$removed$names 将沿用「空间与清理」当前和以后的设置。当前$cleanupSummary。可能删除原包、分卷、伪装成图片或视频的压缩包及解出的文件，无法撤销。",
+                    modifier = Modifier.verticalScroll(rememberScrollState()))
             },
-            confirmButton = { TextButton(onClick = { confirm = null; save(next) }) { Text("继续监听") } },
+            confirmButton = { TextButton(onClick = { confirm = null; save(next) }) { Text("允许清理") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } }
         )
+    }
+}
+
+@Composable
+private fun WatchRuleDialog(
+    folder: WatchFolder, config: WatchConfig, install: Boolean, hasDefault: Boolean,
+    onCancel: () -> Unit, onSave: (WatchRules) -> Unit
+) {
+    var rules by remember(folder) { mutableStateOf(folder.rules) }
+    val missingDefault = !rules.notifyOnly && (rules.useDefault ?: config.useDefault) && !hasDefault
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text(folder.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                OptionSwitch("仅提醒", "发现压缩包时点通知打开目录，不解压、不安装、不清理。", rules.notifyOnly) {
+                    rules = rules.copy(notifyOnly = it, allowCleanup = false)
+                }
+                RuleChoice("扫描范围", "仅本层", "含子目录", config.includeSubfolders, rules.includeSubfolders) {
+                    rules = rules.copy(includeSubfolders = it)
+                }
+                if (!rules.notifyOnly) {
+                    RuleChoice("解压位置", "原目录", "默认目录", config.useDefault, rules.useDefault) {
+                        rules = rules.copy(useDefault = it)
+                    }
+                    if (missingDefault) Text("请先设置默认文件夹或选择原目录。", color = MaterialTheme.colorScheme.error)
+                    RuleChoice("唯一 APK 安装确认", "关闭", "开启", install, rules.install) {
+                        rules = rules.copy(install = it)
+                    }
+                    OptionSwitch("按全局设置清理", "关闭后保留原包和解出的文件，包括安装成功后。", rules.allowCleanup) {
+                        rules = rules.copy(allowCleanup = it)
+                    }
+                }
+                Text("切换仅提醒或首次允许清理时，已有文件只登记，不会自动处理。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+        confirmButton = { TextButton(enabled = !missingDefault, onClick = { onSave(rules) }) { Text("保存") } },
+        dismissButton = { TextButton(onClick = onCancel) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun RuleChoice(
+    title: String, off: String, on: String, fallback: Boolean, value: Boolean?, change: (Boolean?) -> Unit
+) {
+    Text("$title · 跟随时为${if (fallback) on else off}", style = MaterialTheme.typography.labelLarge)
+    Row(Modifier.fillMaxWidth().selectableGroup().padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (option in listOf(null, false, true)) {
+            val selected = option == value
+            Surface(Modifier.weight(1f), shape = RoundedCornerShape(12.dp),
+                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant) {
+                Box(Modifier.selectable(selected, role = Role.RadioButton) { change(option) }.heightIn(min = 48.dp),
+                    contentAlignment = Alignment.Center) {
+                    Text(when (option) { null -> "跟随"; true -> on; false -> off },
+                        style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center)
+                }
+            }
+        }
     }
 }
 
