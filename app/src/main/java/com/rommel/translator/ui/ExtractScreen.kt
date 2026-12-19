@@ -6,8 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.provider.DocumentsContract
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -93,6 +91,11 @@ import com.rommel.translator.prefs.RecentExtractStore
 import com.rommel.translator.service.ExtractService
 import com.rommel.translator.update.UpdateInfo
 import com.rommel.translator.update.UpdateManager
+import com.rommel.translator.update.VerifiedUpdate
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -157,15 +160,15 @@ fun ExtractScreen() {
     var recentList by remember { mutableStateOf(RecentExtractStore.list(context)) }
     var vaultEntries by remember { mutableStateOf(PasswordVault.entries(context)) }
 
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var updateChecking by remember { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var updateError by remember { mutableStateOf<String?>(null) }
     var updateMessage by remember { mutableStateOf<String?>(null) }
-    var downloading by remember { mutableStateOf(false) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
+    val downloading = downloadJob != null
     var downloadPercent by remember { mutableStateOf(0) }
     var downloadBytes by remember { mutableStateOf(0L) }
-    var downloadedApk by remember { mutableStateOf<File?>(null) }
+    var downloadedApk by remember { mutableStateOf<VerifiedUpdate?>(null) }
 
     val installApk = rememberApkInstaller {
         browserTarget = null
@@ -183,40 +186,51 @@ fun ExtractScreen() {
         }
     }
 
-    fun startDownload(info: UpdateInfo) {
-        if (downloading) return
-        if (!UpdateManager.isNetworkAvailable(context)) {
+    fun startDownload(info: UpdateInfo, existing: VerifiedUpdate? = null) {
+        if (downloadJob != null) return
+        if (existing == null && !UpdateManager.isNetworkAvailable(context)) {
             updateError = "当前没有网络连接"
             return
         }
-        downloading = true
-        downloadPercent = 0
-        downloadBytes = 0
+        downloadedApk = null
+        downloadPercent = if (existing == null) -1 else -2
+        downloadBytes = 0L
         updateError = null
-        updateMessage = "正在下载 v${info.versionName}…"
-        scope.launch {
-            val res = runCatching {
-                UpdateManager.downloadApk(context, info) { pct, bytes ->
-                    mainHandler.post {
-                        if (pct >= 0) downloadPercent = pct
-                        downloadBytes = bytes
+        updateMessage = if (existing == null) "正在下载 v${info.versionName}…" else "正在核对已下载的更新包…"
+        val task = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val cached = if (existing == null) {
+                    UpdateManager.downloadApk(context, info) { pct, bytes ->
+                        withContext(Dispatchers.Main.immediate) {
+                            downloadPercent = pct
+                            downloadBytes = bytes
+                        }
                     }
+                } else {
+                    UpdateManager.recheck(context, info, existing)
+                    existing
                 }
-            }
-            downloading = false
-            res.onSuccess { file ->
-                downloadedApk = file
-                updateMessage = "v${info.versionName} 下载完成，请在系统安装器中确认"
-                installUpdate(file)
-            }.onFailure { e ->
+                ensureActive()
+                downloadedApk = cached
+                updateMessage = "v${info.versionName} 已核对，请在系统安装器中确认"
+                installUpdate(cached.file)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ensureActive()
                 updateMessage = null
-                updateError = "更新下载失败：${e.message ?: e.javaClass.simpleName}"
+                val reason = e.message ?: e.javaClass.simpleName
+                updateError = if (existing == null) "更新下载失败：$reason" else "缓存核对失败，请重新下载。$reason"
+            } finally {
+                if (downloadJob == coroutineContext[Job]) downloadJob = null
             }
         }
+        downloadJob = task
+        task.start()
     }
 
     fun checkUpdate(manual: Boolean) {
-        if (updateChecking || downloading) return
+        if (updateChecking || downloadJob != null) return
         if (!UpdateManager.isNetworkAvailable(context)) {
             if (manual) updateError = "当前没有网络连接"
             return
@@ -225,19 +239,22 @@ fun ExtractScreen() {
         updateError = null
         updateMessage = null
         scope.launch {
-            val res = runCatching { UpdateManager.checkForUpdate(context) }
-            updateChecking = false
-            res.onSuccess { info ->
+            try {
+                val info = UpdateManager.checkForUpdate(context)
+                updateInfo = info
+                val saved = downloadedApk?.takeIf { it.versionCode == info?.versionCode && it.file.isFile }
+                downloadedApk = null
                 if (info == null) {
                     if (manual) updateMessage = "当前已是最新版本"
                 } else {
-                    updateInfo = info
-                    updateError = null
-                    // 发现新版本后自动下载并调起安装
-                    startDownload(info)
+                    startDownload(info, saved)
                 }
-            }.onFailure { e ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 if (manual) updateError = "检查更新失败：${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                updateChecking = false
             }
         }
     }
@@ -873,25 +890,26 @@ fun ExtractScreen() {
                                                     trackColor = MaterialTheme.colorScheme.surfaceVariant
                                                 )
                                                 Text(
-                                                    "下载中，已获取 ${formatSize(downloadBytes)}",
+                                                    if (downloadPercent == -2) "正在核对安装包…"
+                                                    else "下载中，已获取 ${formatSize(downloadBytes)}",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                                 )
                                             }
+                                            TextButton(onClick = {
+                                                downloadJob?.cancel()
+                                                downloadJob = null
+                                                updateMessage = if (downloadPercent == -2) "已取消核对" else "已取消下载"
+                                            }) { Text(if (downloadPercent == -2) "取消核对" else "取消下载") }
                                         } else {
+                                            val cached = downloadedApk?.takeIf { it.versionCode == info.versionCode && it.file.isFile }
                                             Button(
-                                                onClick = {
-                                                    val file = downloadedApk
-                                                    if (file != null && file.exists()) {
-                                                        installUpdate(file)
-                                                    } else {
-                                                        startDownload(info)
-                                                    }
-                                                },
+                                                enabled = !updateChecking,
+                                                onClick = { startDownload(info, cached) },
                                                 shape = RoundedCornerShape(12.dp),
                                                 modifier = Modifier.fillMaxWidth().height(42.dp)
                                             ) {
-                                                Text(if (downloadedApk?.exists() == true) "重新安装更新" else "下载并安装更新")
+                                                Text(if (cached != null) "重新安装更新" else "下载并安装更新")
                                             }
                                         }
                                     }

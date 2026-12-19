@@ -19,7 +19,8 @@ data class UpdateInfo(
     val versionName: String,
     val apkUrl: String,
     val mirrors: List<String>,
-    val notes: String
+    val notes: String,
+    val apkSha256: String? = null
 )
 
 /**
@@ -129,12 +130,21 @@ object UpdateManager {
                 if (m.isNotBlank()) mirrors.add(m)
             }
         }
-        return UpdateInfo(code, name, apkUrl, mirrors, json.optString("notes", ""))
+        val digest = if (json.has("apkSha256")) {
+            val value = json.get("apkSha256")
+            check(value is String && value.matches(Regex("[0-9a-fA-F]{64}"))) { "更新清单的 SHA-256 格式错误" }
+            value
+        } else null
+        return UpdateInfo(code, name, apkUrl, mirrors, json.optString("notes", ""), digest)
     }
 
     private fun httpGetText(url: String): String {
         val conn = openConnection(url)
-        return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        return try {
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun openConnection(url: String, timeoutMs: Int = 10000): HttpURLConnection {
@@ -146,7 +156,12 @@ object UpdateManager {
             conn.instanceFollowRedirects = true
             conn.setRequestProperty("User-Agent", USER_AGENT)
             conn.setRequestProperty("Accept", "*/*")
-            val code = conn.responseCode
+            val code = try {
+                conn.responseCode
+            } catch (e: Exception) {
+                conn.disconnect()
+                throw e
+            }
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 val loc = conn.getHeaderField("Location")
                 conn.disconnect()
@@ -168,11 +183,11 @@ object UpdateManager {
      * onProgress(percent, bytes)：服务器不返回文件大小时 percent 为 -1，可显示已下载字节数。
      * 下载完成后校验包名与版本号，防止下到旧附件/错误页面。
      */
-    suspend fun downloadApk(
+    internal suspend fun downloadApk(
         context: Context,
         info: UpdateInfo,
-        onProgress: (percent: Int, bytes: Long) -> Unit
-    ): File = withContext(Dispatchers.IO) {
+        onProgress: suspend (percent: Int, bytes: Long) -> Unit
+    ): VerifiedUpdate = withContext(Dispatchers.IO) {
         val candidates = LinkedHashSet<String>()
         candidates.add(info.apkUrl)
         candidates.addAll(info.mirrors)
@@ -180,60 +195,19 @@ object UpdateManager {
             for (prefix in GH_PROXY_PREFIXES) candidates.add(prefix + info.apkUrl)
         }
 
-        val dir = File(context.cacheDir, "update").apply { mkdirs() }
-        val outFile = File(dir, "update.apk")
-        val partFile = File(dir, "update.apk.part")
-        var lastError: Throwable? = null
-        for (url in candidates) {
-            partFile.delete()
+        downloadUpdate(File(context.cacheDir, "update"), info, candidates.toList(), open = { url ->
+            val connection = openConnection(url, timeoutMs = 9000)
             try {
-                val conn = openConnection(url, timeoutMs = 9000)
-                val total = conn.contentLengthLong
-                conn.inputStream.use { ins ->
-                    partFile.outputStream().buffered(128 * 1024).use { out ->
-                        val buf = ByteArray(64 * 1024)
-                        var done = 0L
-                        var lastPct = -1
-                        var lastReportBytes = 0L
-                        while (true) {
-                            val n = ins.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            done += n
-                            val pct = if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else -1
-                            if (pct != lastPct || done - lastReportBytes >= 512 * 1024) {
-                                lastPct = pct
-                                lastReportBytes = done
-                                onProgress(pct, done)
-                            }
-                        }
-                    }
-                }
-                if (partFile.length() <= 0) throw IllegalStateException("下载内容为空")
-                if (total > 0 && partFile.length() != total) {
-                    throw IllegalStateException("下载不完整（${partFile.length()}/$total 字节）")
-                }
-                // 校验 APK/ZIP 文件头（PK）
-                val head = ByteArray(4)
-                partFile.inputStream().use { it.read(head) }
-                if (!(head[0] == 0x50.toByte() && head[1] == 0x4B.toByte())) {
-                    throw IllegalStateException("下载的文件不是有效的 APK")
-                }
-                if (outFile.exists()) outFile.delete()
-                if (!partFile.renameTo(outFile)) {
-                    partFile.copyTo(outFile, overwrite = true)
-                    partFile.delete()
-                }
-                verifyApk(context, outFile, info)
-                onProgress(100, outFile.length())
-                return@withContext outFile
+                UpdateResponse(connection.contentLengthLong, connection.inputStream) { connection.disconnect() }
             } catch (e: Exception) {
-                lastError = e
+                connection.disconnect()
+                throw e
             }
-        }
-        partFile.delete()
-        throw lastError ?: IllegalStateException("没有可用的下载地址")
+        }, verify = { verifyApk(context, it, info) }, progress = onProgress)
     }
+
+    internal suspend fun recheck(context: Context, info: UpdateInfo, cached: VerifiedUpdate): File =
+        withContext(Dispatchers.IO) { cached.checkFile(info) { verifyApk(context, it, info) } }
 
     private fun verifyApk(context: Context, file: File, info: UpdateInfo) {
         val apkInfo = context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
@@ -247,8 +221,8 @@ object UpdateManager {
             @Suppress("DEPRECATION")
             apkInfo.versionCode.toLong()
         }
-        if (code < info.versionCode) {
-            throw IllegalStateException("下载的 APK 版本过低（可能是旧附件，或 Release 未上传新包）")
+        if (code != info.versionCode || code <= currentVersionCode(context)) {
+            throw IllegalStateException("安装包版本与更新清单不符，或已安装该版本")
         }
     }
 }

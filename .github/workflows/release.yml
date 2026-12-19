@@ -45,7 +45,7 @@ jobs:
         if: steps.check.outputs.exists == 'false'
         shell: pwsh
         run: |
-          ./scripts/prepare-release.ps1 -VerifyOnly
+          ./scripts/prepare-release.ps1 -VerifyOnly -RequireApkSha256
           ./scripts/test-release.ps1
 
       - name: Run unit tests

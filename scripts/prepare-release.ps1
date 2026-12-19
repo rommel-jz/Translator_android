@@ -1,6 +1,7 @@
 ﻿param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
-    [switch]$VerifyOnly
+    [switch]$VerifyOnly,
+    [switch]$RequireApkSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,6 +31,20 @@ if ($VerifyOnly) {
 }
 if (-not (Test-Path -LiteralPath $apkPath -PathType Leaf)) {
     throw "找不到 APK，请先编译并准备发布包。缺少 $apkPath"
+}
+
+# 旧清单允许缺少文件摘要。新发布由 CI 强制检查，字段存在时始终核对整个 APK。
+$apkHash = (Get-FileHash -LiteralPath $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($VerifyOnly) {
+    $digest = $json.PSObject.Properties['apkSha256']
+    if ($null -eq $digest) {
+        if ($RequireApkSha256) { throw 'update.json 缺少 apkSha256，请重新准备发布包' }
+    } elseif ($digest.Name -cne 'apkSha256' -or $digest.Value -isnot [string] -or
+        $digest.Value -cnotmatch '\A[0-9a-fA-F]{64}\z') {
+        throw 'update.json 的 apkSha256 应为 64 位十六进制字符串'
+    } elseif ($digest.Value -ine $apkHash) {
+        throw 'update.json 的 apkSha256 与发布 APK 不一致，请重新准备发布包'
+    }
 }
 
 # 本地和 CI 使用同一套 SDK 工具，读取实际 APK，无需私钥。
@@ -86,6 +101,7 @@ if ($VerifyOnly) { return }
 $json.versionCode = [int]$versionCode
 $json.versionName = $versionName
 $json.apkUrl = $apkUrl
+Add-Member -InputObject $json -NotePropertyName apkSha256 -NotePropertyValue $apkHash -Force
 $json.mirrors = @(
     "https://ghproxy.net/$apkUrl",
     "https://gh-proxy.com/$apkUrl"
@@ -94,6 +110,9 @@ $json.mirrors = @(
 $text = $json | ConvertTo-Json -Depth 5
 New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 Copy-Item -LiteralPath $apkPath -Destination $targetApk -Force
+if ((Get-FileHash -LiteralPath $targetApk -Algorithm SHA256).Hash -ine $apkHash) {
+    throw '复制后的 APK 与检查时不一致，未更新 update.json。请重新准备发布包'
+}
 [System.IO.File]::WriteAllText($updatePath, $text, (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "已复制 APK：release\$fileName"

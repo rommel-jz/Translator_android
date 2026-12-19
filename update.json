@@ -1,10 +1,11 @@
 {
-    "versionCode":  48,
-    "versionName":  "0.22.5",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.5/Translator_android-v0.22.5-debug.apk",
+    "versionCode":  49,
+    "versionName":  "0.22.6",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.6/Translator_android-v0.22.6-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.5/Translator_android-v0.22.5-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.5/Translator_android-v0.22.5-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.6/Translator_android-v0.22.6-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.6/Translator_android-v0.22.6-debug.apk"
                 ],
-    "notes":  "修复停止粘贴或子项失败时可能连同外部新增文件一起删除目标文件夹的问题。现在会保留已复制内容，重试时另建副本。复制前后核对源目录变化，回读副本检查长度和内容。曾用 v0.22.0 续解过普通 ZIP 的用户仍建议保留原包，用新版重新解压。"
+    "notes":  "更新下载可取消，切换镜像会重置进度。修复新版下载失败后可能重新安装旧包的问题，下载和重装前检查版本和文件内容。v0.22.5 已修复停止粘贴时误删整个目标文件夹的问题。",
+    "apkSha256":  "fcbfae30ea7894f518890d0b15cac00e0e33cdfa33f9c967b387b2acf79235f4"
 }
