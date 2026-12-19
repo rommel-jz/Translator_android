@@ -26,6 +26,7 @@ import com.rommel.translator.AppForegroundState
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.CleanupResult
 import com.rommel.translator.archive.InstallCleanup
+import com.rommel.translator.archive.ManualCleanup
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,10 +40,12 @@ internal fun RetryInstallCleanupButton() {
     val pending by remember(context) { InstallCleanup.pendingRetries(context) }
         .collectAsState(initial = emptyList())
     val extraction by ExtractStatus.state.collectAsState()
+    val installing by ApkSession.busy.collectAsState()
+    val manual by ManualCleanup.active.collectAsState()
     var targets by remember { mutableStateOf(emptyList<String>()) }
     var busy by remember { mutableStateOf(false) }
     if (pending.isNotEmpty() || busy) {
-        TextButton(enabled = !busy && !extraction.running, onClick = { targets = pending }) {
+        TextButton(enabled = !busy && !extraction.running && !installing && !manual, onClick = { targets = pending }) {
             Text(if (busy) "正在清理…" else "重试安装后清理（${pending.size} 批）")
         }
     }
@@ -52,7 +55,7 @@ internal fun RetryInstallCleanupButton() {
             title = { Text("重试清理 ${targets.size} 批文件？") },
             text = { Text("请先恢复原文件夹的读写权限。将按原清单重试删除安装后未清理的文件，可能包括原压缩包及分卷。已删除或已修改的文件会跳过。此操作无法撤销。") },
             confirmButton = {
-                TextButton(enabled = !extraction.running, onClick = {
+                TextButton(enabled = !extraction.running && !installing && !manual, onClick = {
                     val batches = targets
                     targets = emptyList()
                     busy = true
@@ -115,6 +118,7 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
         try {
             context.startActivity(request)
         } catch (_: Exception) {
+            ApkSession.endConfirmation()
             error = "无法打开系统安装确认界面，已保留文件。"
         }
     }
@@ -130,10 +134,25 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
         intent, PackageManager.MATCH_DEFAULT_ONLY or PackageManager.MATCH_SYSTEM_ONLY
     ).firstOrNull { it.activityInfo.exported }?.activityInfo
 
+    val directInstaller = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        ApkSession.busy.value = false
+    }
+
     fun install(uri: Uri, fromSettings: Boolean = false, direct: Boolean = false) {
+        // 从授权页恢复时进程可能已重建，需恢复此前的占用标记。
+        if (fromSettings) ApkSession.busy.value = true
+        else if (!ApkSession.busy.compareAndSet(false, true)) return
+        if (ManualCleanup.active.value) {
+            ApkSession.busy.value = false
+            error = "文件正在清理，请稍后再试。"
+            return
+        }
         try {
             if (!pm.canRequestPackageInstalls()) {
-                if (fromSettings) error = "未允许译盒安装未知应用，已取消本次安装。"
+                if (fromSettings) {
+                    ApkSession.busy.value = false
+                    error = "未允许译盒安装未知应用，已取消本次安装。"
+                }
                 else pending = uri
                 return
             }
@@ -152,8 +171,10 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
                             ApkSession.start(context.applicationContext, uri, registered, id) { progress = it }
                         }
                     } catch (e: CancellationException) {
+                        ApkSession.busy.value = false
                         throw e
                     } catch (e: Exception) {
+                        ApkSession.busy.value = false
                         fallback = uri
                         error = "无法准备安装：${e.message ?: e.javaClass.simpleName}。可以改用系统直接安装，本次会保留文件。"
                     } finally {
@@ -167,12 +188,14 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
             }
             val installer = systemInstaller(intent)
             if (installer == null) {
+                ApkSession.busy.value = false
                 error = "找不到系统安装器，请检查它是否已启用。"
                 return
             }
             intent.setClassName(installer.packageName, installer.name)
-            context.startActivity(intent)
+            directInstaller.launch(intent)
         } catch (e: Exception) {
+            ApkSession.busy.value = false
             error = "无法打开安装包，请检查文件和读取权限。\n${e.message ?: e.javaClass.simpleName}"
         }
     }
@@ -182,11 +205,11 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
         pending = null
         waitingForSettings = false
         // 设置页没有统一的 resultCode，返回后以实际授权状态为准。
-        if (uri != null) install(uri, fromSettings = true)
+        if (uri != null) install(uri, fromSettings = true) else ApkSession.busy.value = false
     }
     if (pending != null && !waitingForSettings) {
         AlertDialog(
-            onDismissRequest = { pending = null },
+            onDismissRequest = { pending = null; ApkSession.busy.value = false },
             title = { Text("允许安装未知应用") },
             text = { Text("请在系统设置中允许来自「译盒」的应用。返回后会打开系统安装器，请仅安装来源可信的 APK。") },
             confirmButton = {
@@ -199,12 +222,13 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
                     } catch (_: Exception) {
                         waitingForSettings = false
                         pending = null
+                        ApkSession.busy.value = false
                         error = "无法打开授权页。请在系统设置中查找「安装未知应用」，允许译盒后重试。"
                     }
                 }) { Text("去设置") }
             },
             dismissButton = {
-                TextButton(onClick = { pending = null }) { Text("取消") }
+                TextButton(onClick = { pending = null; ApkSession.busy.value = false }) { Text("取消") }
             }
         )
     }

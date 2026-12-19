@@ -27,12 +27,26 @@ object VolumeResolver {
     private val MEDIA_SUFFIXES = VIDEO_SUFFIXES + listOf(
         ".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".gif", ".heic", ".heif", ".avif", ".tif", ".tiff"
     )
-    private val OUTPUT_SUFFIXES = ARCHIVE_SUFFIXES + MEDIA_SUFFIXES
+    private val DOCUMENT_SUFFIXES = listOf(".txt", ".pdf", ".bin", ".dat")
+    private val OUTPUT_SUFFIXES = ARCHIVE_SUFFIXES + MEDIA_SUFFIXES + DOCUMENT_SUFFIXES
 
     /** 媒体后缀只用于选择要检查的文件，实际格式由内容确定。 */
     fun isMediaName(name: String): Boolean {
         val lower = name.lowercase()
         return MEDIA_SUFFIXES.any { lower.endsWith(it) }
+    }
+
+    /** 只为常见伪装后缀和无后缀文件探测内容，避免把 APK、办公文档等 ZIP 容器当成压缩包。 */
+    fun isProbeCandidate(name: String): Boolean {
+        if (name.isBlank() || name.startsWith('.')) return false
+        if ('.' !in name) return !name.equals("hosts", true) && !name.equals("lost+found", true)
+        return isMediaName(name) || DOCUMENT_SUFFIXES.any { name.endsWith(it, ignoreCase = true) }
+    }
+
+    internal fun isVolumePart(name: String): Boolean {
+        val logical = logicalName(name)
+        return PART_RAR.matches(logical) || OLD_RAR.matches(logical) ||
+            SPLIT_Z.matches(logical) || NUM_EXT.matches(logical)
     }
 
     private data class Key(val group: String, val display: String, val order: Int, val numberWidth: Int = 0)
@@ -191,6 +205,10 @@ object VolumeResolver {
             else -> ArchiveFormat.UNKNOWN
         }
     }
+
+    /** 单文件压缩流没有内部文件名。保留原有文档后缀，避免解出的数据丢失扩展名。 */
+    internal fun streamFileName(name: String): String =
+        if (DOCUMENT_SUFFIXES.any { name.endsWith(it, true) }) name else baseName(name)
 
     /** 去掉压缩包后缀，用于生成输出文件夹名 */
     fun baseName(name: String): String {

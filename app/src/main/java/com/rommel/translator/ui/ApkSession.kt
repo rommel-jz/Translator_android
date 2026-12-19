@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicInteger
 
 internal enum class InstallAction { IGNORE, CONFIRM, KEEP, CLEAN }
 
@@ -60,6 +61,15 @@ internal object ApkSession {
     const val SOURCE = "source"
     const val BATCH = "batch"
     val confirmation = MutableStateFlow<Intent?>(null)
+    val busy = MutableStateFlow(false)
+    private val activeSession = AtomicInteger(-1)
+
+    /** 重复回执不应结束另一次安装或直接安装的占用状态。 */
+    fun endSession(id: Int) {
+        if (id >= 0 && activeSession.compareAndSet(id, -1)) busy.value = false
+    }
+
+    fun endConfirmation() = endSession(activeSession.get())
     data class Notice(val message: String, val refresh: Boolean = false)
     val notice = MutableStateFlow<Notice?>(null)
 
@@ -71,6 +81,7 @@ internal object ApkSession {
             if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
         }
         val id = installer.createSession(params)
+        activeSession.set(id)
         var committed = false
         try {
             installer.openSession(id).use { session ->
@@ -91,7 +102,10 @@ internal object ApkSession {
                 committed = true
             }
         } finally {
-            if (!committed) runCatching { installer.abandonSession(id) }
+            if (!committed) {
+                runCatching { installer.abandonSession(id) }
+                endSession(id)
+            }
         }
     }
 
@@ -136,17 +150,22 @@ internal object ApkSession {
 
 class InstallStatusReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val id = intent.getIntExtra(ApkSession.SESSION, -1)
         val action = installAction(
-            intent.getIntExtra(ApkSession.SESSION, -1),
+            id,
             intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1),
             intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         )
+        if (action == InstallAction.KEEP || action == InstallAction.CLEAN) ApkSession.endSession(id)
         when (action) {
             InstallAction.IGNORE -> return
             InstallAction.CONFIRM -> {
                 val request = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
                 if (request != null) ApkSession.confirmation.value = request
-                else ApkSession.notice.value = ApkSession.Notice("系统未提供安装确认界面，文件已保留")
+                else {
+                    ApkSession.endSession(id)
+                    ApkSession.notice.value = ApkSession.Notice("系统未提供安装确认界面，文件已保留")
+                }
             }
             InstallAction.KEEP -> ApkSession.notice.value = ApkSession.Notice("安装取消或失败，没有清理解压结果")
             InstallAction.CLEAN -> ApkSession.confirmed(

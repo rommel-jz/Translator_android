@@ -75,11 +75,11 @@ object ArchivePreparer {
             val before = copied
             openers[index]().use { ins ->
                 // 可定位的单文件直接跳到压缩包，避免先缓存整个视频再复制一份。
-                val match = if (openers.size == 1 && ins is FileInputStream && VolumeResolver.isMediaName(archiveName)) {
+                val match = if (openers.size == 1 && ins is FileInputStream && VolumeResolver.isProbeCandidate(archiveName)) {
                     runCatching {
                         val channel = ins.channel
                         if (channel.position() != 0L || (sizes[0] > 0 && sizes[0] != channel.size())) null
-                        else MediaArchiveDetector.detect(channel)?.also { channel.position(it.start) }
+                        else MediaArchiveDetector.detect(channel, archiveName)?.also { channel.position(it.start) }
                     }.getOrNull()
                 } else null
                 if (match != null) totalBytes = match.endExclusive - match.start
@@ -263,7 +263,7 @@ object ArchivePreparer {
     }
 
     /** 校验 7z 起始头（版本号与 StartHeader CRC），避免在普通数据里误报 */
-    private fun validSevenZStart(readAt: (Long, Int) -> ByteArray, offset: Long): Boolean {
+    internal fun validSevenZStart(readAt: (Long, Int) -> ByteArray, offset: Long): Boolean {
         return try {
             val head = readAt(offset, 32)
             if (head.size < 32) return false
@@ -281,7 +281,7 @@ object ArchivePreparer {
     }
 
     /** 校验 XZ 流头（stream flags 与 CRC32），避免在普通数据里误报 */
-    private fun validXzStart(readAt: (Long, Int) -> ByteArray, offset: Long): Boolean {
+    internal fun validXzStart(readAt: (Long, Int) -> ByteArray, offset: Long): Boolean {
         return try {
             val head = readAt(offset, 12)
             if (head.size < 12) return false
@@ -299,7 +299,7 @@ object ArchivePreparer {
     }
 
     /** 校验 TAR 头（ustar 魔数 + 512 字节头校验和） */
-    private fun validTarHeaderAt(readAt: (Long, Int) -> ByteArray, tarStart: Long): Boolean {
+    internal fun validTarHeaderAt(readAt: (Long, Int) -> ByteArray, tarStart: Long): Boolean {
         if (tarStart < 0) return false
         return try {
             val hdr = readAt(tarStart, 512)

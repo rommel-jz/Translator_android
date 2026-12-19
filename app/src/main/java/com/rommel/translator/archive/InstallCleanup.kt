@@ -9,6 +9,7 @@ import com.rommel.translator.ExtractStatus
 import com.rommel.translator.prefs.RecentExtractStore
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
+import java.io.DataOutputStream
 import java.io.File
 import java.util.UUID
 
@@ -72,12 +73,19 @@ internal object InstallCleanup {
             if (entry == null || entry.modified <= 0 || runCatching { log.add(entry) }.isFailure) writer = null
         }
 
-        fun register(published: SafOutput.Published, sources: List<TrackedFile>, sourceCount: Int): Boolean {
+        fun register(
+            published: SafOutput.Published,
+            sources: List<TrackedFile>,
+            sourceCount: Int,
+            trackForInstall: Boolean = true
+        ): Boolean {
             val log = writer ?: return false
-            if (log.apkUris.isEmpty() || published.directories.firstOrNull() != published.uri) return false
+            if (published.directories.firstOrNull() != published.uri || trackForInstall && log.apkUris.isEmpty()) return false
             return runCatching {
                 log.finish(published.directories.map(Uri::toString), sources, sourceCount)
+                if (!trackForInstall) DataOutputStream(requireNotNull(stream)).writeUTF(published.title)
                 stream?.close()
+                if (!trackForInstall) return ManualCleanup.register(context, file)
                 synchronized(InstallCleanup) {
                     if (!enabled(context)) return false
                     val id = UUID.randomUUID().toString()
@@ -156,8 +164,7 @@ internal object InstallCleanup {
         if (result is CleanupResult.Done) {
             val root = Uri.parse(plan.directories.first())
             if (result.rootRemoved) RecentExtractStore.removeOutput(context, root)
-            val current = ExtractStatus.state.value
-            if (current.done && current.outputUri == root) ExtractStatus.reset()
+            ExtractStatus.update { it.afterOutputCleanup(root.toString()) }
         }
         return result
     }
@@ -168,7 +175,7 @@ internal object InstallCleanup {
     }.getOrDefault(false)
 
     /** 仅删除空目录。权限或存储服务临时异常时返回 null，保留手动重试机会。 */
-    private fun deleteEmptyDirectory(context: Context, uri: Uri): Boolean? = runCatching {
+    internal fun deleteEmptyDirectory(context: Context, uri: Uri, manual: Boolean = false): Boolean? = runCatching {
         val resolver = context.contentResolver
         val type = resolver.getType(uri) ?: return null
         if (type != Document.MIME_TYPE_DIR) return false
@@ -179,6 +186,9 @@ internal object InstallCleanup {
             !it.moveToFirst()
         } ?: return null
         if (!empty) return false
-        if (delete(context, uri)) true else null
+        val deleted = if (manual) {
+            ManualCleanup.active.value && !ExtractStatus.state.value.running && CleanupDocuments.delete(context, uri)
+        } else delete(context, uri)
+        if (deleted) true else null
     }.getOrNull()
 }

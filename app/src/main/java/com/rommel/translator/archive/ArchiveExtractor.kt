@@ -243,11 +243,17 @@ object ArchiveExtractor {
     internal fun findZipLayout(
         length: Long,
         readAt: (Long, Int) -> ByteArray
+    ): ZipLayout? = findZipLayout(length, ZIP_TAIL_SCAN_EXTENDED, readAt)
+
+    internal fun findZipLayout(
+        length: Long,
+        tailLimit: Int,
+        readAt: (Long, Int) -> ByteArray
     ): ZipLayout? {
-        if (length < 22) return null
+        if (length < 22 || tailLimit < 22) return null
         try {
             // 每次最多读取约 64 KiB，相邻窗口重叠 21 字节，覆盖跨窗口的 22 字节 EOCD。
-            val lowerBound = (length - ZIP_TAIL_SCAN_EXTENDED).coerceAtLeast(0L)
+            val lowerBound = (length - tailLimit).coerceAtLeast(0L)
             var end = length
             var eocd: EocdFields?
             while (true) {
@@ -667,7 +673,7 @@ object ArchiveExtractor {
             if (innerFormat == ArchiveFormat.TAR) {
                 return extractTar(inner, destDir) { p, name -> onProgress(50 + p / 2, name) }
             } else {
-                val name = VolumeResolver.baseName(displayName)
+                val name = VolumeResolver.streamFileName(displayName)
                 val outFile = safeResolve(destDir, name)
                     ?: throw IllegalStateException("非法文件名：$name")
                 outFile.parentFile?.mkdirs()

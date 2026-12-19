@@ -9,13 +9,17 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
-import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -73,6 +77,7 @@ import com.rommel.translator.IncomingFileBus
 import com.rommel.translator.UiCommand
 import com.rommel.translator.UiCommandBus
 import com.rommel.translator.archive.SafOutput
+import com.rommel.translator.archive.StorageCheck
 import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ArchivePreview
 import com.rommel.translator.archive.ArchivePreviewLoader
@@ -82,6 +87,7 @@ import com.rommel.translator.archive.InstallCleanup
 import com.rommel.translator.archive.SourceCleanup
 import com.rommel.translator.archive.SafFileRepository
 import com.rommel.translator.archive.VolumeResolver
+import com.rommel.translator.prefs.ExtractionOptions
 import com.rommel.translator.prefs.FolderPrefs
 import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
@@ -126,21 +132,20 @@ fun ExtractScreen() {
                 .getBoolean("overlay_enabled", false)
         )
     }
-    var folderName by remember { mutableStateOf("") }
-    var archives by remember { mutableStateOf<List<ArchiveFile>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
+    var folderName by remember(treeUriString) { mutableStateOf("") }
+    var archives by remember(treeUriString) { mutableStateOf<List<ArchiveFile>>(emptyList()) }
+    var loading by remember(treeUriString) { mutableStateOf(false) }
     var refreshKey by remember { mutableStateOf(0) }
-    var selected by remember { mutableStateOf<ArchiveFile?>(null) }
-    var password by remember { mutableStateOf("") }
+    var selected by remember(treeUriString) { mutableStateOf<ArchiveFile?>(null) }
+    var password by remember(treeUriString) { mutableStateOf("") }
     var useDefaultFolderForOutput by rememberSaveable { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
-    var browserTarget by remember { mutableStateOf<BrowserTarget?>(null) }
-    // 底部导航：0 首页（解压）、1 设置、2 文件
+    var browserTarget by rememberSaveable(stateSaver = browserTargetSaver) { mutableStateOf<BrowserTarget?>(null) }
+    var settingsPage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
     var selectedTab by rememberSaveable { mutableStateOf(0) }
     var autoExtractIncoming by remember {
         mutableStateOf(
-            context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE)
-                .getBoolean("auto_extract_incoming", false)
+            ExtractionOptions.enabled(context, ExtractionOptions.INCOMING)
         )
     }
     var savingIncoming by remember { mutableStateOf(false) }
@@ -162,15 +167,13 @@ fun ExtractScreen() {
     var downloadBytes by remember { mutableStateOf(0L) }
     var downloadedApk by remember { mutableStateOf<File?>(null) }
 
-    var cleanupEnabled by remember { mutableStateOf(InstallCleanup.enabled(context)) }
-    var confirmCleanup by rememberSaveable { mutableStateOf(false) }
-    var deleteSources by remember { mutableStateOf(SourceCleanup.enabled(context)) }
-    var confirmDeleteSources by rememberSaveable { mutableStateOf(false) }
     val installApk = rememberApkInstaller {
         browserTarget = null
         selectedTab = TAB_HOME
         refreshKey++
     }
+
+    OfferInstallation(status, resumeTick, installApk)
 
     fun installUpdate(file: File) {
         try {
@@ -276,22 +279,27 @@ fun ExtractScreen() {
         }
     }
 
-    fun startIncomingExtraction(archive: ArchiveFile, targetTree: String) {
-        if (archive.volumeIssue != null) return
+    fun startIncomingExtraction(groups: List<ArchiveFile>, targetTree: String, automatic: Boolean = false) {
+        val batch = IncomingFileBus.incoming.value ?: return
+        if (ExtractStatus.state.value.running || groups.isEmpty() || groups.any { it.volumeIssue != null }) return
         ensureNotifPermission()
-        ExtractStatus.reset()
-        ExtractService.start(
-            context,
+        val requests = groups.map { archive ->
             ExtractRequest(
                 archiveName = archive.name,
                 format = archive.format,
                 volumeUris = archive.volumes.map { it.uri }.ifEmpty { listOf(archive.uri) },
                 password = PasswordVault.passwordFor(context, archive.name),
                 outputTreeUri = Uri.parse(targetTree),
-                outputFolderName = VolumeResolver.baseName(archive.name) + "_extracted"
+                outputFolderName = VolumeResolver.baseName(archive.name) + "_extracted",
+                allowAutoInstall = !automatic
             )
-        )
-        IncomingFileBus.clear()
+        }
+        ExtractService.startBatch(context, requests)
+        if (ExtractStatus.state.value.running) {
+            val submitted = requests.flatMap { it.volumeUris }.toSet()
+            val remaining = batch.files.filter { it.uri !in submitted }
+            if (remaining.isEmpty()) IncomingFileBus.clear() else IncomingFileBus.post(remaining)
+        }
     }
 
     fun saveIncomingFiles(batch: IncomingBatch, targetTree: String) {
@@ -320,17 +328,33 @@ fun ExtractScreen() {
     // 开启“收到后自动解压”时：收到单个压缩包（或同一组分卷）直接解压到默认文件夹
     LaunchedEffect(incomingFile) {
         val batch = incomingFile ?: return@LaunchedEffect
-        val auto = context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE)
-            .getBoolean("auto_extract_incoming", false)
-        if (!auto || status.running) return@LaunchedEffect
+        browserTarget = null
+        selectedTab = TAB_HOME
+        if (!autoExtractIncoming || status.running || PendingExtractStore.currentId(context) != null) return@LaunchedEffect
         val targetTree = FolderPrefs.defaultFolder(context) ?: treeUriString ?: return@LaunchedEffect
-        val groups = archiveGroupsOf(batch)
-        if (groups.size != 1) return@LaunchedEffect
-        startIncomingExtraction(groups.first(), targetTree)
+        val group = archiveGroupsOf(batch).singleOrNull() ?: return@LaunchedEffect
+        if (group.volumeIssue != null) return@LaunchedEffect
+        val part = group.volumes.singleOrNull()
+        if (part != null && !VolumeResolver.isArchiveName(part.name)) {
+            if (!VolumeResolver.isProbeCandidate(part.name)) return@LaunchedEffect
+            withContext(Dispatchers.IO) {
+                SafFileRepository.detectMediaArchive(context, part.uri, part.name)
+            } ?: return@LaunchedEffect
+        }
+        if (IncomingFileBus.incoming.value == batch && autoExtractIncoming) {
+            startIncomingExtraction(listOf(group), targetTree, automatic = true)
+        }
     }
 
-    LaunchedEffect(status.done) {
-        if (status.done) refreshKey++
+    LaunchedEffect(status.done, status.batchSummary) {
+        if (status.done || status.batchSummary.isNotEmpty()) refreshKey++
+    }
+
+    LaunchedEffect(treeUriString, resumeTick) {
+        val uri = treeUriString?.let(Uri::parse) ?: return@LaunchedEffect
+        folderName = withContext(Dispatchers.IO) {
+            runCatching { SafFileRepository.folderDisplayName(context, uri) }.getOrDefault("")
+        }
     }
 
     LaunchedEffect(treeUriString, refreshKey, resumeTick, selectedTab, browserTarget) {
@@ -341,11 +365,7 @@ fun ExtractScreen() {
         val list = withContext(Dispatchers.IO) {
             runCatching { SafFileRepository.listArchiveFiles(context, uri) }.getOrDefault(emptyList())
         }
-        val name = withContext(Dispatchers.IO) {
-            runCatching { SafFileRepository.folderDisplayName(context, uri) }.getOrDefault("")
-        }
         archives = list
-        folderName = name
         // 目录刷新后同步已补齐的分卷，首卷后来加入时也保留选择。
         selected = selected?.let { previous ->
             list.firstOrNull { it.name == previous.name && it.volumes.any { part -> part.uri == previous.uri } }
@@ -373,11 +393,8 @@ fun ExtractScreen() {
                 defaultFolderUri = last
             }
         }
-        val pending = PendingExtractStore.load(context)
-        if (pending != null && !ExtractStatus.state.value.running) {
-            ExtractStatus.reset()
-            ExtractService.start(context, pending)
-            message = "检测到上次未完成的任务，已自动继续解压"
+        if (ExtractService.resumePending(context)) {
+            message = "已继续上次未完成的解压队列"
         }
         if (UpdateManager.isNetworkAvailable(context)) {
             checkUpdate(manual = false)
@@ -456,6 +473,7 @@ fun ExtractScreen() {
                 current = TAB_FILES,
                 onSelect = { idx ->
                     browserTarget = null
+                    settingsPage = null
                     selectedTab = idx
                     if (idx == TAB_HOME) refreshKey++
                 }
@@ -486,7 +504,7 @@ fun ExtractScreen() {
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Button(
-                        onClick = { selectedTab = TAB_SETTINGS },
+                        onClick = { settingsPage = SettingsPage.FOLDERS; selectedTab = TAB_SETTINGS },
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text("去设置")
@@ -496,6 +514,7 @@ fun ExtractScreen() {
             BottomNav(
                 current = TAB_FILES,
                 onSelect = { idx ->
+                    settingsPage = null
                     selectedTab = idx
                     if (idx == TAB_HOME) refreshKey++
                 }
@@ -503,6 +522,10 @@ fun ExtractScreen() {
         }
         return
     }
+
+    val detail = settingsPage.takeIf { selectedTab == TAB_SETTINGS }
+    BackHandler(enabled = detail != null) { settingsPage = null }
+    val pageScroll = key(selectedTab, detail) { rememberScrollState() }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         // 渐变头部
@@ -516,20 +539,22 @@ fun ExtractScreen() {
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (detail != null) {
+                    TextButton(onClick = { settingsPage = null }) {
+                        Text("← 返回", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                }
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (selectedTab == TAB_SETTINGS) "设置" else "译盒",
+                        detail?.title ?: if (selectedTab == TAB_SETTINGS) "设置" else "译盒",
                         color = Color.White,
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold
                     )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        if (selectedTab == TAB_SETTINGS) "文件夹 · 打开方式 · 后台 · 更新"
-                        else "解压 · 翻译工具箱",
-                        color = Color.White.copy(alpha = 0.86f),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                    if (selectedTab == TAB_HOME) {
+                        Text("解压 · 翻译工具箱", color = Color.White.copy(alpha = 0.86f),
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
                 }
                 if (selectedTab == TAB_HOME && treeUriString != null) {
                     TextButton(onClick = { refreshKey++ }) {
@@ -539,1056 +564,353 @@ fun ExtractScreen() {
             }
         }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (selectedTab == TAB_SETTINGS) {
-                    message?.let {
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.padding(horizontal = 4.dp)
-                        )
-                    }
-                // 选择文件夹
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            "压缩包文件夹",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            if (folderName.isNotEmpty()) {
-                                "当前：$folderName" +
-                                    if (treeUriString != null && treeUriString == defaultFolderUri) "（默认文件夹）" else ""
-                            } else {
-                                "选择存放压缩包的文件夹"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Button(
-                            onClick = { treeLauncher.launch(null) },
-                            enabled = !status.running,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth().height(48.dp)
-                        ) {
+        if (selectedTab == TAB_SETTINGS) {
+            Column(
+                modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(pageScroll).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                when (settingsPage) {
+                    null -> SettingsHome(
+                        folder = FolderPrefs.defaultFolderName(context),
+                        passwords = vaultEntries.size,
+                        overlay = overlayEnabled,
+                        automaticCleanup = InstallCleanup.enabled(context) || SourceCleanup.enabled(context),
+                        incoming = autoExtractIncoming,
+                        version = if (updateInfo != null) "有新版本" else "v${UpdateManager.currentVersionName(context)}",
+                        onOpen = { message = null; settingsPage = it }
+                    )
+                    SettingsPage.FOLDERS -> {
+                        message?.let {
                             Text(
-                                if (treeUriString == null) "选择文件夹" else "更换文件夹",
-                                fontWeight = FontWeight.SemiBold
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(horizontal = 4.dp)
                             )
                         }
-                        if (treeUriString != null) {
-                            OutlinedButton(
-                                onClick = {
-                                    val s = treeUriString ?: return@OutlinedButton
-                                    val uri = Uri.parse(s)
-                                    browserTarget = BrowserTarget(
-                                        treeUri = uri,
-                                        docId = DocumentsContract.getTreeDocumentId(uri),
-                                        title = folderName.ifBlank { "当前文件夹" }
-                                    )
-                                },
-                                enabled = !status.running,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth().height(46.dp)
-                            ) {
-                                Text("浏览当前文件夹的内容")
-                            }
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth()
+                        // 选择文件夹
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(20.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
                         ) {
-                            OutlinedButton(
-                                onClick = {
-                                    val s = treeUriString ?: return@OutlinedButton
-                                    if (FolderPrefs.isBookmarked(context, s)) {
-                                        FolderPrefs.removeBookmark(context, s)
-                                        message = "已取消收藏"
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    "压缩包文件夹",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    if (folderName.isNotEmpty()) {
+                                        "当前：$folderName" +
+                                            if (treeUriString != null && treeUriString == defaultFolderUri) "（默认文件夹）" else ""
                                     } else {
-                                        FolderPrefs.addBookmark(
-                                            context, s,
-                                            folderName.ifBlank { "收藏文件夹" }
-                                        )
-                                        message = "已收藏当前文件夹"
-                                    }
-                                    bookmarks = FolderPrefs.bookmarks(context)
-                                },
-                                enabled = treeUriString != null && !status.running,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.weight(1f).height(44.dp)
-                            ) {
-                                Text(
-                                    if (treeUriString?.let { FolderPrefs.isBookmarked(context, it) } == true)
-                                        "取消收藏" else "收藏文件夹"
+                                        "选择存放压缩包的文件夹"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    val s = treeUriString ?: return@OutlinedButton
-                                    FolderPrefs.setDefaultFolder(
-                                        context, s,
-                                        folderName.ifBlank { "我的文件夹" }
+                                Button(
+                                    onClick = { treeLauncher.launch(null) },
+                                    enabled = !status.running,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                                ) {
+                                    Text(
+                                        if (treeUriString == null) "选择文件夹" else "更换文件夹",
+                                        fontWeight = FontWeight.SemiBold
                                     )
-                                    defaultFolderUri = s
-                                    message = "已设为默认文件夹"
-                                },
-                                enabled = treeUriString != null &&
-                                    treeUriString != defaultFolderUri && !status.running,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.weight(1f).height(44.dp)
+                                }
+                                if (treeUriString != null) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val s = treeUriString ?: return@OutlinedButton
+                                            val uri = Uri.parse(s)
+                                            browserTarget = BrowserTarget(
+                                                treeUri = uri,
+                                                docId = DocumentsContract.getTreeDocumentId(uri),
+                                                title = folderName.ifBlank { "当前文件夹" }
+                                            )
+                                        },
+                                        enabled = !status.running,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.fillMaxWidth().height(46.dp)
+                                    ) {
+                                        Text("浏览当前文件夹的内容")
+                                    }
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val s = treeUriString ?: return@OutlinedButton
+                                            if (FolderPrefs.isBookmarked(context, s)) {
+                                                FolderPrefs.removeBookmark(context, s)
+                                                message = "已取消收藏"
+                                            } else {
+                                                FolderPrefs.addBookmark(
+                                                    context, s,
+                                                    folderName.ifBlank { "收藏文件夹" }
+                                                )
+                                                message = "已收藏当前文件夹"
+                                            }
+                                            bookmarks = FolderPrefs.bookmarks(context)
+                                        },
+                                        enabled = treeUriString != null && folderName.isNotBlank() && !status.running,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.weight(1f).height(44.dp)
+                                    ) {
+                                        Text(
+                                            if (treeUriString?.let { FolderPrefs.isBookmarked(context, it) } == true)
+                                                "取消收藏" else "收藏文件夹"
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val s = treeUriString ?: return@OutlinedButton
+                                            FolderPrefs.setDefaultFolder(
+                                                context, s,
+                                                folderName.ifBlank { "我的文件夹" }
+                                            )
+                                            defaultFolderUri = s
+                                            message = "已设为默认文件夹"
+                                        },
+                                        enabled = treeUriString != null &&
+                                            treeUriString != defaultFolderUri && folderName.isNotBlank() && !status.running,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.weight(1f).height(44.dp)
+                                    ) {
+                                        Text(
+                                            if (treeUriString != null && treeUriString == defaultFolderUri)
+                                                "已是默认" else "设为默认"
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // 收藏的文件夹
+                        if (bookmarks.isNotEmpty()) {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(20.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
                             ) {
-                                Text(
-                                    if (treeUriString != null && treeUriString == defaultFolderUri)
-                                        "已是默认" else "设为默认"
-                                )
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        "收藏文件夹",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    bookmarks.forEach { bm ->
+                                        val isDefault = bm.uri == defaultFolderUri
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable {
+                                                    treeUriString = bm.uri
+                                                    FolderPrefs.setLastFolder(context, bm.uri)
+                                                }
+                                                .padding(vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    bm.name,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = if (bm.uri == treeUriString) FontWeight.SemiBold
+                                                    else FontWeight.Normal,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    if (isDefault) "默认文件夹 · 点击进入" else "点击进入",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            TextButton(onClick = {
+                                                FolderPrefs.setDefaultFolder(context, bm.uri, bm.name)
+                                                defaultFolderUri = bm.uri
+                                                treeUriString = bm.uri
+                                                FolderPrefs.setLastFolder(context, bm.uri)
+                                                message = "已设为默认文件夹：${bm.name}"
+                                            }) {
+                                                Text(if (isDefault) "默认" else "设为默认")
+                                            }
+                                            TextButton(onClick = {
+                                                FolderPrefs.removeBookmark(context, bm.uri)
+                                                bookmarks = FolderPrefs.bookmarks(context)
+                                                message = "已移除收藏：${bm.name}"
+                                            }) {
+                                                Text("移除")
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                }
-
-                // 收藏的文件夹
-                if (bookmarks.isNotEmpty()) {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(20.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                    SettingsPage.CLEANUP -> CleanupSettings()
+                    SettingsPage.PASSWORDS -> PasswordSettings(vaultEntries) { vaultEntries = it }
+                    SettingsPage.OPENING -> OpeningSettings(autoExtractIncoming) { autoExtractIncoming = it }
+                    SettingsPage.BACKGROUND -> BackgroundSettings(overlayEnabled) { overlayEnabled = it }
+                    SettingsPage.ABOUT -> {
+                        // 关于与更新
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(20.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
                         ) {
-                            Text(
-                                "收藏文件夹",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            bookmarks.forEach { bm ->
-                                val isDefault = bm.uri == defaultFolderUri
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable {
-                                            treeUriString = bm.uri
-                                            FolderPrefs.setLastFolder(context, bm.uri)
-                                        }
-                                        .padding(vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text(
-                                            bm.name,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = if (bm.uri == treeUriString) FontWeight.SemiBold
-                                            else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            "关于与更新",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold
                                         )
                                         Text(
-                                            if (isDefault) "默认文件夹 · 点击进入" else "点击进入",
+                                            "当前版本 v${UpdateManager.currentVersionName(context)}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
-                                    TextButton(onClick = {
-                                        FolderPrefs.setDefaultFolder(context, bm.uri, bm.name)
-                                        defaultFolderUri = bm.uri
-                                        treeUriString = bm.uri
-                                        FolderPrefs.setLastFolder(context, bm.uri)
-                                        message = "已设为默认文件夹：${bm.name}"
-                                    }) {
-                                        Text(if (isDefault) "默认" else "设为默认")
-                                    }
-                                    TextButton(onClick = {
-                                        FolderPrefs.removeBookmark(context, bm.uri)
-                                        bookmarks = FolderPrefs.bookmarks(context)
-                                        message = "已移除收藏：${bm.name}"
-                                    }) {
-                                        Text("移除")
+                                    OutlinedButton(
+                                        onClick = { checkUpdate(true) },
+                                        enabled = !updateChecking && !downloading,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.height(40.dp)
+                                    ) {
+                                        Text(if (updateChecking) "检查中…" else "检查更新")
                                     }
                                 }
-                            }
-                        }
-                    }
-                }
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "解压成功后删除原压缩包",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Switch(
-                                checked = deleteSources,
-                                onCheckedChange = { enabled ->
-                                    if (enabled) confirmDeleteSources = true
-                                    else {
-                                        SourceCleanup.setEnabled(context, false)
-                                        deleteSources = false
-                                    }
+                                TextButton(onClick = { ExtractService.testNotification(context) }) {
+                                    Text(
+                                        "发送测试通知（检查通知栏图标）",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
                                 }
-                            )
-                        }
-                        Text(
-                            "解压并写入成功后立即删除原包和同组分卷，保留解出的文件。无需安装 APK，失败或取消时保留原包。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "安装成功后自动清理",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Switch(
-                                checked = cleanupEnabled,
-                                onCheckedChange = { enabled ->
-                                    if (enabled) confirmCleanup = true
-                                    else {
-                                        InstallCleanup.setEnabled(context, false)
-                                        cleanupEnabled = false
-                                        scope.launch(Dispatchers.IO) { InstallCleanup.discardUnusedRecords(context) }
-                                    }
-                                }
-                            )
-                        }
-                        Text(
-                            if (deleteSources) "通过译盒安装本次新解出的全部 APK 后，再清理解出的文件。原包在解压成功时已单独处理。"
-                            else "通过译盒安装本次新解出的全部 APK 并收到成功确认后，删除解出的文件、原压缩包和同组分卷。取消或失败时保留文件。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (cleanupEnabled) RetryInstallCleanupButton()
-                    }
-                }
-                if (confirmDeleteSources) {
-                    AlertDialog(
-                        onDismissRequest = { confirmDeleteSources = false },
-                        title = { Text("解压后立即删除原包？") },
-                        text = { Text("从下次解压开始，文件全部写入成功后会直接删除原包和同组分卷，包括当作压缩包使用的图片或视频。即使之后没有安装 APK，原包也已删除。此操作无法撤销。") },
-                        confirmButton = {
-                            TextButton(onClick = {
-                                SourceCleanup.setEnabled(context, true)
-                                deleteSources = true
-                                confirmDeleteSources = false
-                            }) { Text("确认开启") }
-                        },
-                        dismissButton = { TextButton(onClick = { confirmDeleteSources = false }) { Text("取消") } }
-                    )
-                }
-                if (confirmCleanup) {
-                    AlertDialog(
-                        onDismissRequest = { confirmCleanup = false },
-                        title = { Text("开启安装后自动清理？") },
-                        text = { Text(if (deleteSources) "安装成功后还会删除本次解出的 APK、说明等文件。此操作无法撤销。"
-                            else "安装成功后会直接删除本次解出的 APK、说明等文件，以及原压缩包和全部分卷。用作压缩包的原图或视频也会删除。此操作无法撤销。") },
-                        confirmButton = {
-                            TextButton(onClick = {
-                                InstallCleanup.setEnabled(context, true)
-                                cleanupEnabled = true
-                                confirmCleanup = false
-                            }) { Text("确认开启") }
-                        },
-                        dismissButton = { TextButton(onClick = { confirmCleanup = false }) { Text("取消") } }
-                    )
-                }
-
-                // 密码本
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "密码本",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (vaultEntries.isNotEmpty()) {
-                                TextButton(onClick = {
-                                    PasswordVault.clear(context)
-                                    vaultEntries = emptyList()
-                                    message = "已清空密码本"
-                                }) { Text("清空") }
-                            }
-                        }
-                        if (vaultEntries.isEmpty()) {
-                            Text(
-                                "解压成功的密码会自动记住，下次自动填入",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
-                            vaultEntries.forEach { entry ->
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
+                                updateInfo?.let { info ->
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(MaterialTheme.colorScheme.primaryContainer)
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
                                         Text(
-                                            entry.archiveKey,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            "发现新版本 v${info.versionName}",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
                                         )
-                                        Text(
-                                            entry.password,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    TextButton(onClick = {
-                                        PasswordVault.remove(context, entry.archiveKey)
-                                        vaultEntries = PasswordVault.entries(context)
-                                    }) { Text("删除") }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 打开方式与默认解压应用
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            "打开方式与默认应用",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            "长按压缩包选「用其他方式打开」即可看到译盒。想设为默认，点下面按钮到系统里允许，或测试后选「始终」。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedButton(
-                            onClick = { openDefaultAppSettings(context) },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth().height(44.dp)
-                        ) {
-                            Text("设为默认解压应用")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                if (!launchDefaultAppTest(context)) {
-                                    message = "无法调起系统选择器"
-                                }
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth().height(44.dp)
-                        ) {
-                            Text("用压缩包测试一次")
-                        }
-                    }
-                }
-
-                // 后台保活提示
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            "后台解压说明",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            "切到后台或锁屏会继续解压；小米/澎湃建议把省电策略设为「无限制」并允许自启动。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedButton(
-                            onClick = { openBatterySettings(context) },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth().height(44.dp)
-                        ) {
-                            Text("关闭电池优化")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val next = !overlayEnabled
-                                overlayEnabled = next
-                                if (next) {
-                                    ExtractService.enableOverlay(context)
-                                    if (!Settings.canDrawOverlays(context)) {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(
-                                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                                    Uri.parse("package:${context.packageName}")
-                                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        if (info.notes.isNotBlank()) {
+                                            Text(
+                                                info.notes,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
                                             )
                                         }
-                                        message = "请授予悬浮窗权限，授权后解压时会显示悬浮进度"
-                                    } else {
-                                        message = "已开启悬浮窗进度，立即生效"
-                                    }
-                                } else {
-                                    ExtractService.disableOverlay(context)
-                                    message = "已关闭悬浮窗进度"
-                                }
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth().height(44.dp)
-                        ) {
-                            Text(if (overlayEnabled) "关闭悬浮窗进度" else "开启悬浮窗进度")
-                        }
-                    }
-                }
-                // 关于与更新
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    "关于与更新",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    "当前版本 v${UpdateManager.currentVersionName(context)}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = { checkUpdate(true) },
-                                enabled = !updateChecking && !downloading,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.height(40.dp)
-                            ) {
-                                Text(if (updateChecking) "检查中…" else "检查更新")
-                            }
-                        }
-                        TextButton(onClick = { ExtractService.testNotification(context) }) {
-                            Text(
-                                "发送测试通知（检查通知栏图标）",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                        updateInfo?.let { info ->
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MaterialTheme.colorScheme.primaryContainer)
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    "发现新版本 v${info.versionName}",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                                if (info.notes.isNotBlank()) {
-                                    Text(
-                                        info.notes,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                }
-                                if (downloading) {
-                                    if (downloadPercent > 0) {
-                                        LinearProgressIndicator(
-                                            progress = { downloadPercent / 100f },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(8.dp)
-                                                .clip(RoundedCornerShape(4.dp)),
-                                            color = MaterialTheme.colorScheme.primary,
-                                            trackColor = MaterialTheme.colorScheme.surfaceVariant
-                                        )
-                                        Text(
-                                            "下载中 ${downloadPercent}%",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                                        )
-                                    } else {
-                                        LinearProgressIndicator(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(8.dp)
-                                                .clip(RoundedCornerShape(4.dp)),
-                                            color = MaterialTheme.colorScheme.primary,
-                                            trackColor = MaterialTheme.colorScheme.surfaceVariant
-                                        )
-                                        Text(
-                                            "下载中，已获取 ${formatSize(downloadBytes)}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                                        )
-                                    }
-                                } else {
-                                    Button(
-                                        onClick = {
-                                            val file = downloadedApk
-                                            if (file != null && file.exists()) {
-                                                installUpdate(file)
+                                        if (downloading) {
+                                            if (downloadPercent > 0) {
+                                                LinearProgressIndicator(
+                                                    progress = { downloadPercent / 100f },
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(8.dp)
+                                                        .clip(RoundedCornerShape(4.dp)),
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                                                )
+                                                Text(
+                                                    "下载中 ${downloadPercent}%",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                                )
                                             } else {
-                                                startDownload(info)
+                                                LinearProgressIndicator(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(8.dp)
+                                                        .clip(RoundedCornerShape(4.dp)),
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                                                )
+                                                Text(
+                                                    "下载中，已获取 ${formatSize(downloadBytes)}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                                )
                                             }
-                                        },
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.fillMaxWidth().height(42.dp)
-                                    ) {
-                                        Text(if (downloadedApk?.exists() == true) "重新安装更新" else "下载并安装更新")
-                                    }
-                                }
-                            }
-                        }
-                        updateMessage?.let {
-                            Text(
-                                it,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
-                        }
-                        updateError?.let {
-                            Text(
-                                it,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
-                    }
-                }
-
-            } else {
-                // 首次使用：引导创建“我的文件夹”
-                if (defaultFolderUri == null) {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(20.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer
-                        )
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                "设置我的文件夹",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            Text(
-                                "选一个文件夹作为默认保存位置，解压结果会放在这里。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            Button(
-                                onClick = { treeLauncher.launch(null) },
-                                enabled = !status.running,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth().height(46.dp)
-                            ) {
-                                Text("选择我的文件夹", fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-                }
-
-                // 当前文件夹（首页只保留简洁入口，完整管理在设置页）
-                if (defaultFolderUri != null || treeUriString != null) {
-                    Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                if (folderName.isNotBlank()) folderName else "未选择压缩包文件夹",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                when {
-                                    treeUriString == null -> "未选择，点右侧选择"
-                                    treeUriString == defaultFolderUri -> "默认文件夹"
-                                    else -> "当前文件夹"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        if (treeUriString != null) {
-                            OutlinedButton(
-                                onClick = {
-                                    val s = treeUriString ?: return@OutlinedButton
-                                    val uri = Uri.parse(s)
-                                    browserTarget = BrowserTarget(
-                                        treeUri = uri,
-                                        docId = DocumentsContract.getTreeDocumentId(uri),
-                                        title = folderName.ifBlank { "当前文件夹" }
-                                    )
-                                },
-                                enabled = !status.running,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.height(38.dp)
-                            ) {
-                                Text("浏览")
-                            }
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        OutlinedButton(
-                            onClick = { treeLauncher.launch(null) },
-                            enabled = !status.running,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.height(38.dp)
-                        ) {
-                            Text(if (treeUriString == null) "选择" else "更换")
-                        }
-                    }
-                }
-                }
-                // 从其他应用打开/分享/保存到 进来的文件（可能是单个，也可能是分卷多选）
-                incomingFile?.let { batch ->
-                    val targetFolder = FolderPrefs.defaultFolder(context) ?: treeUriString
-                    val targetName = FolderPrefs.defaultFolderName(context).ifBlank {
-                        folderName.ifBlank { "默认文件夹" }
-                    }
-                    val incomingGroups = archiveGroupsOf(batch)
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(20.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer
-                        )
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                if (batch.isMultiple) "收到 ${batch.files.size} 个文件" else "收到文件",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                            batch.files.forEach { f ->
-                                Text(
-                                    f.name,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Text(
-                                if (targetFolder == null) "请先在上方选择一个文件夹"
-                                else "将解压到：$targetName",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                            if (incomingGroups.any { it.format == ArchiveFormat.UNKNOWN }) {
-                                Text(
-                                    "不是常见压缩包后缀，将按内容识别",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                            }
-                            incomingGroups.forEach { group ->
-                                group.volumeIssue?.let {
-                                    Text(it, color = MaterialTheme.colorScheme.error)
-                                }
-                                Button(
-                                    onClick = {
-                                        val target = FolderPrefs.defaultFolder(context) ?: treeUriString
-                                        if (target == null) {
-                                            message = "请先选择文件夹作为默认保存位置"
                                         } else {
-                                            startIncomingExtraction(group, target)
-                                        }
-                                    },
-                                    enabled = !status.running && targetFolder != null && group.volumeIssue == null,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth().height(44.dp)
-                                ) {
-                                    Text(
-                                        if (incomingGroups.size > 1 || group.isMultiVolume) {
-                                            "解压 ${group.name}" +
-                                                if (group.isMultiVolume) "（${group.volumeCount} 卷）" else ""
-                                        } else {
-                                            "解压到文件夹"
-                                        }
-                                    )
-                                }
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
-                                    onClick = {
-                                        val target = FolderPrefs.defaultFolder(context) ?: treeUriString
-                                        if (target == null) {
-                                            message = "请先选择文件夹作为默认保存位置"
-                                        } else {
-                                            saveIncomingFiles(batch, target)
-                                        }
-                                    },
-                                    enabled = !savingIncoming && !status.running && targetFolder != null,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1f).height(44.dp)
-                                ) {
-                                    Text(if (savingIncoming) "保存中…" else "保存到文件夹")
-                                }
-                                OutlinedButton(
-                                    onClick = { IncomingFileBus.clear() },
-                                    enabled = !savingIncoming,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1f).height(44.dp)
-                                ) {
-                                    Text("取消")
-                                }
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        "收到压缩包后自动解压",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                    Text(
-                                        "下次生效，直接解压到我的文件夹",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
-                                    )
-                                }
-                                Switch(
-                                    checked = autoExtractIncoming,
-                                    onCheckedChange = { checked ->
-                                        autoExtractIncoming = checked
-                                        context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE)
-                                            .edit()
-                                            .putBoolean("auto_extract_incoming", checked)
-                                            .apply()
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-                if (loading) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            "正在扫描压缩包…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                message?.let {
-                    Text(
-                        it,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-                }
-
-                if (archives.isNotEmpty()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    ) {
-                        Text(
-                            "压缩包",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            "共 ${archives.size} 个",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                // 压缩包列表
-                archives.forEach { archive ->
-                    val isSelected = selected?.uri == archive.uri
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(enabled = !status.running) {
-                                selected = archive
-                                password = PasswordVault.passwordFor(context, archive.name) ?: ""
-                            },
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.surface
-                        ),
-                        border = BorderStroke(
-                            1.5.dp,
-                            if (isSelected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
-                        ),
-                        elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 0.dp else 1.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(formatColor(archive.format)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    badgeLabel(archive.format),
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    archive.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    buildString {
-                                        append(formatSize(archive.size))
-                                        if (archive.isMultiVolume) append(" · 分卷 ${archive.volumeCount} 个")
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (isSelected) {
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    "✓",
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // 解压设置
-                selected?.let { archive ->
-                    val outFolder = VolumeResolver.baseName(archive.name) + "_extracted"
-                    // 默认解压到当前文件夹；可手动选择“我的文件夹”
-                    val outputTree = if (useDefaultFolderForOutput) {
-                        defaultFolderUri ?: treeUriString
-                    } else {
-                        treeUriString ?: defaultFolderUri
-                    }
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(20.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                "解压设置",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            val targetName = when {
-                                outputTree == null -> "未选择"
-                                outputTree == defaultFolderUri ->
-                                    FolderPrefs.defaultFolderName(context).ifBlank { "我的文件夹" }
-                                else -> folderName.ifBlank { "当前文件夹" }
-                            }
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                OutlinedButton(
-                                    onClick = { useDefaultFolderForOutput = false },
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1f).height(40.dp)
-                                ) {
-                                    Text(
-                                        if (!useDefaultFolderForOutput) "● 当前文件夹" else "当前文件夹"
-                                    )
-                                }
-                                if (defaultFolderUri != null) {
-                                    OutlinedButton(
-                                        onClick = { useDefaultFolderForOutput = true },
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.weight(1f).height(40.dp)
-                                    ) {
-                                        Text(
-                                            if (useDefaultFolderForOutput) "● 我的文件夹" else "我的文件夹"
-                                        )
-                                    }
-                                }
-                            }
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text("压缩包：${archive.name}", style = MaterialTheme.typography.bodySmall)
-                                archive.volumeIssue?.let {
-                                    Text(it, color = MaterialTheme.colorScheme.error)
-                                }
-                                Text(
-                                    "输出到：$targetName / $outFolder",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    if (previewLoading) return@OutlinedButton
-                                    previewLoading = true
-                                    message = null
-                                    val pwd = password.takeIf { it.isNotEmpty() }
-                                    val targetArchive = archive
-                                    scope.launch {
-                                        val res = withContext(Dispatchers.IO) {
-                                            runCatching {
-                                                ArchivePreviewLoader.load(context, targetArchive, pwd, 200)
+                                            Button(
+                                                onClick = {
+                                                    val file = downloadedApk
+                                                    if (file != null && file.exists()) {
+                                                        installUpdate(file)
+                                                    } else {
+                                                        startDownload(info)
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.fillMaxWidth().height(42.dp)
+                                            ) {
+                                                Text(if (downloadedApk?.exists() == true) "重新安装更新" else "下载并安装更新")
                                             }
                                         }
-                                        previewLoading = false
-                                        res.onSuccess {
-                                            previewArchiveName = targetArchive.name
-                                            previewInfo = it
-                                        }.onFailure { e ->
-                                            message = "预览失败：${e.message ?: e.javaClass.simpleName}"
-                                        }
                                     }
-                                },
-                                enabled = !previewLoading && !status.running && archive.volumeIssue == null,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth().height(44.dp)
-                            ) {
-                                Text(if (previewLoading) "正在读取内容…" else "预览压缩包内容")
-                            }
-                            OutlinedTextField(
-                                value = password,
-                                onValueChange = { password = it },
-                                label = { Text("密码（没有则留空）") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Text(
-                                "留空只会尝试密码本中已记住的密码，不会自动穷举破解。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Button(
-                                onClick = {
-                                    val s = outputTree ?: return@Button
-                                    ensureNotifPermission()
-                                    ExtractStatus.reset()
-                                    val pwd = password.takeIf { it.isNotEmpty() }
-                                    if (pwd != null) PasswordVault.save(context, archive.name, pwd)
-                                    val request = ExtractRequest(
-                                        archiveName = archive.name,
-                                        format = archive.format,
-                                        volumeUris = archive.volumes.map { it.uri },
-                                        password = pwd,
-                                        outputTreeUri = Uri.parse(s),
-                                        outputFolderName = outFolder
+                                }
+                                updateMessage?.let {
+                                    Text(
+                                        it,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.secondary
                                     )
-                                    ExtractService.start(context, request)
-                                },
-                                enabled = !status.running && outputTree != null && archive.volumeIssue == null,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth().height(50.dp)
-                            ) {
-                                Text("开始解压", fontWeight = FontWeight.Bold)
+                                }
+                                updateError?.let {
+                                    Text(
+                                        it,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
                             }
                         }
                     }
                 }
-
-                // 进度卡片
-                if (status.running || status.done || status.error != null || status.stage == "已取消") {
+            }
+        } else {
+            val homeList = key(treeUriString) { rememberLazyListState() }
+            val showProgress = status.running || status.done || status.batchSummary.isNotEmpty() ||
+                status.error != null || status.stage == "已取消"
+            val headerCount = if (showProgress) 2 else 1
+            LaunchedEffect(status.running, incomingFile) {
+                if (status.running || incomingFile != null) homeList.scrollToItem(0)
+            }
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                state = homeList,
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (showProgress) item("progress") {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(20.dp),
@@ -1601,7 +923,8 @@ fun ExtractScreen() {
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    status.stage,
+                                    if (status.running && status.batchTotal > 1)
+                                        "${status.batchIndex}/${status.batchTotal} · ${status.stage}" else status.stage,
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f)
@@ -1650,7 +973,9 @@ fun ExtractScreen() {
                                         .padding(12.dp)
                                 )
                             }
-                            if (status.done) {
+                            if (status.batchSummary.isNotEmpty()) Text(status.batchSummary)
+                            ExtractedApkActions(status, installApk)
+                            if (status.done && status.batchSummary.isEmpty()) {
                                 Text(
                                     "已输出到：${status.outputFolderName}",
                                     style = MaterialTheme.typography.bodySmall,
@@ -1744,16 +1069,500 @@ fun ExtractScreen() {
                                         shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier.weight(1f).height(46.dp)
                                     ) {
-                                        Text("取消解压")
+                                        Text(if (status.batchTotal > 1) "取消队列" else "取消解压")
                                     }
                                 }
                             }
                         }
                     }
                 }
+                item("folder") {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        // 首次使用：引导创建“我的文件夹”
+                        if (defaultFolderUri == null) {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(20.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        "设置我的文件夹",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                    Text(
+                                        "选一个文件夹作为默认保存位置，解压结果会放在这里。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                    Button(
+                                        onClick = { treeLauncher.launch(null) },
+                                        enabled = !status.running,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.fillMaxWidth().height(46.dp)
+                                    ) {
+                                        Text("选择我的文件夹", fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
 
-                // 最近解压记录
-                if (recentList.isNotEmpty()) {
+                        // 当前文件夹（首页只保留简洁入口，完整管理在设置页）
+                        if (defaultFolderUri != null || treeUriString != null) {
+                            Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(20.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        if (folderName.isNotBlank()) folderName else "未选择压缩包文件夹",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        when {
+                                            treeUriString == null -> "未选择，点右侧选择"
+                                            treeUriString == defaultFolderUri -> "默认文件夹"
+                                            else -> "当前文件夹"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (treeUriString != null) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val s = treeUriString ?: return@OutlinedButton
+                                            val uri = Uri.parse(s)
+                                            browserTarget = BrowserTarget(
+                                                treeUri = uri,
+                                                docId = DocumentsContract.getTreeDocumentId(uri),
+                                                title = folderName.ifBlank { "当前文件夹" }
+                                            )
+                                        },
+                                        enabled = !status.running,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.height(38.dp)
+                                    ) {
+                                        Text("浏览")
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                OutlinedButton(
+                                    onClick = { treeLauncher.launch(null) },
+                                    enabled = !status.running,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.height(38.dp)
+                                ) {
+                                    Text(if (treeUriString == null) "选择" else "更换")
+                                }
+                            }
+                        }
+                        }
+                        // 从其他应用打开/分享/保存到 进来的文件（可能是单个，也可能是分卷多选）
+                        incomingFile?.let { batch ->
+                            val targetFolder = FolderPrefs.defaultFolder(context) ?: treeUriString
+                            val targetName = FolderPrefs.defaultFolderName(context).ifBlank {
+                                folderName.ifBlank { "默认文件夹" }
+                            }
+                            val incomingGroups = remember(batch) { archiveGroupsOf(batch) }
+                            val ready = remember(incomingGroups) {
+                                incomingGroups.filter { group ->
+                                    group.volumeIssue == null && group.volumes.all { VolumeResolver.isArchiveName(it.name) }
+                                }
+                            }
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(20.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.secondaryContainer
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        if (batch.isMultiple) "收到 ${batch.files.size} 个文件" else "收到文件",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                    batch.files.forEach { f ->
+                                        Text(
+                                            f.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        if (targetFolder == null) "请先在上方选择一个文件夹"
+                                        else "将解压到：$targetName",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                    if (incomingGroups.any { it.format == ArchiveFormat.UNKNOWN }) {
+                                        Text(
+                                            "不是常见压缩包后缀，将按内容识别",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
+                                    if (ready.size > 1) {
+                                        Button(
+                                            onClick = { targetFolder?.let { startIncomingExtraction(ready, it) } },
+                                            enabled = !status.running && !savingIncoming && targetFolder != null,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) { Text("解压全部已识别的压缩包（${ready.size} 个）") }
+                                    }
+                                    incomingGroups.forEach { group ->
+                                        group.volumeIssue?.let {
+                                            Text(it, color = MaterialTheme.colorScheme.error)
+                                        }
+                                        Button(
+                                            onClick = {
+                                                val target = FolderPrefs.defaultFolder(context) ?: treeUriString
+                                                if (target == null) {
+                                                    message = "请先选择文件夹作为默认保存位置"
+                                                } else {
+                                                    startIncomingExtraction(listOf(group), target)
+                                                }
+                                            },
+                                            enabled = !status.running && !savingIncoming && targetFolder != null && group.volumeIssue == null,
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.fillMaxWidth().height(44.dp)
+                                        ) {
+                                            Text(
+                                                if (incomingGroups.size > 1 || group.isMultiVolume) {
+                                                    "解压 ${group.name}" +
+                                                        if (group.isMultiVolume) "（${group.volumeCount} 卷）" else ""
+                                                } else {
+                                                    "解压到文件夹"
+                                                }
+                                            )
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                val target = FolderPrefs.defaultFolder(context) ?: treeUriString
+                                                if (target == null) {
+                                                    message = "请先选择文件夹作为默认保存位置"
+                                                } else {
+                                                    saveIncomingFiles(batch, target)
+                                                }
+                                            },
+                                            enabled = !savingIncoming && !status.running && targetFolder != null,
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.weight(1f).height(44.dp)
+                                        ) {
+                                            Text(if (savingIncoming) "保存中…" else "保存到文件夹")
+                                        }
+                                        OutlinedButton(
+                                            onClick = { IncomingFileBus.clear() },
+                                            enabled = !savingIncoming,
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.weight(1f).height(44.dp)
+                                        ) {
+                                            Text("取消")
+                                        }
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                "收到压缩包后自动解压",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                            Text(
+                                                "下次生效，直接解压到我的文件夹",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                                            )
+                                        }
+                                        Switch(
+                                            checked = autoExtractIncoming,
+                                            onCheckedChange = { checked ->
+                                                autoExtractIncoming = checked
+                                                ExtractionOptions.set(context, ExtractionOptions.INCOMING, checked)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (loading) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    "正在扫描压缩包…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        message?.let {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            )
+                        }
+
+                        if (archives.isNotEmpty()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            ) {
+                                Text(
+                                    "压缩包",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    "共 ${archives.size} 个",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+                itemsIndexed(archives, key = { _, archive -> archive.uri.toString() }) { index, archive ->
+                    val isSelected = selected?.uri == archive.uri
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !status.running) {
+                                selected = if (isSelected) null else archive
+                                password = if (isSelected) "" else PasswordVault.passwordFor(context, archive.name).orEmpty()
+                                if (!isSelected) scope.launch { homeList.animateScrollToItem(index + headerCount) }
+                            },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surface
+                        ),
+                        border = BorderStroke(
+                            1.5.dp,
+                            if (isSelected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                        ),
+                        elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 0.dp else 1.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(formatColor(archive.format)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    badgeLabel(archive.format),
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    archive.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    buildString {
+                                        append(formatSize(archive.size))
+                                        if (archive.isMultiVolume) append(" · 分卷 ${archive.volumeCount} 个")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (isSelected) {
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "✓",
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                    if (isSelected) {
+                        Spacer(Modifier.height(10.dp))
+                        val outFolder = VolumeResolver.baseName(archive.name) + "_extracted"
+                        // 默认解压到当前文件夹；可手动选择“我的文件夹”
+                        val outputTree = if (useDefaultFolderForOutput) {
+                            defaultFolderUri ?: treeUriString
+                        } else {
+                            treeUriString ?: defaultFolderUri
+                        }
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(20.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    "解压设置",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                val targetName = when {
+                                    outputTree == null -> "未选择"
+                                    outputTree == defaultFolderUri ->
+                                        FolderPrefs.defaultFolderName(context).ifBlank { "我的文件夹" }
+                                    else -> folderName.ifBlank { "当前文件夹" }
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { useDefaultFolderForOutput = false },
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.weight(1f).height(40.dp)
+                                    ) {
+                                        Text(
+                                            if (!useDefaultFolderForOutput) "● 当前文件夹" else "当前文件夹"
+                                        )
+                                    }
+                                    if (defaultFolderUri != null) {
+                                        OutlinedButton(
+                                            onClick = { useDefaultFolderForOutput = true },
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.weight(1f).height(40.dp)
+                                        ) {
+                                            Text(
+                                                if (useDefaultFolderForOutput) "● 我的文件夹" else "我的文件夹"
+                                            )
+                                        }
+                                    }
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text("压缩包：${archive.name}", style = MaterialTheme.typography.bodySmall)
+                                    archive.volumeIssue?.let {
+                                        Text(it, color = MaterialTheme.colorScheme.error)
+                                    }
+                                    Text(
+                                        "输出到：$targetName / $outFolder",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        if (previewLoading) return@OutlinedButton
+                                        previewLoading = true
+                                        message = null
+                                        val pwd = password.takeIf { it.isNotEmpty() }
+                                        val targetArchive = archive
+                                        scope.launch {
+                                            val res = withContext(Dispatchers.IO) {
+                                                runCatching {
+                                                    ArchivePreviewLoader.load(context, targetArchive, pwd, 200)
+                                                }
+                                            }
+                                            previewLoading = false
+                                            res.onSuccess {
+                                                previewArchiveName = targetArchive.name
+                                                previewInfo = it
+                                            }.onFailure { e ->
+                                                message = "预览失败：${e.message ?: e.javaClass.simpleName}"
+                                            }
+                                        }
+                                    },
+                                    enabled = !previewLoading && !status.running && archive.volumeIssue == null,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth().height(44.dp)
+                                ) {
+                                    Text(if (previewLoading) "正在读取内容…" else "预览压缩包内容")
+                                }
+                                OutlinedTextField(
+                                    value = password,
+                                    onValueChange = { password = it },
+                                    label = { Text("密码（没有则留空）") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    "留空只会尝试密码本中已记住的密码，不会自动穷举破解。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Button(
+                                    onClick = {
+                                        val s = outputTree ?: return@Button
+                                        ensureNotifPermission()
+                                        val pwd = password.takeIf { it.isNotEmpty() }
+                                        if (pwd != null) PasswordVault.save(context, archive.name, pwd)
+                                        val request = ExtractRequest(
+                                            archiveName = archive.name,
+                                            format = archive.format,
+                                            volumeUris = archive.volumes.map { it.uri },
+                                            password = pwd,
+                                            outputTreeUri = Uri.parse(s),
+                                            outputFolderName = outFolder
+                                        )
+                                        ExtractService.start(context, request)
+                                    },
+                                    enabled = !status.running && outputTree != null && archive.volumeIssue == null,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth().height(50.dp)
+                                ) {
+                                    Text("开始解压", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (recentList.isNotEmpty()) item("recent") {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(20.dp),
@@ -1814,11 +1623,11 @@ fun ExtractScreen() {
                     }
                 }
             }
-            Spacer(Modifier.height(8.dp))
         }
         BottomNav(
             current = selectedTab,
             onSelect = { idx ->
+                settingsPage = null
                 selectedTab = idx
                 if (idx == TAB_HOME) refreshKey++
             }
@@ -1869,6 +1678,11 @@ private fun PreviewDialog(
     info: ArchivePreview,
     onClose: () -> Unit
 ) {
+    val context = LocalContext.current
+    var available by remember(info) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(info) {
+        available = withContext(Dispatchers.IO) { context.cacheDir.usableSpace }
+    }
     AlertDialog(
         onDismissRequest = onClose,
         title = {
@@ -1889,11 +1703,12 @@ private fun PreviewDialog(
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.SemiBold
                 )
-                if (info.totalSize > 2L * 1024 * 1024 * 1024) {
+                available?.let { free ->
+                    val warning = StorageCheck.problem(info.totalSize, free, "手机存储")
                     Text(
-                        "解压后非常大，请确认手机剩余空间充足",
+                        warning ?: "手机可用 ${formatSize(free)}，解压前会复查临时和输出空间",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
+                        color = if (warning == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
                     )
                 }
                 Spacer(Modifier.height(4.dp))
@@ -2031,60 +1846,12 @@ private fun shareExtractedResult(context: Context, file: File): Boolean = runCat
     true
 }.getOrDefault(false)
 
-private fun openBatterySettings(context: Context) {
-    val pkgUri = Uri.parse("package:${context.packageName}")
-    val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    val ok = runCatching { context.startActivity(direct); true }.getOrDefault(false)
-    if (!ok) {
-        runCatching {
-            context.startActivity(
-                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        }
-    }
-}
-
 private data class BrowserTarget(val treeUri: Uri, val docId: String, val title: String)
 
-/** 跳转到本应用的系统信息页 / 默认应用设置页，让用户手动把译盒设为默认打开方式 */
-private fun openDefaultAppSettings(context: Context) {
-    val pkgUri = Uri.parse("package:${context.packageName}")
-    val candidates = listOf(
-        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri),
-        Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
-        Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS)
-    )
-    for (candidate in candidates) {
-        val ok = runCatching {
-            context.startActivity(candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            true
-        }.getOrDefault(false)
-        if (ok) return
-    }
-}
-
-/** 生成一个很小的测试 ZIP，调起系统“打开方式”选择器，用户可选中译盒并设为默认 */
-private fun launchDefaultAppTest(context: Context): Boolean {
-    return runCatching {
-        val dir = File(context.cacheDir, "open_tmp").apply { mkdirs() }
-        val zip = File(dir, "default_test.zip")
-        ZipOutputStream(zip.outputStream()).use { zos ->
-            zos.putNextEntry(ZipEntry("测试.txt"))
-            zos.write("译盒默认打开测试".toByteArray(Charsets.UTF_8))
-            zos.closeEntry()
-        }
-        val uri = FileProvider.getUriForFile(
-            context, context.packageName + ".fileprovider", zip
-        )
-        val intent = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/zip")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        context.startActivity(Intent.createChooser(intent, "选择「译盒」并设为默认"))
-        true
-    }.getOrDefault(false)
-}
+private val browserTargetSaver = androidx.compose.runtime.saveable.listSaver<BrowserTarget?, String>(
+    save = { target -> target?.let { listOf(it.treeUri.toString(), it.docId, it.title) }.orEmpty() },
+    restore = { values -> if (values.isEmpty()) null else BrowserTarget(Uri.parse(values[0]), values[1], values[2]) }
+)
 
 /** 把外部收到的文件按分卷规则聚合成压缩包列表（单文件即一组） */
 private fun archiveGroupsOf(batch: IncomingBatch): List<ArchiveFile> =

@@ -28,6 +28,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -40,7 +41,16 @@ import com.rommel.translator.archive.ArchiveExtractor
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ArchivePreparer
 import com.rommel.translator.archive.CleanupDocuments
+import com.rommel.translator.archive.BatchProgress
 import com.rommel.translator.archive.ExtractRequest
+import com.rommel.translator.archive.ExtractState
+import com.rommel.translator.archive.ExtractedApk
+import com.rommel.translator.archive.ManualCleanup
+import com.rommel.translator.archive.NestedExtractor
+import com.rommel.translator.archive.StorageCheck
+import com.rommel.translator.archive.TrackedFile
+import com.rommel.translator.archive.VolumeResolver
+import com.rommel.translator.prefs.ExtractionOptions
 import com.rommel.translator.archive.InstallCleanup
 import com.rommel.translator.archive.PasswordCracker
 import com.rommel.translator.archive.SafOutput
@@ -58,7 +68,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,7 +77,8 @@ import java.io.File
 class ExtractService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var job: Job? = null
+    @Volatile private var job: Job? = null
+    @Volatile private var cancelled = false
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -104,7 +114,8 @@ class ExtractService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CANCEL -> {
-                job?.cancel()
+                cancelled = true
+                job?.cancel() ?: stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_PAUSE -> {
@@ -128,24 +139,24 @@ class ExtractService : Service() {
             ACTION_OVERLAY_ENABLE -> {
                 overlayEnabled = true
                 overlayDismissedInBackground = false
-                if (job?.isActive == true) showOverlayCompat() else stopSelf()
+                if (job?.isActive == true) showOverlayCompat() else if (job == null) stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_OVERLAY_DISABLE -> {
                 overlayEnabled = false
                 hideOverlayCompat()
-                if (job?.isActive != true) stopSelf()
+                if (job == null) stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_OVERLAY_SHOW -> {
                 overlayEnabled = getSharedPreferences("extract_prefs", MODE_PRIVATE)
                     .getBoolean("overlay_enabled", false)
-                if (job?.isActive == true) showOverlayCompat() else stopSelf()
+                if (job?.isActive == true) showOverlayCompat() else if (job == null) stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_OVERLAY_HIDE -> {
                 hideOverlayCompat()
-                if (job?.isActive != true) stopSelf()
+                if (job == null) stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_TEST_NOTIFICATION -> {
@@ -160,15 +171,18 @@ class ExtractService : Service() {
                     .setContentIntent(openAppIntent())
                     .build()
                 nm.notify(NOTIF_FINAL_ID, notif)
-                stopSelf()
+                if (job == null) stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val request = parseRequest(intent)
-                if (request == null) {
-                    stopSelf()
+                // 只允许一个队列使用私有工作目录，重复的启动指令不会打断当前任务。
+                if (job != null) return START_REDELIVER_INTENT
+                val id = intent.getStringExtra(EXTRA_BATCH)
+                if (id == null || id != PendingExtractStore.currentId(this) || ManualCleanup.active.value) {
+                    stopSelf(startId)
                     return START_NOT_STICKY
                 }
+                ExtractStatus.update { ExtractState(running = true, stage = "准备解压") }
                 val overlayPrefs = getSharedPreferences("extract_prefs", MODE_PRIVATE)
                 overlayEnabled = overlayPrefs.getBoolean("overlay_enabled", false)
                 overlayLevel = overlayPrefs.getInt("overlay_level", 1).coerceIn(0, 3)
@@ -177,10 +191,9 @@ class ExtractService : Service() {
                 startForegroundCompat("准备解压", 0)
                 mainHandler.removeCallbacks(overlaySyncRunnable)
                 mainHandler.post(overlaySyncRunnable)
-                // 持久化任务：应用被系统杀掉后，重新打开可自动继续
-                PendingExtractStore.save(this, request)
-                if (job?.isActive == true) job?.cancel()
-                job = scope.launch { runExtract(request) }
+                cancelled = false
+                job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) { runQueue(id) }
+                job?.start()
                 return START_REDELIVER_INTENT
             }
         }
@@ -194,7 +207,85 @@ class ExtractService : Service() {
         super.onDestroy()
     }
 
-    private suspend fun runExtract(req: ExtractRequest) = withContext(Dispatchers.IO) {
+    private data class PublishedItem(
+        val state: ExtractState, val complete: Boolean, val apps: List<ExtractedApk>, val appCount: Int
+    )
+
+    private suspend fun runQueue(id: String) {
+        var stats = BatchProgress()
+        var total = 0
+        var end = ExtractState()
+        val apps = mutableListOf<ExtractedApk>()
+        var appCount = 0
+        try {
+            val batch = PendingExtractStore.load(this, id) ?: error("未找到解压队列")
+            total = batch.requests.size
+            stats = batch.progress
+            val autoInstall = stats.completed == 0 && batch.requests.all { it.allowAutoInstall } &&
+                ExtractionOptions.enabled(this, ExtractionOptions.INSTALL)
+            for (index in stats.completed until total) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                val req = batch.requests[index]
+                try {
+                    val item = runExtract(req, index + 1, batch)
+                    end = item.state
+                    appCount += item.appCount
+                    apps.addAll(item.apps.take(MAX_APKS - apps.size))
+                    stats = stats.advance(req.archiveName, null, !item.complete)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val msg = friendlyError(e, !req.password.isNullOrEmpty())
+                    stats = stats.advance(req.archiveName, msg)
+                    if (total == 1) end = ExtractState(stage = "解压失败", error = msg, archiveName = req.archiveName)
+                }
+                if (total > 1) PendingExtractStore.checkpoint(this, id, stats)
+            }
+            val summary = if (total > 1) stats.summary(total) else ""
+            if (total > 1) end = ExtractState(done = stats.succeeded + stats.partial > 0)
+            end = end.copy(
+                batchTotal = total, batchIndex = total, batchSummary = summary,
+                stage = if (total > 1) "批量解压完成" else end.stage,
+                percent = if (total > 1) 100 else end.percent,
+                apks = apps.toList(), apkCount = appCount,
+                autoInstallPending = stats.shouldOfferInstall(autoInstall, appCount) && apps.size == 1 &&
+                    ExtractionOptions.enabled(this, ExtractionOptions.INSTALL)
+            )
+        } catch (e: CancellationException) {
+            end = ExtractState(stage = "已取消", batchTotal = total, apks = apps.toList(), apkCount = appCount,
+                batchSummary = if (total > 1) stats.summary(total) else "")
+            if (!cancelled) throw e // 系统中断，保留当前位置供下次恢复。
+        } catch (e: Exception) {
+            end = ExtractState(stage = "解压失败", error = friendlyError(e, false))
+        } finally {
+            releaseWakeLock()
+            mainHandler.removeCallbacks(overlaySyncRunnable)
+            hideOverlayCompat()
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                if (cancelled || job?.isActive == true) {
+                    PendingExtractStore.clear(this@ExtractService, id)
+                    val result = end
+                    val target = result.outputUri?.takeIf { total == 1 }
+                    runCatching {
+                        postFinalNotification(
+                            result.stage, result.batchSummary.ifEmpty {
+                                result.error ?: if (target == null) result.archiveName else "已解压到：${result.outputFolderName}（点击查看）"
+                            },
+                            result.outputTreeUri?.toString(), target?.let(DocumentsContract::getDocumentId),
+                            result.outputFolderName
+                        )
+                    }
+                }
+                job = null
+                ServiceCompat.stopForeground(this@ExtractService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                ExtractStatus.update { end }
+            }
+        }
+    }
+
+    private suspend fun runExtract(req: ExtractRequest, index: Int, batch: PendingExtractStore.Batch): PublishedItem = withContext(Dispatchers.IO) {
+        val total = batch.requests.size
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Translator:extract").apply {
             setReferenceCounted(false)
@@ -205,7 +296,8 @@ class ExtractService : Service() {
         try {
             ExtractStatus.update {
                 it.copy(
-                    running = true, paused = false, done = false, error = null, percent = 0,
+                    running = true, paused = paused, done = false, error = null, percent = 0,
+                    batchIndex = index, batchTotal = total,
                     stage = "准备压缩包", currentFile = "",
                     outputFolderName = req.outputFolderName, outputTreeUri = req.outputTreeUri,
                     outputUri = null, foundPassword = null,
@@ -215,11 +307,14 @@ class ExtractService : Service() {
             updateNotification("准备压缩包", 0)
             updateOverlay("准备压缩包", 0, req.archiveName)
 
-            val cleanupEnabled = InstallCleanup.enabled(this@ExtractService)
-            val deleteRequested = SourceCleanup.enabled(this@ExtractService)
-            val sources = if (cleanupEnabled || deleteRequested) req.volumeUris.mapNotNull {
-                CleanupDocuments.snapshot(this@ExtractService, it)
-            } else emptyList()
+            val cleanupEnabled = batch.cleanupAfterInstall && InstallCleanup.enabled(this@ExtractService)
+            val deleteRequested = batch.deleteSources && SourceCleanup.enabled(this@ExtractService)
+            val nestedEnabled = ExtractionOptions.enabled(this@ExtractService, ExtractionOptions.NESTED)
+            val sources = req.volumeUris.mapNotNull { CleanupDocuments.snapshot(this@ExtractService, it) }
+            // 伪装包可能只需暂存很短的尾部，不能按整段视频大小拒绝。
+            if (req.volumeUris.size > 1 || !VolumeResolver.isProbeCandidate(req.archiveName)) {
+                StorageCheck.check(sources.sumOf { it.size }, workDir, "临时存储")
+            }
             val prepared = ArchivePreparer.prepare(
                 this@ExtractService, req.volumeUris, req.format, req.archiveName, workDir
             ) { p ->
@@ -277,11 +372,21 @@ class ExtractService : Service() {
                 }
             }
 
+            val cached = prepared.volumeFiles.ifEmpty { listOf(prepared.file) }
+            ExtractStatus.update { it.copy(stage = "检查剩余空间", currentFile = req.archiveName) }
+            StorageCheck.estimate(prepared, req.archiveName, effectivePassword)?.let { expanded ->
+                val required = StorageCheck.remainingNeeded(cached.sumOf { it.length() }, expanded,
+                    StorageCheck.isPrimary(req.outputTreeUri))
+                StorageCheck.check(required, workDir, "手机存储")
+                StorageCheck.checkOutput(this@ExtractService, req.outputTreeUri, expanded)
+            }
+            ensureActive()
+            waitIfPaused()
             val extractBase = if (usedCrack) 30 else 10
             ExtractStatus.update { it.copy(percent = extractBase, stage = "解压中", currentFile = "") }
             updateNotification("解压中", extractBase)
             updateOverlay("解压中", extractBase, req.archiveName)
-            val complete = ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, effectivePassword, outDir, prepared.volumeFiles) { p, file ->
+            val outerComplete = ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, effectivePassword, outDir, prepared.volumeFiles) { p, file ->
                 ensureActive()
                 waitIfPaused()
                 val mapped = extractionProgress(extractBase, p)
@@ -295,16 +400,31 @@ class ExtractService : Service() {
                 throw IllegalStateException("压缩包内没有可解压的文件，可能已损坏、不完整或格式特殊")
             }
             // 解码器已关闭，先释放本次准备阶段的私有副本，为写入目标目录腾出空间。
-            prepared.volumeFiles.ifEmpty { listOf(prepared.file) }
-                .filter { it.parentFile == workDir }.forEach { it.delete() }
+            cached.filter { it.parentFile == workDir }.forEach { it.delete() }
+            val nested = if (outerComplete && nestedEnabled &&
+                ExtractionOptions.enabled(this@ExtractService, ExtractionOptions.NESTED)) {
+                updateNotification("检查内层压缩包", 80)
+                NestedExtractor.extract(outDir) { name ->
+                    ensureActive()
+                    waitIfPaused()
+                    ExtractStatus.update { it.copy(stage = "解压内层压缩包", currentFile = name) }
+                }
+            } else NestedExtractor.Result(0, 0)
+            val complete = outerComplete && nested.skipped == 0
+            ensureActive()
+            waitIfPaused()
 
             ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "") }
             updateOverlay("写入输出目录", 80)
             val trackForInstall = complete && cleanupEnabled && InstallCleanup.enabled(this@ExtractService) &&
                 outDir.walkTopDown().any { it.isFile && it.extension.equals("apk", ignoreCase = true) }
             val deleteAfterExtract = complete && deleteRequested && SourceCleanup.enabled(this@ExtractService)
-            val recorder = if (trackForInstall) InstallCleanup.Recorder(this@ExtractService, workDir) else null
+            val recorder = if (complete) InstallCleanup.Recorder(this@ExtractService, workDir) else null
+            val apps = mutableListOf<TrackedFile>()
+            var appCount = 0
             var stage = if (complete) "解压完成" else "未能确认全部内容完整，已保留原包并跳过自动清理"
+            if (nested.extracted > 0) stage += "，已展开 ${nested.extracted} 个内包"
+            if (nested.skipped > 0) stage += "，跳过 ${nested.skipped} 个内包"
             var lastWritePercent = -1
             var outputVerified = true
             val published = recorder.use { log ->
@@ -312,6 +432,12 @@ class ExtractService : Service() {
                     { uri, expectedSize ->
                         val entry = CleanupDocuments.snapshot(this@ExtractService, uri)
                         if (entry?.size != expectedSize) outputVerified = false
+                        if (entry != null && entry.name.endsWith(".apk", true)) {
+                            appCount++
+                            if (entry.size == expectedSize && entry.size > 0 && apps.size < MAX_APKS) {
+                                apps += entry
+                            }
+                        }
                         log?.add(entry?.takeIf { it.size == expectedSize })
                     }
                 } else null
@@ -330,15 +456,14 @@ class ExtractService : Service() {
                 }
                 ensureActive()
                 val deferred = SourceCleanup.sourcesForInstall(sources, deleteAfterExtract)
-                if (log != null && !log.register(output, deferred, if (deleteAfterExtract) 0 else req.volumeUris.size)) {
-                    stage += "，无法登记安装后清理"
+                if (log != null && !log.register(output, deferred, if (deleteAfterExtract) 0 else req.volumeUris.size, trackForInstall)) {
+                    stage += if (trackForInstall) "，无法登记安装后清理" else "，未登记清理清单"
                 }
                 output
             }
             waitIfPaused()
             ensureActive()
             // 到这里所有目标流都已关闭。清理失败单独报告，不重跑已经成功的解压任务。
-            PendingExtractStore.clear(this@ExtractService)
             val cleanup = SourceCleanup.remove(
                 sources, req.volumeUris.size, deleteAfterExtract && SourceCleanup.enabled(this@ExtractService),
                 outputVerified,
@@ -351,13 +476,11 @@ class ExtractService : Service() {
             )
             if (cleanup.notice.isNotBlank()) stage += "，${cleanup.notice}"
             val outUri = published.uri
-            ExtractStatus.update {
-                it.copy(
-                    running = false, paused = false, done = true, percent = 100,
-                    stage = stage, currentFile = "", outputUri = outUri, outputFolderName = published.title,
-                    sourceUris = req.volumeUris.drop(cleanup.deleted)
-                )
-            }
+            val result = ExtractStatus.state.value.copy(
+                running = false, paused = false, done = true, percent = 100,
+                stage = stage, currentFile = "", outputUri = outUri, outputFolderName = published.title,
+                sourceUris = req.volumeUris.drop(cleanup.deleted)
+            )
             // 记住解压成功的密码
             if (effectivePassword != null) {
                 PasswordVault.save(this@ExtractService, req.archiveName, effectivePassword)
@@ -376,36 +499,14 @@ class ExtractService : Service() {
                     )
                 )
             }
-            updateOverlay(stage, 100, published.title)
-            postFinalNotification(
-                stage, "已解压到：${published.title}（点击查看）",
-                openResultTree = req.outputTreeUri.toString(),
-                openResultDoc = outDocId,
-                openResultTitle = published.title
-            )
-        } catch (e: CancellationException) {
-            ExtractStatus.update {
-                it.copy(running = false, paused = false, done = false, error = null, stage = "已取消", currentFile = "")
+            val shortcuts = apps.map {
+                ExtractedApk(it.uri, it.name, it.size, it.modified, published.title, outUri.toString())
             }
-            PendingExtractStore.clear(this@ExtractService)
-            postFinalNotification("已取消解压", req.archiveName)
-            throw e
-        } catch (e: Exception) {
-            val msg = friendlyError(e, !req.password.isNullOrEmpty())
-            ExtractStatus.update { it.copy(running = false, paused = false, done = false, error = msg, stage = "解压失败") }
-            PendingExtractStore.clear(this@ExtractService)
-            postFinalNotification("解压失败", msg)
+            PublishedItem(result, complete && outputVerified, shortcuts, appCount)
         } finally {
-            mainHandler.removeCallbacks(overlaySyncRunnable)
             releaseWakeLock()
-            hideOverlayCompat()
             workDir.deleteRecursively()
             outDir.deleteRecursively()
-            withContext(NonCancellable) {
-                delay(200)
-                ServiceCompat.stopForeground(this@ExtractService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
         }
     }
 
@@ -686,11 +787,13 @@ class ExtractService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val p = percent.coerceIn(0, 100)
+        val current = ExtractStatus.state.value
+        val label = if (current.batchTotal > 1) "批量解压 ${current.batchIndex}/${current.batchTotal}" else "压缩包解压"
         val text = if (detail.isNullOrBlank()) "$stage · $p%" else "$stage · $p% · $detail"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_extract)
             .setLargeIcon(BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher_round))
-            .setContentTitle(if (paused) "已暂停 $p%" else "压缩包解压 $p%")
+            .setContentTitle(if (paused) "已暂停 $p%" else "$label · $p%")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOnlyAlertOnce(true)
@@ -770,26 +873,39 @@ class ExtractService : Service() {
         private const val ACTION_OVERLAY_SHOW = "com.rommel.translator.action.OVERLAY_SHOW"
         private const val ACTION_OVERLAY_HIDE = "com.rommel.translator.action.OVERLAY_HIDE"
         private const val ACTION_TEST_NOTIFICATION = "com.rommel.translator.action.TEST_NOTIFICATION"
-        private const val EXTRA_NAME = "archive_name"
-        private const val EXTRA_FORMAT = "format"
-        private const val EXTRA_VOLUMES = "volume_uris"
-        private const val EXTRA_PASSWORD = "password"
-        private const val EXTRA_TREE = "output_tree"
-        private const val EXTRA_FOLDER = "output_folder"
-        private const val EXTRA_PARENT = "output_parent"
+        private const val EXTRA_BATCH = "batch"
+        private const val MAX_APKS = 50
 
-        fun start(context: Context, request: ExtractRequest) {
-            val intent = Intent(context, ExtractService::class.java).apply {
-                action = ACTION_START
-                putExtra(EXTRA_NAME, request.archiveName)
-                putExtra(EXTRA_FORMAT, request.format.name)
-                putParcelableArrayListExtra(EXTRA_VOLUMES, ArrayList(request.volumeUris))
-                putExtra(EXTRA_PASSWORD, request.password)
-                putExtra(EXTRA_TREE, request.outputTreeUri)
-                putExtra(EXTRA_FOLDER, request.outputFolderName)
-                putExtra(EXTRA_PARENT, request.outputParentDocId)
+        fun start(context: Context, request: ExtractRequest) = startBatch(context, listOf(request))
+
+        fun startBatch(context: Context, requests: List<ExtractRequest>) {
+            if (requests.isEmpty() || ExtractStatus.state.value.running) return
+            if (ManualCleanup.active.value) {
+                Toast.makeText(context, "请等待当前清理完成", Toast.LENGTH_SHORT).show()
+                return
             }
-            ContextCompat.startForegroundService(context, intent)
+            val id = PendingExtractStore.save(context, requests)
+            launchQueue(context, id)
+        }
+
+        fun resumePending(context: Context): Boolean {
+            if (ExtractStatus.state.value.running || ManualCleanup.active.value) return false
+            val id = PendingExtractStore.currentId(context) ?: return false
+            return launchQueue(context, id)
+        }
+
+        private fun launchQueue(context: Context, id: String): Boolean {
+            ExtractStatus.update { ExtractState(running = true, stage = "准备解压") }
+            return try {
+                val intent = Intent(context, ExtractService::class.java)
+                    .setAction(ACTION_START).putExtra(EXTRA_BATCH, id)
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (e: Exception) {
+                PendingExtractStore.clear(context, id)
+                ExtractStatus.update { ExtractState(stage = "解压失败", error = "无法启动解压服务，请重新打开应用后重试") }
+                false
+            }
         }
 
         fun cancel(context: Context) {
@@ -854,25 +970,5 @@ class ExtractService : Service() {
             }
         }
 
-        @Suppress("DEPRECATION")
-        private fun parseRequest(intent: Intent): ExtractRequest? {
-            val name = intent.getStringExtra(EXTRA_NAME) ?: return null
-            val format = intent.getStringExtra(EXTRA_FORMAT)
-                ?.let { runCatching { ArchiveFormat.valueOf(it) }.getOrNull() }
-                ?: ArchiveFormat.UNKNOWN
-            val volumes = intent.getParcelableArrayListExtra<Uri>(EXTRA_VOLUMES) ?: emptyList()
-            if (volumes.isEmpty()) return null
-            val tree = intent.getParcelableExtra<Uri>(EXTRA_TREE) ?: return null
-            val folder = intent.getStringExtra(EXTRA_FOLDER) ?: return null
-            return ExtractRequest(
-                archiveName = name,
-                format = format,
-                volumeUris = volumes,
-                password = intent.getStringExtra(EXTRA_PASSWORD),
-                outputTreeUri = tree,
-                outputFolderName = folder,
-                outputParentDocId = intent.getStringExtra(EXTRA_PARENT)
-            )
-        }
     }
 }

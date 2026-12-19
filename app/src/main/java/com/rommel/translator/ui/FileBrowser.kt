@@ -37,6 +37,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -56,9 +58,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -67,7 +72,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.availableName
-import com.rommel.translator.archive.ArchiveFile
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.SafFileRepository
@@ -85,16 +89,9 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
-
-/** 文件浏览器中的一项（基于 SAF 文档） */
-data class FileEntry(
-    val docId: String,
-    val name: String,
-    val mime: String,
-    val size: Long,
-    val isDir: Boolean
-)
 
 /** 通过 SAF 文档树读取目录 */
 object SafBrowser {
@@ -103,7 +100,8 @@ object SafBrowser {
         DocumentsContract.Document.COLUMN_DOCUMENT_ID,
         DocumentsContract.Document.COLUMN_DISPLAY_NAME,
         DocumentsContract.Document.COLUMN_MIME_TYPE,
-        DocumentsContract.Document.COLUMN_SIZE
+        DocumentsContract.Document.COLUMN_SIZE,
+        DocumentsContract.Document.COLUMN_LAST_MODIFIED
     )
 
     fun listChildren(context: Context, treeUri: Uri, parentDocId: String): List<FileEntry> {
@@ -114,16 +112,18 @@ object SafBrowser {
             val idxName = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
             val idxMime = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
             val idxSize = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            val idxModified = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
             while (cursor.moveToNext()) {
                 val id = (if (idxId >= 0) cursor.getString(idxId) else null) ?: continue
                 val name = (if (idxName >= 0) cursor.getString(idxName) else null) ?: id
                 val mime = (if (idxMime >= 0) cursor.getString(idxMime) else null) ?: ""
                 val size = if (idxSize >= 0 && !cursor.isNull(idxSize)) cursor.getLong(idxSize) else 0L
                 val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
-                result.add(FileEntry(id, name, mime, size, isDir))
+                val modified = if (idxModified >= 0 && !cursor.isNull(idxModified)) cursor.getLong(idxModified) else 0L
+                result.add(FileEntry(id, name, mime, size, isDir, modified))
             }
         } ?: error("无法读取文件夹")
-        return result.sortedWith(compareBy({ !it.isDir }, { it.name.lowercase() }))
+        return result
     }
 
     fun docUri(treeUri: Uri, docId: String): Uri =
@@ -347,19 +347,30 @@ fun FileBrowserScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
+    val preferences = remember(context) { context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE) }
+    var sort by remember {
+        val saved = preferences.getString("file_sort", null)
+        mutableStateOf(BrowserSort.entries.firstOrNull { it.name == saved } ?: BrowserSort.NAME)
+    }
+    val modifiedFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
 
     var stack by remember(treeUri, startDocId) { mutableStateOf(listOf(startDocId to startTitle)) }
     val current = stack.last()
     var entries by remember(current) { mutableStateOf<List<FileEntry>>(emptyList()) }
+    var loadedKey by remember(current) { mutableStateOf(-1) }
+    var searching by remember(current) { mutableStateOf(false) }
+    var query by remember(current) { mutableStateOf("") }
+    val visibleEntries = remember(entries, query) { filterFiles(entries, query) }
     var loading by remember(current) { mutableStateOf(true) }
     var message by remember(current) { mutableStateOf<String?>(null) }
     var textView by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
     var refreshKey by remember { mutableStateOf(0) }
-    val mediaFormats = remember(current, refreshKey) { mutableStateMapOf<String, ArchiveFormat?>() }
+    val probedFormats = remember(current, refreshKey) { mutableStateMapOf<String, ArchiveFormat?>() }
     var clipboard by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
     var selection by remember(current) { mutableStateOf<FileSelection?>(null) }
-    val selectedItems = selection?.items(entries).orEmpty()
-    val listState = key(current) { rememberLazyListState() }
+    val selectedItems = remember(selection, visibleEntries) { selection?.items(visibleEntries).orEmpty() }
+    val listState = key(current, sort, query) { rememberLazyListState() }
     val selecting = selection != null
     var actionItem by remember { mutableStateOf<FileEntry?>(null) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
@@ -367,20 +378,25 @@ fun FileBrowserScreen(
     var showNewFolder by remember { mutableStateOf(false) }
     var busyText by remember { mutableStateOf<String?>(null) }
     val extractState by ExtractStatus.state.collectAsState()
-    var lastExtractTarget by remember { mutableStateOf<ArchiveFile?>(null) }
-    var passwordPromptTarget by remember { mutableStateOf<ArchiveFile?>(null) }
+    var lastExtractTarget by remember { mutableStateOf<ExtractRequest?>(null) }
+    var passwordPromptTarget by remember { mutableStateOf<ExtractRequest?>(null) }
+    var hideSummary by remember(extractState.batchSummary) { mutableStateOf(false) }
 
     var operation by remember { mutableStateOf<Job?>(null) }
 
     fun goBack() {
         when {
             selection != null -> selection = null
+            searching -> {
+                searching = false
+                query = ""
+            }
             stack.size > 1 -> stack = stack.dropLast(1)
             else -> onExit()
         }
     }
 
-    fun runOperation(label: String, block: suspend () -> Unit) {
+    fun runOperation(label: String, refresh: Boolean = true, block: suspend () -> Unit) {
         if (busyText != null) return
         busyText = "正在$label…"
         message = null
@@ -394,7 +410,7 @@ fun FileBrowserScreen(
                 message = "${label}失败：${e.message ?: e.javaClass.simpleName}"
             } finally {
                 busyText = null
-                refreshKey++
+                if (refresh) refreshKey++
             }
         }
     }
@@ -441,54 +457,70 @@ fun FileBrowserScreen(
         }
     }
 
-    fun startExtraction(target: ArchiveFile, password: String?) {
-        target.volumeIssue?.let {
-            message = it
-            return
-        }
+    fun startRequests(requests: List<ExtractRequest>) {
         if (ExtractStatus.state.value.running) {
             message = "已有解压任务在进行中"
             return
         }
-        val parentDocId = current.first
-        ExtractStatus.reset()
-        lastExtractTarget = target
-        ExtractService.start(
-            context,
-            ExtractRequest(
-                archiveName = target.name,
-                format = target.format,
-                volumeUris = target.volumes.map { it.uri }.ifEmpty { listOf(target.uri) },
-                password = password,
-                outputTreeUri = treeUri,
-                outputFolderName = VolumeResolver.baseName(target.name) + "_extracted",
-                outputParentDocId = parentDocId
-            )
-        )
-        message = null
-        scope.launch { listState.scrollToItem(0) }
+        val single = requests.singleOrNull()
+        if (single == null) ExtractService.startBatch(context, requests)
+        else ExtractService.start(context, single)
+        if (!ExtractStatus.state.value.running) {
+            // 清理中或系统拒绝启动服务时保留原选择，便于直接重试。
+            ExtractStatus.state.value.error?.let { message = it }
+            return
+        }
+        lastExtractTarget = single?.copy(password = null)
+        selection = null
+        searching = false
+        // 清空搜索后会得到一份新的列表状态，搜索前的列表无需再滚动。
+        if (query.isEmpty()) scope.launch { listState.scrollToItem(0) }
+        query = ""
     }
 
-    fun extractFromBrowser(item: FileEntry) {
-        val archives = entries.filter {
-            !it.isDir && VolumeResolver.isArchiveName(it.name)
-        }.map { e ->
-            ArchiveFile(
-                name = e.name,
-                uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, e.docId),
-                size = e.size,
-                format = VolumeResolver.formatFromName(e.name)
-            )
+    fun extractFromBrowser(items: List<FileEntry>, batch: Boolean = false) {
+        if (ExtractStatus.state.value.running) {
+            message = "已有解压任务在进行中"
+            return
         }
-        val grouped = VolumeResolver.groupFiles(archives)
-        val target = grouped.firstOrNull { g -> g.volumes.any { it.name == item.name } }
-            ?: ArchiveFile(
-                name = item.name,
-                uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, item.docId),
-                size = item.size,
-                format = mediaFormats[item.docId] ?: VolumeResolver.formatFromName(item.name)
-            )
-        startExtraction(target, PasswordVault.passwordFor(context, target.name))
+        val directory = entries
+        val cached = probedFormats.toMap()
+        runOperation("识别压缩包", refresh = false) {
+            val plan = withContext(Dispatchers.IO) {
+                planExtraction(directory, items) { entry ->
+                    // 单项菜单保留“尝试解压”，批量模式只接受探测成功的伪装包。
+                    when {
+                        !batch -> cached[entry.docId] ?: ArchiveFormat.UNKNOWN
+                        entry.docId in cached -> cached[entry.docId]
+                        else -> SafFileRepository.detectMediaArchive(
+                            context, SafBrowser.docUri(treeUri, entry.docId), entry.name
+                        )
+                    }
+                }
+            }
+            if (plan.targets.isEmpty()) {
+                message = plan.firstIssue ?: "所选项目中没有可以解压的文件"
+                return@runOperation
+            }
+            val requests = withContext(Dispatchers.IO) {
+                plan.targets.map { target ->
+                    currentCoroutineContext().ensureActive()
+                    ExtractRequest(
+                        archiveName = target.name,
+                        format = target.format,
+                        volumeUris = target.parts.map { SafBrowser.docUri(treeUri, it.docId) },
+                        password = PasswordVault.passwordFor(context, target.name),
+                        outputTreeUri = treeUri,
+                        outputFolderName = VolumeResolver.baseName(target.name) + "_extracted",
+                        outputParentDocId = current.first
+                    )
+                }
+            }
+            if (plan.skipped > 0) {
+                message = "已跳过 ${plan.skipped} 项。" + (plan.firstIssue ?: "文件夹和普通文件不会解压。")
+            }
+            startRequests(requests)
+        }
     }
 
     fun shareEntries(items: List<FileEntry>) {
@@ -512,12 +544,14 @@ fun FileBrowserScreen(
         }
     }
 
-    LaunchedEffect(current, refreshKey) {
+    LaunchedEffect(current, refreshKey, sort) {
         loading = true
+        val cached = entries.takeIf { loadedKey == refreshKey }
         val result = withContext(Dispatchers.IO) {
-            runCatching { SafBrowser.listChildren(context, treeUri, current.first) }
+            runCatching { (cached ?: SafBrowser.listChildren(context, treeUri, current.first)).sortedWith(sort.order) }
         }
         entries = result.getOrDefault(emptyList())
+        if (result.isSuccess) loadedKey = refreshKey
         result.exceptionOrNull()?.let {
             message = "读取目录失败：${it.message ?: it.javaClass.simpleName}"
         }
@@ -527,9 +561,10 @@ fun FileBrowserScreen(
         loading = false
     }
 
-    // 从文件浏览器发起的解压完成后刷新当前目录，显示新生成的文件夹
-    LaunchedEffect(extractState.done) {
-        if (extractState.done && extractState.outputTreeUri == treeUri) refreshKey++
+    // 队列末项失败或用户中途取消时，前面已生成的文件夹也要可见。
+    LaunchedEffect(extractState.done, extractState.batchSummary) {
+        if (extractState.batchSummary.isNotBlank() ||
+            (extractState.done && extractState.outputTreeUri == treeUri)) refreshKey++
     }
 
     // 文本查看页
@@ -575,7 +610,11 @@ fun FileBrowserScreen(
                     )
                     if (selecting || stack.size > 1) {
                         Text(
-                            if (selecting) current.second else "上一级：${stack[stack.size - 2].second}",
+                            when {
+                                selecting && query.isNotBlank() -> "搜索「$query」· ${visibleEntries.size} 项"
+                                selecting -> current.second
+                                else -> "上一级：${stack[stack.size - 2].second}"
+                            },
                             color = Color.White.copy(alpha = 0.8f),
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
@@ -583,18 +622,19 @@ fun FileBrowserScreen(
                         )
                     }
                 }
-                if (entries.isNotEmpty()) {
+                if (visibleEntries.isNotEmpty() || selecting) {
                     TextButton(
                         onClick = {
-                            selection = selection?.toggleAll(entries) ?: FileSelection()
+                            focus.clearFocus()
+                            selection = selection?.toggleAll(visibleEntries) ?: FileSelection()
                             message = null
                         },
-                        enabled = !loading
+                        enabled = !loading && visibleEntries.isNotEmpty()
                     ) {
                         Text(
                             when {
                                 !selecting -> "多选"
-                                selectedItems.size == entries.size -> "取消全选"
+                                selectedItems.size == visibleEntries.size -> "取消全选"
                                 else -> "全选"
                             },
                             color = Color.White,
@@ -605,12 +645,38 @@ fun FileBrowserScreen(
             }
         }
 
+        if (!selecting) {
+            BrowserTools(
+                searching = searching,
+                query = query,
+                onQuery = { query = it },
+                onToggleSearch = {
+                    searching = !searching
+                    query = ""
+                    message = null
+                },
+                sort = sort,
+                onSort = {
+                    sort = it
+                    preferences.edit().putString("file_sort", it.name).apply()
+                },
+                onNewFolder = { showNewFolder = true },
+                loading = loading
+            )
+        }
+
         if (selecting) {
             val hasItems = selectedItems.isNotEmpty() && !loading
             Row(
                 modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                TextButton(
+                    onClick = { extractFromBrowser(selectedItems, batch = true) },
+                    enabled = hasItems && !extractState.running,
+                    contentPadding = PaddingValues(horizontal = 4.dp),
+                    modifier = Modifier.weight(1f)
+                ) { Text("批量解压", fontWeight = FontWeight.SemiBold) }
                 TextButton(
                     onClick = { copyToClipboard(selectedItems) },
                     enabled = hasItems,
@@ -621,7 +687,7 @@ fun FileBrowserScreen(
                     onClick = { shareEntries(selectedItems) },
                     enabled = hasItems && !hasFolder,
                     modifier = Modifier.weight(1f)
-                ) { Text(if (hasFolder) "仅分享文件" else "分享") }
+                ) { Text(if (hasFolder) "分享文件" else "分享") }
                 TextButton(
                     onClick = { deleteTargets = selectedItems },
                     enabled = hasItems,
@@ -681,8 +747,14 @@ fun FileBrowserScreen(
             val outDocId = st.outputUri?.let { uri ->
                 runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
             }
-            val showDone = st.done && st.outputTreeUri == treeUri && entries.any { it.docId == outDocId }
-            if (!selecting && (st.running || showDone || st.error != null || st.stage == "已取消")) {
+            val hasSummary = st.batchSummary.isNotBlank()
+            val showDone = !hasSummary && st.done && st.outputTreeUri == treeUri && entries.any { it.docId == outDocId }
+            val showStatus = when {
+                st.running -> true
+                hasSummary -> !hideSummary
+                else -> showDone || st.error != null || st.stage == "已取消"
+            }
+            if (!selecting && showStatus) {
                 item {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -699,7 +771,8 @@ fun FileBrowserScreen(
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    st.stage,
+                                    if (st.running && st.batchTotal > 1) "第 ${st.batchIndex}/${st.batchTotal} 个 · ${st.stage}"
+                                    else st.stage,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f)
@@ -711,9 +784,22 @@ fun FileBrowserScreen(
                                         color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.Bold
                                     )
+                                } else if (hasSummary) {
+                                    TextButton(onClick = { hideSummary = true }) { Text("收起") }
                                 }
                             }
+                            if (hasSummary) {
+                                Text(st.batchSummary, style = MaterialTheme.typography.bodySmall)
+                            }
                             if (st.running) {
+                                if (st.batchTotal > 1) {
+                                    Text(
+                                        st.archiveName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                                 LinearProgressIndicator(
                                     progress = { st.percent / 100f },
                                     modifier = Modifier
@@ -732,7 +818,7 @@ fun FileBrowserScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            st.error?.let { err ->
+                            if (!hasSummary) st.error?.let { err ->
                                 Text(
                                     err,
                                     style = MaterialTheme.typography.bodySmall,
@@ -741,7 +827,7 @@ fun FileBrowserScreen(
                                 if (err.contains("密码") || err.contains("password", ignoreCase = true)) {
                                     TextButton(onClick = {
                                         val target = lastExtractTarget
-                                        if (target != null) {
+                                        if (target != null && target.archiveName == st.archiveName) {
                                             passwordPromptTarget = target
                                         } else {
                                             message = "请返回首页重新选择压缩包并输入密码"
@@ -749,7 +835,7 @@ fun FileBrowserScreen(
                                     }) { Text("输入密码重试") }
                                 }
                             }
-                            if (st.done) {
+                            if (showDone) {
                                 Text(
                                     "已输出到：${st.outputFolderName}",
                                     style = MaterialTheme.typography.bodySmall
@@ -766,6 +852,7 @@ fun FileBrowserScreen(
                                     ) { Text("打开解压结果") }
                                 }
                             }
+                            if (showDone || hasSummary) ExtractedApkActions(st, onInstallApk)
                             if (st.running) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(
@@ -777,7 +864,7 @@ fun FileBrowserScreen(
                                         onClick = { ExtractService.cancel(context) },
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier.weight(1f).height(38.dp)
-                                    ) { Text("取消解压") }
+                                    ) { Text(if (st.batchTotal > 1) "取消队列" else "取消解压") }
                                 }
                             }
                         }
@@ -785,15 +872,6 @@ fun FileBrowserScreen(
                 }
             }
 
-            if (!selecting) {
-                item {
-                    OutlinedButton(
-                        onClick = { showNewFolder = true },
-                        enabled = !loading,
-                        shape = RoundedCornerShape(12.dp)
-                    ) { Text("新建文件夹") }
-                }
-            }
             if (loading) {
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -802,10 +880,10 @@ fun FileBrowserScreen(
                         Text("正在读取目录…", style = MaterialTheme.typography.bodySmall)
                     }
                 }
-            } else if (entries.isEmpty()) {
+            } else if (visibleEntries.isEmpty()) {
                 item {
                     Text(
-                        "这个文件夹是空的",
+                        if (entries.isEmpty()) "这个文件夹是空的" else "当前文件夹没有匹配的项目",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(4.dp)
@@ -813,20 +891,20 @@ fun FileBrowserScreen(
                 }
             }
 
-            items(entries, key = { it.docId }) { entry ->
+            items(visibleEntries, key = { it.docId }) { entry ->
                 val checked = selection?.ids?.contains(entry.docId) == true
-                // 只探测可见的媒体文件，滚动回来复用本次目录的探测结果。
-                if (!entry.isDir && !loading && VolumeResolver.isMediaName(entry.name)) {
+                // 只探测可见候选文件，滚动回来复用本次目录的探测结果。
+                if (!entry.isDir && !loading && VolumeResolver.isProbeCandidate(entry.name)) {
                     LaunchedEffect(entry, refreshKey) {
-                        if (entry.docId !in mediaFormats) {
-                            mediaFormats[entry.docId] = withContext(Dispatchers.IO) {
-                                SafFileRepository.detectMediaArchive(context, SafBrowser.docUri(treeUri, entry.docId))
+                        if (entry.docId !in probedFormats) {
+                            probedFormats[entry.docId] = withContext(Dispatchers.IO) {
+                                SafFileRepository.detectMediaArchive(context, SafBrowser.docUri(treeUri, entry.docId), entry.name)
                             }
                         }
                     }
                 }
-                val mediaFormat = mediaFormats[entry.docId]
-                val canExtract = !entry.isDir && (mediaFormat != null || VolumeResolver.isArchiveName(entry.name))
+                val detected = probedFormats[entry.docId]
+                val canExtract = !entry.isDir && (detected != null || VolumeResolver.isArchiveName(entry.name))
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -857,6 +935,7 @@ fun FileBrowserScreen(
                             },
                             onLongClickLabel = "多选",
                             onLongClick = {
+                                focus.clearFocus()
                                 message = null
                                 selection = (selection ?: FileSelection()).toggle(entry.docId)
                             }
@@ -904,11 +983,18 @@ fun FileBrowserScreen(
                                 if (selecting) {
                                     if (entry.isDir) "文件夹" else formatFileSize(entry.size)
                                 } else if (entry.isDir) "文件夹 · 点击进入"
-                                else if (mediaFormat != null) "${formatFileSize(entry.size)} · 内含 ${mediaFormat.label} 压缩包"
+                                else if (detected != null) "${formatFileSize(entry.size)} · 内含 ${detected.label} 压缩包"
                                 else "${formatFileSize(entry.size)} · ${fileHint(entry)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            if (sort == BrowserSort.TIME && entry.modified > 0) {
+                                Text(
+                                    remember(entry.modified) { modifiedFormat.format(Date(entry.modified)) },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                         if (selecting) {
                             Checkbox(checked = checked, onCheckedChange = null)
@@ -921,7 +1007,7 @@ fun FileBrowserScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
-                                        .clickable { extractFromBrowser(entry) }
+                                        .clickable { extractFromBrowser(listOf(entry)) }
                                         .padding(horizontal = 8.dp, vertical = 6.dp)
                                 )
                             }
@@ -972,15 +1058,15 @@ fun FileBrowserScreen(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val media = VolumeResolver.isMediaName(item.name)
-                    if (!item.isDir && (VolumeResolver.isArchiveName(item.name) || media)) {
+                    val candidate = VolumeResolver.isProbeCandidate(item.name)
+                    if (!item.isDir && (VolumeResolver.isArchiveName(item.name) || candidate)) {
                         TextButton(
                             onClick = {
                                 actionItem = null
-                                extractFromBrowser(item)
+                                extractFromBrowser(listOf(item))
                             },
                             modifier = Modifier.fillMaxWidth()
-                        ) { Text(if (media && mediaFormats[item.docId] == null) "尝试解压" else "解压") }
+                        ) { Text(if (candidate && probedFormats[item.docId] == null) "尝试解压" else "解压") }
                     }
                     if (!item.isDir) {
                         TextButton(
@@ -1126,14 +1212,14 @@ fun FileBrowserScreen(
 
     // 需要密码时重试
     passwordPromptTarget?.let { target ->
-        var pwd by remember(target.uri) { mutableStateOf("") }
+        var pwd by remember(target.volumeUris) { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { passwordPromptTarget = null },
             title = { Text("输入密码") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "压缩包：${target.name}",
+                        "压缩包：${target.archiveName}",
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
@@ -1153,7 +1239,7 @@ fun FileBrowserScreen(
                     val p = pwd.trim()
                     if (p.isNotEmpty()) {
                         passwordPromptTarget = null
-                        startExtraction(target, p)
+                        startRequests(listOf(target.copy(password = p)))
                     }
                 }) { Text("开始解压") }
             },
@@ -1161,6 +1247,62 @@ fun FileBrowserScreen(
                 TextButton(onClick = { passwordPromptTarget = null }) { Text("取消") }
             }
         )
+    }
+}
+
+@Composable
+private fun BrowserTools(
+    searching: Boolean,
+    query: String,
+    onQuery: (String) -> Unit,
+    onToggleSearch: () -> Unit,
+    sort: BrowserSort,
+    onSort: (BrowserSort) -> Unit,
+    onNewFolder: () -> Unit,
+    loading: Boolean
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (searching) {
+            val requester = remember { FocusRequester() }
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQuery,
+                singleLine = true,
+                placeholder = { Text("搜索当前文件夹") },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f).focusRequester(requester)
+            )
+            LaunchedEffect(requester) { requester.requestFocus() }
+            TextButton(onClick = onToggleSearch) { Text("取消") }
+        } else {
+            OutlinedButton(
+                onClick = onNewFolder,
+                enabled = !loading,
+                contentPadding = PaddingValues(horizontal = 12.dp),
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("新建文件夹") }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = onToggleSearch) { Text("搜索") }
+            Box {
+                var expanded by remember { mutableStateOf(false) }
+                TextButton(onClick = { expanded = true }) { Text(sort.label) }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    BrowserSort.entries.forEach { option ->
+                        DropdownMenuItem(
+                            text = { Text(option.description) },
+                            onClick = {
+                                expanded = false
+                                onSort(option)
+                            },
+                            modifier = Modifier.semantics { selected = sort == option }
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

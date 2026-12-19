@@ -33,7 +33,7 @@ object SafFileRepository {
                 val name = cursor.getString(1) ?: continue
                 val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, cursor.getString(0) ?: continue)
                 val format = when {
-                    VolumeResolver.isMediaName(name) -> detectMediaArchive(context, uri) ?: continue
+                    VolumeResolver.isProbeCandidate(name) -> detectMediaArchive(context, uri, name) ?: continue
                     VolumeResolver.isArchiveName(name) -> ArchiveFormat.UNKNOWN
                     else -> continue
                 }
@@ -43,12 +43,12 @@ object SafFileRepository {
         return VolumeResolver.groupFiles(raw)
     }
 
-    /** 同时只打开一个媒体文件。云端或管道文件无法随机读取时，文件页仍提供手动尝试解压。 */
-    suspend fun detectMediaArchive(context: Context, uri: Uri): ArchiveFormat? = probeSlot.withPermit {
+    /** 同时只探测一个文件。云端或管道文件无法随机读取时，文件页仍提供手动尝试解压。 */
+    suspend fun detectMediaArchive(context: Context, uri: Uri, name: String? = null): ArchiveFormat? = probeSlot.withPermit {
         try {
             val descriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: return@withPermit null
             ParcelFileDescriptor.AutoCloseInputStream(descriptor).use {
-                MediaArchiveDetector.detect(it.channel)?.format
+                MediaArchiveDetector.detect(it.channel, name)?.format
             }
         } catch (_: Exception) {
             null
@@ -97,12 +97,14 @@ object SafOutput {
             ?: DocumentsContract.getTreeDocumentId(treeUri)
         val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
 
+        val files = sourceDir.walkTopDown().onFail { _, error -> throw error }.filter { it.isFile }
+        val total = files.sumOf { it.length() }
+        StorageCheck.checkOutput(context, treeUri, total)
+
         // 始终新建输出目录。即使关闭两项自动清理，也不复用上次的同名文件。
         val title = availableName(childNames(resolver, treeUri, rootDocId), folderName, true)
         val outDocUri = create(resolver, parentDocUri, title, directory = true)
         val dirs = linkedMapOf("" to outDocUri)
-        val files = sourceDir.walkTopDown().onFail { _, error -> throw error }.filter { it.isFile }
-        val total = files.sumOf { it.length() }
         val buffer = ByteArray(64 * 1024)
         var written = 0L
         var count = 0

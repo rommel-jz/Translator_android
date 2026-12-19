@@ -80,8 +80,11 @@ object ArchiveFixtures {
         }
     }
 
+    // 默认 XZ 编码器的工作区超过小堆预算。只调整测试样本的编码参数，解码仍走应用原路径。
+    private val smallHeap = Runtime.getRuntime().maxMemory() < 128L * 1024 * 1024
+
     /** 用 Commons Compress 生成 7Z */
-    fun write7z(file: File, entries: Map<String, ByteArray>, dictionarySize: Int? = null) {
+    fun write7z(file: File, entries: Map<String, ByteArray>, dictionarySize: Int? = if (smallHeap) 256 * 1024 else null) {
         file.parentFile?.mkdirs()
         SevenZOutputFile(file).use { out ->
             if (dictionarySize != null) {
@@ -136,9 +139,10 @@ object ArchiveFixtures {
     fun writeCompressedStream(file: File, compressorName: String, data: ByteArray) {
         file.parentFile?.mkdirs()
         file.outputStream().buffered().use { os ->
-            CompressorStreamFactory()
-                .createCompressorOutputStream(compressorName, os)
-                .use { it.write(data) }
+            val stream = if (smallHeap && compressorName == CompressorStreamFactory.XZ) {
+                XZCompressorOutputStream(os, 0)
+            } else CompressorStreamFactory().createCompressorOutputStream(compressorName, os)
+            stream.use { it.write(data) }
         }
     }
 
@@ -189,7 +193,7 @@ object ArchiveFixtures {
      */
     fun writeXzZip64Prefixed(file: File, prefix: ByteArray, entryName: String, data: ByteArray) {
         val compressed = ByteArrayOutputStream().also { bos ->
-            XZCompressorOutputStream(bos).use { it.write(data) }
+            XZCompressorOutputStream(bos, if (smallHeap) 0 else 6).use { it.write(data) }
         }.toByteArray()
         val nameBytes = entryName.toByteArray(Charsets.UTF_8)
         val crc = CRC32().apply { update(data) }.value

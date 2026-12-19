@@ -3,73 +3,92 @@ package com.rommel.translator.prefs
 import android.content.Context
 import android.net.Uri
 import com.rommel.translator.archive.ArchiveFormat
+import com.rommel.translator.archive.BatchProgress
 import com.rommel.translator.archive.ExtractRequest
+import com.rommel.translator.archive.InstallCleanup
+import com.rommel.translator.archive.SourceCleanup
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
-/**
- * 持久化解压任务：
- * - 开始解压时保存
- * - 正常完成/取消/失败时清除
- * - 如果应用被系统杀掉，重新打开应用时可以自动继续
- */
-object PendingExtractStore {
+/** Intent 仅携带任务 ID。清单只写一次，进度单独存放，避免批量解压时反复序列化全部 URI。 */
+internal object PendingExtractStore {
+    private const val LEGACY = "single"
+    private fun store(context: Context) = context.getSharedPreferences("extract_pending", Context.MODE_PRIVATE)
+    private fun cursor(context: Context) = context.getSharedPreferences("extract_cursor", Context.MODE_PRIVATE)
 
-    private const val PREFS = "extract_pending"
-    private const val KEY = "pending"
-
-    fun save(context: Context, request: ExtractRequest) {
-        val obj = JSONObject().apply {
-            put("archiveName", request.archiveName)
-            put("format", request.format.name)
-            val volumes = JSONArray()
-            request.volumeUris.forEach { volumes.put(it.toString()) }
-            put("volumes", volumes)
-            if (request.password != null) put("password", request.password)
-            put("outputTreeUri", request.outputTreeUri.toString())
-            put("outputFolderName", request.outputFolderName)
-            if (request.outputParentDocId != null) put("outputParentDocId", request.outputParentDocId)
-        }
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY, obj.toString())
-            .apply()
+    data class Batch(
+        val requests: List<ExtractRequest>, val progress: BatchProgress,
+        val deleteSources: Boolean, val cleanupAfterInstall: Boolean
+    )
+    fun currentId(context: Context): String? {
+        val prefs = store(context)
+        return if (prefs.contains("pending")) prefs.getString("id", LEGACY) else null
     }
 
-    fun load(context: Context): ExtractRequest? {
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY, null) ?: return null
-        return runCatching {
-            val obj = JSONObject(raw)
-            val arr = obj.getJSONArray("volumes")
-            val volumes = (0 until arr.length()).mapNotNull { i ->
-                arr.optString(i, "").takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
-            }
-            if (volumes.isEmpty()) return null
+    fun save(context: Context, requests: List<ExtractRequest>): String {
+        val id = UUID.randomUUID().toString()
+        val array = JSONArray()
+        requests.forEach { request ->
+            array.put(JSONObject().apply {
+                put("archiveName", request.archiveName)
+                put("format", request.format.name)
+                put("volumes", JSONArray(request.volumeUris.map(Uri::toString)))
+                put("password", request.password)
+                put("outputTreeUri", request.outputTreeUri.toString())
+                put("outputFolderName", request.outputFolderName)
+                put("outputParentDocId", request.outputParentDocId)
+                put("allowAutoInstall", request.allowAutoInstall)
+            })
+        }
+        store(context).edit().putString("pending", array.toString()).putString("id", id)
+            .putBoolean("deleteSources", SourceCleanup.enabled(context))
+            .putBoolean("cleanupAfterInstall", InstallCleanup.enabled(context))
+            .apply()
+        return id
+    }
+
+    fun checkpoint(context: Context, id: String, progress: BatchProgress) {
+        cursor(context).edit().putString("id", id).putInt("completed", progress.completed)
+            .putInt("failed", progress.failed).putInt("partial", progress.partial)
+            .putString("details", JSONArray(progress.details).toString()).commit()
+    }
+
+    fun load(context: Context, id: String): Batch? {
+        if (currentId(context) != id) return null
+        val raw = store(context).getString("pending", null) ?: return null
+        val array = if (id == LEGACY) JSONArray().put(JSONObject(raw)) else JSONArray(raw)
+        val requests = (0 until array.length()).map { index ->
+            val obj = array.getJSONObject(index)
+            val volumes = obj.getJSONArray("volumes")
+            require(volumes.length() > 0)
             ExtractRequest(
                 archiveName = obj.getString("archiveName"),
-                format = runCatching {
-                    ArchiveFormat.valueOf(obj.getString("format"))
-                }.getOrDefault(ArchiveFormat.UNKNOWN),
-                volumeUris = volumes,
-                password = if (obj.has("password") && !obj.isNull("password")) {
-                    obj.getString("password").takeIf { it.isNotEmpty() }
-                } else {
-                    null
-                },
+                format = ArchiveFormat.valueOf(obj.getString("format")),
+                volumeUris = (0 until volumes.length()).map { Uri.parse(volumes.getString(it)) },
+                password = obj.optString("password").takeIf { it.isNotEmpty() },
                 outputTreeUri = Uri.parse(obj.getString("outputTreeUri")),
                 outputFolderName = obj.getString("outputFolderName"),
-                outputParentDocId = if (obj.has("outputParentDocId") && !obj.isNull("outputParentDocId")) {
-                    obj.getString("outputParentDocId").takeIf { it.isNotEmpty() }
-                } else {
-                    null
-                }
+                outputParentDocId = obj.optString("outputParentDocId").takeIf { it.isNotEmpty() },
+                allowAutoInstall = obj.optBoolean("allowAutoInstall", false)
             )
-        }.getOrNull()
+        }
+        val saved = cursor(context)
+        val progress = if (saved.getString("id", null) == id) {
+            val details = JSONArray(saved.getString("details", "[]"))
+            BatchProgress(
+                saved.getInt("completed", 0), saved.getInt("failed", 0), saved.getInt("partial", 0),
+                (0 until details.length()).map { details.getString(it) }
+            )
+        } else BatchProgress()
+        val prefs = store(context)
+        return Batch(requests, progress, prefs.getBoolean("deleteSources", false),
+            prefs.getBoolean("cleanupAfterInstall", false))
     }
 
-    fun clear(context: Context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .remove(KEY)
-            .apply()
+    fun clear(context: Context, id: String) {
+        if (currentId(context) != id) return
+        store(context).edit().clear().apply()
+        cursor(context).edit().clear().apply()
     }
 }

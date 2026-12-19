@@ -25,8 +25,8 @@ android {
         applicationId = "com.rommel.translator"
         minSdk = 26
         targetSdk = 34
-        versionCode = 33
-        versionName = "0.21.1"
+        versionCode = 34
+        versionName = "0.21.2"
     }
 
     signingConfigs {
@@ -88,6 +88,7 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
     // 解压引擎：ZIP（含加密/分卷）、7z/tar/gz/bz2/xz、RAR

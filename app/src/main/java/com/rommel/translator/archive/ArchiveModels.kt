@@ -52,7 +52,8 @@ data class ExtractRequest(
     val outputTreeUri: Uri,
     val outputFolderName: String,
     /** 输出父文件夹（SAF 目录树内部的子文件夹 docId）；为空表示输出到目录树根目录 */
-    val outputParentDocId: String? = null
+    val outputParentDocId: String? = null,
+    val allowAutoInstall: Boolean = true
 )
 
 /** 后台解压进度状态（界面与服务共享） */
@@ -71,5 +72,28 @@ data class ExtractState(
     val foundPassword: String? = null,
     /** 本次解压的压缩包名与源文件 URI（用于完成后删除压缩包等操作） */
     val archiveName: String = "",
-    val sourceUris: List<Uri> = emptyList()
+    val sourceUris: List<Uri> = emptyList(),
+    val batchIndex: Int = 0,
+    val batchTotal: Int = 0,
+    val batchSummary: String = "",
+    val apks: List<ExtractedApk> = emptyList(),
+    val apkCount: Int = 0,
+    val autoInstallPending: Boolean = false
 )
+
+data class ExtractedApk(
+    val uri: String, val name: String, val size: Long, val modified: Long,
+    val folder: String, val rootUri: String
+)
+
+/** 两个同名压缩包可能来自不同目录，按发布的实际目录移除对应快捷入口。 */
+internal fun ExtractState.afterOutputCleanup(root: String): ExtractState {
+    if (running) return this
+    if (batchTotal <= 1 && outputUri?.toString() == root) return ExtractState()
+    val remaining = apks.filterNot { it.rootUri == root }
+    if (remaining.size == apks.size) return this
+    return copy(
+        apks = remaining, apkCount = (apkCount - (apks.size - remaining.size)).coerceAtLeast(0),
+        autoInstallPending = false
+    )
+}

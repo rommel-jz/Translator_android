@@ -84,7 +84,7 @@ object ArchivePreviewer {
                 }
                 ArchiveFormat.TAR -> listTar(source, result)
                 ArchiveFormat.GZIP, ArchiveFormat.BZIP2, ArchiveFormat.XZ ->
-                    result.add(-1L) { VolumeResolver.baseName(displayName) }
+                    result.add(-1L) { VolumeResolver.streamFileName(displayName) }
                 ArchiveFormat.UNKNOWN ->
                     throw IllegalStateException("无法识别的压缩格式（文件头不是常见压缩格式，可能已损坏或为特殊伪装包）")
             }
