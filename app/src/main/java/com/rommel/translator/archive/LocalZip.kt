@@ -49,26 +49,35 @@ internal object LocalZip {
             onProgress(if (resume) "核对已完成文件" else label, req.archiveName, 0)
             var last = -1
             var lastStage = ""
-            fun report(stage: String, name: String, done: Long, total: Long, finalCheck: Boolean) {
+            var partialBytes = 0L
+            fun report(stage: String, name: String, done: Long, total: Long, percent: Int) {
                 onBytes(done, total)
-                val ratio = done.toDouble() / total.coerceAtLeast(1L)
-                val percent = if (finalCheck) 80 + (ratio * 19).toInt() else (ratio * 80).toInt()
                 if (percent != last || stage != lastStage) {
                     last = percent
                     lastStage = stage
                     onProgress(stage, name, percent)
                 }
             }
+            // 前 80% 同时计入已有临时内容的核对和正式写入，重写条目时进度不会退回 0。
+            fun writePercent(done: Long, offset: Long = partialBytes): Int {
+                val bytes = (zip.totalSize.toDouble() + partialBytes).coerceAtLeast(1.0)
+                return (80.0 * (done.toDouble() + offset) / bytes).toInt()
+            }
             val result = publisher.run(
                 identity, checkActive,
                 onDirectory = { title, path -> log.directory(title, Uri.parse(path)) },
                 onFile = { entry -> log.add(entry); onFile(entry) },
                 onIncomplete = { log.incompleteFile(Uri.parse(it)) },
+                onCheckPartial = { name, done, total ->
+                    partialBytes = total
+                    report("核对中断文件", name, done, total, writePercent(done, 0))
+                },
                 onVerify = { name, done, total, restoring ->
-                    report(if (restoring) "核对已完成文件" else "核对解压结果", name, done, total, !restoring)
+                    if (restoring) report("核对已完成文件", name, done, total, writePercent(done))
+                    else report("核对解压结果", name, done, total, 80 + (19.0 * done / total.coerceAtLeast(1L)).toInt())
                 }
             ) { name, done, total ->
-                report(label, name, done, total, false)
+                report(label, name, done, total, writePercent(done))
             }
             zip to result
         }

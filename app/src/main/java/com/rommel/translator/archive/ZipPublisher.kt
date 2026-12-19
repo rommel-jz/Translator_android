@@ -1,6 +1,7 @@
 package com.rommel.translator.archive
 
 import java.io.DataInputStream
+import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
@@ -15,7 +16,8 @@ internal interface ZipDestination {
     fun childNames(parent: String): Set<String>
     fun isDirectory(uri: String): Boolean
     fun exists(uri: String): Boolean
-    fun create(uri: String, directory: Boolean)
+    /** 只能返回实际新建的同级文档，可能与请求的名称不同。 */
+    fun create(uri: String, directory: Boolean): String
     fun snapshot(uri: String): TrackedFile?
     fun input(uri: String): InputStream
     fun output(uri: String): OutputStream
@@ -39,6 +41,7 @@ internal class ZipPublisher(
         onDirectory: (String, String) -> Unit = { _, _ -> },
         onFile: (TrackedFile) -> Unit = {},
         onIncomplete: (String) -> Unit = {},
+        onCheckPartial: (String, Long, Long) -> Unit = { _, _, _ -> },
         onVerify: (String, Long, Long, Boolean) -> Unit = { _, _, _, _ -> },
         onProgress: (String, Long, Long) -> Unit
     ): Result {
@@ -52,11 +55,16 @@ internal class ZipPublisher(
         val items = source.entries.associateBy { it.path }
         var done = 0L
         var pending = state?.pending
+        fun createDirectory(uri: String, path: String) {
+            val actual = target.create(uri, true)
+            // 检查与创建之间仍可能出现冲突。仅登记系统刚刚创建的目录，以便手动清理。
+            onDirectory(title, actual)
+            if (actual != uri) changed(path)
+        }
         checkActive()
         if (state == null) {
             target.checkSpace(source.totalSize)
-            target.create(root, true)
-            onDirectory(title, root)
+            createDirectory(root, title)
             checkpoint.start(ZipCheckpoint.Header(key, root, title))
         } else {
             check(root == state.header.rootUri && directoryExists(root)) { "续解目录已移动或不可访问，已保留原包" }
@@ -64,26 +72,35 @@ internal class ZipPublisher(
         }
         val previous = pending?.let { part ->
             val item = items[part.path] ?: changed(part.path)
-            checkPartial(root, part, item, checkActive)
+            checkPartial(root, part, item, checkActive) { count, length ->
+                onCheckPartial(item.path, count, length)
+            }
         }
         try {
-            for (record in state?.records.orEmpty()) {
+            val records = state?.records.orEmpty()
+            fun resolve(record: ZipCheckpoint.Record): String {
                 checkActive()
                 val parent = directories[record.path.substringBeforeLast('/', "")] ?: changed(record.path)
                 val uri = target.child(parent, record.path.substringAfterLast('/'))
                 if (record.uri != uri) changed(record.path)
-                if (record.directory) {
-                    if (!directoryExists(uri)) changed(record.path)
-                    directories[record.path] = uri
-                    onDirectory(title, uri)
-                } else {
-                    val item = items[record.path] ?: changed(record.path)
-                    val file = target.snapshot(uri) ?: changed(record.path)
-                    if (file.modified != record.modified || file.size != record.size) changed(record.path)
-                    verify(file, item, checkActive) { onVerify(item.path, done + it, source.totalSize, true) }
-                    finished[record.path] = file
-                    done += file.size
-                }
+                return uri
+            }
+            // 先按原顺序核实目录。即使首个文件已移动，已确认的临时文件也有完整的父目录记录。
+            for (record in records) {
+                if (!record.directory) continue
+                val uri = resolve(record)
+                if (!directoryExists(uri)) changed(record.path)
+                directories[record.path] = uri
+                onDirectory(title, uri)
+            }
+            for (record in records) {
+                if (record.directory) continue
+                val item = items[record.path] ?: changed(record.path)
+                val file = target.snapshot(resolve(record)) ?: changed(record.path)
+                if (file.modified != record.modified || file.size != record.size) changed(record.path)
+                verify(file, item, checkActive) { onVerify(item.path, done + it, source.totalSize, true) }
+                finished[record.path] = file
+                done += file.size
             }
             val resumed = finished.size
             val partialSize = pending?.let { part ->
@@ -97,20 +114,15 @@ internal class ZipPublisher(
             } ?: 0L
             if (state != null) target.checkSpace((source.totalSize - done - partialSize).coerceAtLeast(0))
 
-            // SAF 可能拒绝查询不存在的文档。仅枚举上次已建的父目录，并为每个父目录查询一次。
-            val existingParents = if (state != null) directories.values.toHashSet() else emptySet()
-            val existingNames = mutableMapOf<String, Set<String>>()
             fun ensureDirectory(path: String): String {
                 directories[path]?.let { return it }
                 val parent = ensureDirectory(path.substringBeforeLast('/', ""))
                 val name = path.substringAfterLast('/')
                 val uri = target.child(parent, name)
                 checkActive()
-                if (parent in existingParents && name in existingNames.getOrPut(parent) { target.childNames(parent) }) {
-                    changed(path)
-                }
-                target.create(uri, true)
-                onDirectory(title, uri)
+                // 暂停或写入前一项期间可能有人新建同名目录，不能使用之前的目录列表。
+                if (childExists(parent, name, uri)) changed(path)
+                createDirectory(uri, path)
                 checkpoint.complete(ZipCheckpoint.Record(path, uri, true, 0, 0))
                 directories[path] = uri
                 return uri
@@ -171,6 +183,26 @@ internal class ZipPublisher(
         false
     }
 
+    private fun childExists(parent: String, name: String, uri: String): Boolean = try {
+        target.exists(uri)
+    } catch (e: IllegalArgumentException) {
+        // Android 14 的本地存储在 isChildDocument 中会将不存在的子文档包装为此异常。
+        if (e.message?.contains("FileNotFoundException") == true) false
+        else name in target.childNames(parent)
+    } catch (_: SecurityException) {
+        name in target.childNames(parent)
+    }
+
+    private fun openForCheck(uri: String, path: String) = try {
+        target.input(uri)
+    } catch (_: FileNotFoundException) {
+        changed(path)
+    } catch (_: SecurityException) {
+        changed(path)
+    } catch (_: IllegalArgumentException) {
+        changed(path)
+    }
+
     private fun verify(
         file: TrackedFile, item: DirectZip.Item, checkActive: () -> Unit,
         progress: (Long) -> Unit = {}
@@ -178,7 +210,7 @@ internal class ZipPublisher(
         if (item.directory || file.size != item.size) changed(item.path)
         val crc = CRC32()
         var count = 0L
-        target.input(file.uri).use { input ->
+        openForCheck(file.uri, item.path).use { input ->
             while (true) {
                 checkActive()
                 val n = input.read(buffer)
@@ -196,16 +228,23 @@ internal class ZipPublisher(
 
     /** 旧临时文件只读。确认路径、快照和内容前缀一致后，才可回收它占用的空间。 */
     private fun checkPartial(
-        root: String, part: ZipCheckpoint.Pending, item: DirectZip.Item, checkActive: () -> Unit
+        root: String, part: ZipCheckpoint.Pending, item: DirectZip.Item, checkActive: () -> Unit,
+        progress: (Long, Long) -> Unit
     ): TrackedFile? {
-        val file = target.snapshot(part.uri) ?: return null
         val parent = item.path.split('/').dropLast(1).fold(root, target::child)
+        val file = target.snapshot(part.uri) ?: run {
+            // 只有确认临时文件缺失才可从头写；同名目录或无法读取的文件都必须保留。
+            if (!directoryExists(parent) ||
+                target.childNames(parent).any { target.child(parent, it) == part.uri }) changed(item.path)
+            return null
+        }
         if (item.directory || file.size > item.size || !partName.matches(file.name) ||
             file.uri != target.child(parent, file.name)) changed(item.path)
+        if (file.size > 0) progress(0, file.size)
         if (file.size == item.size) {
-            verify(file, item, checkActive)
+            verify(file, item, checkActive) { progress(it, file.size) }
         } else if (file.size > 0L) {
-            DataInputStream(target.input(file.uri)).use { input ->
+            DataInputStream(openForCheck(file.uri, item.path)).use { input ->
                 var remaining = file.size
                 val compare = object : OutputStream() {
                     override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
@@ -217,6 +256,7 @@ internal class ZipPublisher(
                             input.readFully(buffer, 0, n)
                             for (i in 0 until n) if (buffer[i] != b[start + i]) changed(item.path)
                             remaining -= n
+                            progress(file.size - remaining, file.size)
                             if (remaining == 0L) throw PrefixMatched()
                             start += n
                         }
@@ -240,27 +280,18 @@ internal class ZipPublisher(
     ): TrackedFile {
         val name = item.path.substringAfterLast('/')
         val dest = target.child(parent, name)
-        fun destinationExists(): Boolean = try {
-            target.exists(dest)
-        } catch (e: IllegalArgumentException) {
-            // Android 14 的本地存储在 isChildDocument 中会将不存在的子文档包装为此异常。
-            if (e.message?.contains("FileNotFoundException") == true) false
-            else name in target.childNames(parent)
-        } catch (_: SecurityException) {
-            name in target.childNames(parent)
-        }
         val previous = partial.takeIf { pending != null }
-        if (pending != null && destinationExists()) {
+        if (childExists(parent, name, dest)) {
             // 重命名成功后、写完成记录前进程退出。仅接受同一待提交项的完整输出。
-            if (previous != null) changed(item.path)
+            if (pending == null || previous != null) changed(item.path)
             val existing = target.snapshot(dest) ?: changed(item.path)
-            verify(existing, item, checkActive)
+            verify(existing, item, checkActive, progress)
             return existing
         }
 
         fun rename(temp: String): TrackedFile {
             // 用户可能在暂停或写大文件期间放入同名项。改名前再查一次，避免 SAF 自动产生副本。
-            if (destinationExists()) changed(item.path)
+            if (childExists(parent, name, dest)) changed(item.path)
             val actual = target.publish(temp, dest)
             val file = target.snapshot(actual) ?: changed(item.path)
             if (actual != dest) {
@@ -285,7 +316,7 @@ internal class ZipPublisher(
         }
         val temp = target.child(parent, "yibox-${UUID.randomUUID()}.part")
         checkpoint.pending(ZipCheckpoint.Pending(item.path, temp))
-        target.create(temp, false)
+        if (target.create(temp, false) != temp) changed(item.path)
         val writtenCrc = CRC32()
         var written = 0L
         try {

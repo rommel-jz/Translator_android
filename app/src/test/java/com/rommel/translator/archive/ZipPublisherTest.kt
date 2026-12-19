@@ -22,6 +22,8 @@ class ZipPublisherTest {
     private var beforePublish: (File) -> Unit = {}
     private var renameCalls = 0
     private var missingQueryError: RuntimeException? = null
+    private var attemptedCollision = false
+    private var raceOnCreate: String? = null
     private val recorded = mutableListOf<TrackedFile>()
     private val incomplete = mutableListOf<String>()
     private class Killed : Error()
@@ -41,9 +43,17 @@ class ZipPublisherTest {
             if (!File(uri).exists()) throw SecurityException("无法确认不存在的文档属于目录树")
             return File(uri).isDirectory
         }
-        override fun create(uri: String, directory: Boolean) {
+        override fun create(uri: String, directory: Boolean): String {
+            if (directory && uri == raceOnCreate) {
+                File(uri).writeText("user")
+                val actual = File("$uri (1)")
+                check(actual.mkdir())
+                return actual.path
+            }
+            if (File(uri).exists()) attemptedCollision = true
             check(if (directory) File(uri).mkdir() else File(uri).createNewFile())
             created += uri
+            return uri
         }
         override fun snapshot(uri: String) = File(uri).takeIf { it.isFile }?.let {
             TrackedFile(uri, it.name, it.length(), it.lastModified())
@@ -137,6 +147,29 @@ class ZipPublisherTest {
         assertThrows(Killed::class.java) { extract { name, n -> if (name == "two" && n > 1) throw Killed() } }
     }
 
+    @Test fun `大文件续解时在重写前单独报告已有临时内容的校验进度`() {
+        val bytes = ByteArray(400000) { it.toByte() }
+        ArchiveFixtures.writeZip(zip, mapOf("large" to bytes))
+        assertThrows(Killed::class.java) { extract { _, count -> if (count >= 200000) throw Killed() } }
+        val length = File(log.read()!!.pending!!.uri).length()
+        var checked = -1L
+        var samples = 0
+        zip.inputStream().use { stream ->
+            val source = requireNotNull(DirectZip.open(stream.channel) {})
+            ZipPublisher(source, target, log).run(
+                "source", onCheckPartial = { name, count, total ->
+                    assertEquals("large", name)
+                    assertEquals(length, total)
+                    assertTrue(count in (checked + 1)..total)
+                    checked = count
+                    samples++
+                }
+            ) { _, _, _ -> assertEquals(length, checked) }
+        }
+        assertTrue(samples > 2)
+        assertArrayEquals(bytes, root.resolve("large").readBytes())
+    }
+
     @Test fun `校验前缀完成且读句柄关闭后才能打开写入流`() {
         interrupt()
         failOnConcurrentAccess = true
@@ -175,6 +208,16 @@ class ZipPublisherTest {
         }
         assertArrayEquals(byteArrayOf(8), root.resolve("one").readBytes())
         assertFalse(recorded.any { it.name == "one" })
+    }
+
+    @Test fun `写入后续条目时已完成文件被移走应提示变化且不再登记`() {
+        ArchiveFixtures.writeZip(zip, linkedMapOf("one" to byteArrayOf(1), "two" to byteArrayOf(2)))
+        val error = assertThrows(ZipOutputChanged::class.java) {
+            extract { name, n -> if (name == "two" && n == 2L) assertTrue(root.resolve("one").delete()) }
+        }
+        assertEquals("one", error.path)
+        assertFalse(recorded.any { it.name == "one" })
+        assertTrue(zip.isFile)
     }
 
     @Test fun `核对最后一个大文件期间先前文件被移走时必须保留原包`() {
@@ -242,6 +285,79 @@ class ZipPublisherTest {
         assertEquals(0, renameCalls)
         assertEquals("mine", root.resolve("file").readText())
         assertEquals(listOf("file"), root.list()!!.toList())
+    }
+
+    @Test fun `解压首个文件时新建后续同名目录不能触发系统自动编号`() {
+        ArchiveFixtures.writeZip(zip, linkedMapOf("one" to byteArrayOf(1), "later/child" to byteArrayOf(2)))
+        val mine = root.resolve("later")
+        assertThrows(ZipOutputChanged::class.java) {
+            extract { name, n -> if (name == "one" && n > 0) assertTrue(mine.mkdir()) }
+        }
+        assertFalse(attemptedCollision)
+        assertTrue(mine.list()!!.isEmpty())
+        assertTrue(zip.isFile)
+    }
+
+    @Test fun `系统在创建目录时另取名称应登记实际目录且不得继续写入`() {
+        ArchiveFixtures.writeZip(zip, linkedMapOf("later/child" to byteArrayOf(2)))
+        val mine = root.resolve("later")
+        raceOnCreate = mine.path
+        val logged = mutableListOf<String>()
+        zip.inputStream().use { stream ->
+            val source = requireNotNull(DirectZip.open(stream.channel) {})
+            assertThrows(ZipOutputChanged::class.java) {
+                ZipPublisher(source, target, log).run(
+                    "source", onDirectory = { _, uri -> logged += uri }
+                ) { _, _, _ -> }
+            }
+        }
+        assertEquals(listOf(root.path, root.resolve("later (1)").path), logged)
+        assertEquals(0, writes)
+        assertEquals("user", mine.readText())
+    }
+
+    @Test fun `已有同名大文件时应在创建临时文件之前停止`() {
+        ArchiveFixtures.writeZip(zip, linkedMapOf("one" to byteArrayOf(1), "later" to ByteArray(200000)))
+        val mine = root.resolve("later")
+        assertThrows(ZipOutputChanged::class.java) {
+            extract { name, n -> if (name == "one" && n > 0) mine.writeText("mine") }
+        }
+        assertEquals(1, writes)
+        assertEquals("mine", mine.readText())
+    }
+
+    @Test fun `续解期间新增目录时不得使用过期的子项列表`() {
+        ArchiveFixtures.writeZip(zip, linkedMapOf(
+            "one" to byteArrayOf(1), "a/child" to byteArrayOf(2), "b/child" to byteArrayOf(3)
+        ))
+        assertThrows(Killed::class.java) { extract { _, n -> if (n > 0) throw Killed() } }
+        assertThrows(ZipOutputChanged::class.java) {
+            extract { name, n -> if (name == "a/child" && n == 2L) root.resolve("b").writeText("user") }
+        }
+        assertFalse(attemptedCollision)
+        assertEquals("user", root.resolve("b").readText())
+    }
+
+    @Test fun `未完成文件变为目录时不能当作缺失文件续解并清理原包`() {
+        interrupt()
+        val temp = File(log.read()!!.pending!!.uri)
+        assertTrue(temp.delete())
+        assertTrue(temp.mkdir())
+        val mine = temp.resolve("mine").apply { writeText("new") }
+        writes = 0
+        assertThrows(ZipOutputChanged::class.java) { extract() }
+        assertEquals(0, writes)
+        assertTrue(incomplete.isEmpty())
+        assertEquals("new", mine.readText())
+        assertTrue(zip.isFile)
+    }
+
+    @Test fun `确实缺失的临时文件可从该条目开头恢复`() {
+        interrupt()
+        assertTrue(File(log.read()!!.pending!!.uri).delete())
+        missingQueryError = IllegalArgumentException("java.io.FileNotFoundException: Missing file")
+        assertEquals(1, extract().resumed)
+        assertArrayEquals(ByteArray(150000), root.resolve("two").readBytes())
     }
 
     @Test fun `提供方恰好在改名时发生冲突也能登记副本供手动清理`() {
@@ -313,6 +429,28 @@ class ZipPublisherTest {
         }
         assertArrayEquals(ByteArray(19) { 7 }, File(created.last()).readBytes())
         assertTrue(incomplete.isEmpty())
+    }
+
+    @Test fun `续解时首项已移走仍要登记核实过的临时文件及其父目录`() {
+        ArchiveFixtures.writeZip(zip, linkedMapOf("first" to byteArrayOf(1), "work/sub/large" to ByteArray(200000)))
+        assertThrows(Killed::class.java) {
+            extract { name, done -> if (name == "work/sub/large" && done > 1) throw Killed() }
+        }
+        val part = File(log.read()!!.pending!!.uri)
+        assertTrue(root.resolve("first").renameTo(tmp.root.resolve("moved")))
+        val dirs = mutableListOf<String>()
+        zip.inputStream().use { stream ->
+            val source = requireNotNull(DirectZip.open(stream.channel) {})
+            assertThrows(ZipOutputChanged::class.java) {
+                ZipPublisher(source, target, log).run(
+                    "source", onDirectory = { _, uri -> dirs += uri }, onIncomplete = { incomplete += it }
+                ) { _, _, _ -> }
+            }
+        }
+        assertEquals(listOf(part.path), incomplete)
+        assertEquals(listOf(root.path, root.resolve("work").path, root.resolve("work/sub").path), dirs)
+        assertTrue(part.isFile)
+        assertTrue(tmp.root.resolve("moved").isFile)
     }
 
     @Test fun `重命名和记账之间被杀可校验恢复`() {

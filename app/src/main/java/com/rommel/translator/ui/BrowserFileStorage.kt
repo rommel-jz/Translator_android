@@ -26,14 +26,7 @@ internal class BrowserFileStorage(
         require(validZipName(requestedName))
         val existing = children(parentId)
         val byId = existing.associateBy { it.docId }
-        val inputs = items.map { item ->
-            val latest = byId[item.docId]
-            check(latest != null && latest.name == item.name && latest.isDir == item.isDir &&
-                latest.modified == item.modified && latest.size.coerceAtLeast(0L) == item.size) {
-                "文件已变化，请重新选择：${item.name}"
-            }
-            latest
-        }
+        val inputs = items.map { it.requireCurrent(byId[it.docId]) }
         val names = existing.mapTo(sortedSetOf(String.CASE_INSENSITIVE_ORDER)) { it.name }
         val name = availableName(names, requestedName, false)
         val parent = SafBrowser.docUri(tree, parentId)

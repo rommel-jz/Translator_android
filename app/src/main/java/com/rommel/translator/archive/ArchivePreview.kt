@@ -18,7 +18,9 @@ data class PreviewEntry(
     val size: Long,
     val isDirectory: Boolean = false,
     val encrypted: Boolean = false,
-    val index: Int = -1
+    val index: Int = -1,
+    /** 普通 ZIP 中央目录的内容校验值。旧任务和其他格式可能没有此字段。 */
+    val zipCrc32: Long? = null
 ) {
     companion object {
         const val MAX_SELECTED = 500
@@ -142,14 +144,19 @@ object ArchivePreviewer {
         init { require(offset >= 0) }
         private val entries = ArrayList<PreviewEntry>()
         private var count = 0
+        private var nextIndex = 0
         private var matches = 0
         private var totalSize = 0L
         private var largestFile = 0L
         private var hasUnknownSize = false
         var selectable = false
 
-        inline fun add(size: Long, encrypted: Boolean = false, name: () -> String) {
-            val index = count++
+        // 旧版已保存的 TAR 文件序号包含链接；隐藏链接时仍保留它的位置。
+        fun skipLink() { nextIndex++ }
+
+        inline fun add(size: Long, encrypted: Boolean = false, zipCrc32: Long? = null, name: () -> String) {
+            val index = nextIndex++
+            count++
             if (size < 0) hasUnknownSize = true else totalSize = Math.addExact(totalSize, size)
             largestFile = maxOf(largestFile, size)
             if (query.isEmpty() && !apkOnly && (entries.size >= limit || matches < offset)) {
@@ -159,7 +166,8 @@ object ArchivePreviewer {
             val path = name()
             if (apkOnly && !path.endsWith(".apk", true) || !path.contains(query, true)) return
             if (matches++ >= offset && entries.size < limit) {
-                entries.add(PreviewEntry(path, size.coerceAtLeast(-1), encrypted = encrypted, index = index))
+                entries.add(PreviewEntry(path, size.coerceAtLeast(-1), encrypted = encrypted, index = index,
+                    zipCrc32 = zipCrc32))
             }
         }
 
@@ -175,7 +183,8 @@ object ArchivePreviewer {
         result.selectable = true
         val charset = ZipNameEncoding.detect(channel, layout)
         ZipCentralDirectory.visit(channel, layout) { entry ->
-            if (!entry.isDirectory) result.add(entry.size, entry.encrypted) { entry.name(charset) }
+            if (!entry.isDirectory) result.add(entry.size, entry.encrypted,
+                if (entry.encrypted) null else entry.crc) { entry.name(charset) }
             true
         }
     }
@@ -185,7 +194,8 @@ object ArchivePreviewer {
         result.selectable = true
         ZipFile(file).use { zip ->
             for (entry in zip.fileHeaders) {
-                if (!entry.isDirectory) result.add(entry.uncompressedSize, entry.isEncrypted) { entry.fileName }
+                if (!entry.isDirectory) result.add(entry.uncompressedSize, entry.isEncrypted,
+                    if (entry.isEncrypted) null else entry.crc) { entry.fileName }
             }
         }
     }
@@ -230,7 +240,9 @@ object ArchivePreviewer {
         TarArchiveInputStream(BufferedInputStream(file.inputStream())).use { tar ->
             while (true) {
                 val entry = tar.nextEntry ?: break
-                if (!entry.isDirectory) result.add(entry.size) { entry.name }
+                if (entry.isDirectory) continue
+                if (entry.isSymbolicLink || entry.isLink) result.skipLink()
+                else result.add(entry.size) { entry.name }
             }
         }
     }

@@ -146,7 +146,7 @@ object ArchiveExtractor {
                     if (entry.isDirectory) {
                         if (selection == null) verifyZipDirectory(source.channel, entry, layout.centralOffset, charset)
                         writer.directory(name)
-                    } else if (writer.include(name, entry.size)) {
+                    } else if (writer.include(name, entry.size, entry.crc)) {
                         readZipEntry(source.channel, entry, layout.centralOffset, charset) { zip ->
                             writer.write(name, zip, entry.size, entry.crc)
                         }
@@ -474,7 +474,7 @@ object ArchiveExtractor {
         private var hasContent = false
         private var previous = -1
 
-        fun include(name: String, size: Long) = selection?.include(name, size) ?: true
+        fun include(name: String, size: Long, crc: Long) = selection?.include(name, size, crc) ?: true
 
         fun directory(name: String) {
             if (selection != null) return
@@ -529,7 +529,7 @@ object ArchiveExtractor {
                     writer.directory(entry.name)
                     continue
                 }
-                if (!writer.include(entry.name, entry.size)) continue
+                if (!writer.include(entry.name, entry.size, entry.crc)) continue
                 fun raw() = BufferedInputStream(zip.getRawInputStream(entry)
                     ?: throw IOException("无法读取压缩条目：${entry.name}"))
                 val input = when (entry.method) {
@@ -567,7 +567,7 @@ object ArchiveExtractor {
         for (header in headers) {
             if (header.isDirectory) {
                 writer.directory(header.fileName)
-            } else if (writer.include(header.fileName, header.uncompressedSize)) {
+            } else if (writer.include(header.fileName, header.uncompressedSize, header.crc)) {
                 // zip4j 维护所有打开过的输入流，逐条释放。AE-2 的 CRC 字段未使用。
                 val crc = if (header.aesExtraDataRecord?.aesVersion == AesVersion.TWO) null else header.crc
                 zip.use {
@@ -685,11 +685,29 @@ object ArchiveExtractor {
         var complete = true
         var previous = -1
         val buffer = ByteArray(64 * 1024)
-        TarArchiveInputStream(BufferedInputStream(archive.inputStream())).use { tar ->
+        // 只在库读取记录头时计数。物理 EOF 也会被库当作结束，文件内容中的零块则不能算结束块。
+        // 以单条记录为块，防止库跳过第二个结束块之后的填充，留给下方逐段核对。
+        val raw = BufferedInputStream(archive.inputStream())
+        var endBlocks = 0
+        val input = object : TarArchiveInputStream(raw, 512) {
+            override fun isEOFRecord(record: ByteArray?): Boolean {
+                val end = super.isEOFRecord(record)
+                if (end && record != null) endBlocks++
+                return end
+            }
+        }
+        input.use { tar ->
             while (true) {
                 val entry = tar.nextEntry ?: break
-                if (selection != null && (entry.isDirectory || !selection.include(entry.name, entry.size))) continue
                 if (!entry.isCheckSumOK) throw IOException("TAR 头部校验失败：${entry.name}")
+                if (selection != null) {
+                    if (entry.isDirectory) continue
+                    if (entry.isSymbolicLink || entry.isLink) {
+                        selection.skipLink()
+                        continue
+                    }
+                    if (!selection.include(entry.name, entry.size)) continue
+                }
                 val target = safeResolve(destDir, entry.name)
                 if (entry.isSymbolicLink || entry.isLink || target == null || (!entry.isDirectory && target.exists())) {
                     complete = false
@@ -709,14 +727,19 @@ object ArchiveExtractor {
                     }
                 }
             }
+            if (endBlocks != 2) complete = false
+            var checked = tar.bytesRead
+            while (complete) {
+                val n = raw.read(buffer)
+                if (n < 0) break
+                if ((0 until n).any { buffer[it] != 0.toByte() }) complete = false
+                checked += n
+                onBytes?.invoke(checked, length)
+            }
         }
         selection?.verify()
         onProgress(100, "")
-        // TAR 库允许在条目边界结束，缺少两个结束块时仅保留已提取结果。
-        return complete && length >= 1024 && RandomAccessFile(archive, "r").use { file ->
-            file.seek(length - 1024)
-            ByteArray(1024).also(file::readFully).all { it == 0.toByte() }
-        }
+        return complete
     }
 
     private fun extractStreamArchive(

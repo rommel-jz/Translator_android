@@ -39,6 +39,27 @@ internal object PendingExtractStore {
         return entries
     }
 
+    internal fun selectionFields(entry: PreviewEntry): Map<String, Any> = buildMap {
+        put("name", entry.name)
+        put("size", entry.size)
+        put("index", entry.index)
+        entry.zipCrc32?.let { put("zipCrc32", it) }
+    }
+
+    /** Android JSON 按数值大小返回 Int 或 Long。旧清单没有校验值时仍按原来的三个字段核对。 */
+    internal fun readSelectedEntry(field: (String) -> Any?): PreviewEntry {
+        fun number(value: Any?): Long = when (value) {
+            is Long -> value
+            is Int -> value.toLong()
+            else -> error("所选文件大小或校验值无效")
+        }
+        return PreviewEntry(
+            field("name") as? String ?: error("所选文件名称无效"), number(field("size")),
+            index = field("index") as? Int ?: error("所选文件序号无效"),
+            zipCrc32 = field("zipCrc32")?.let(::number)
+        )
+    }
+
     private fun JSONObject.readSelection(strict: Boolean): List<PreviewEntry>? {
         if (!strict && !has("selectionCount") && !has("selected")) return null
         val count = get("selectionCount") as? Int ?: error("所选文件数量无效")
@@ -47,18 +68,7 @@ internal object PendingExtractStore {
             require(array.length() in 1..PreviewEntry.MAX_SELECTED && array.length() == count) {
                 "所选文件清单不完整，请重新预览"
             }
-            List(count) { i ->
-                val file = array.getJSONObject(i)
-                val size = when (val value = file.get("size")) {
-                    is Long -> value
-                    is Int -> value.toLong()
-                    else -> error("所选文件大小无效")
-                }
-                PreviewEntry(
-                    file.get("name") as? String ?: error("所选文件名称无效"), size,
-                    index = file.get("index") as? Int ?: error("所选文件序号无效")
-                )
-            }
+            List(count) { i -> readSelectedEntry(array.getJSONObject(i)::opt) }
         }
         return checkedSelection(count, entries)
     }
@@ -87,7 +97,7 @@ internal object PendingExtractStore {
                 checkedSelection(count, request.selected)?.let { entries ->
                     val files = JSONArray()
                     for (entry in entries) {
-                        files.put(JSONObject().put("name", entry.name).put("size", entry.size).put("index", entry.index))
+                        files.put(JSONObject(selectionFields(entry)))
                     }
                     put("selected", files)
                 }

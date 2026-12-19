@@ -71,6 +71,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.availableName
+import com.rommel.translator.archive.copyOutput
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.SafFileRepository
@@ -108,8 +109,22 @@ object SafBrowser {
 
     fun listChildren(context: Context, treeUri: Uri, parentDocId: String, requireComplete: Boolean = false): List<FileEntry> {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        return queryEntries(context, childrenUri, requireComplete)
+    }
+
+    /** 直接查询指定文档，避免每删除一项都重新扫描整个目录。 */
+    internal fun currentEntry(context: Context, treeUri: Uri, docId: String): FileEntry? = try {
+        queryEntries(context, docUri(treeUri, docId), requireComplete = true)
+            .singleOrNull()?.takeIf { it.docId == docId }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun queryEntries(context: Context, uri: Uri, requireComplete: Boolean): List<FileEntry> {
         val result = ArrayList<FileEntry>()
-        context.contentResolver.query(childrenUri, PROJECTION, null, null, null)?.use { cursor ->
+        context.contentResolver.query(uri, PROJECTION, null, null, null)?.use { cursor ->
             if (requireComplete) {
                 check(!cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING) &&
                     !cursor.extras.containsKey(DocumentsContract.EXTRA_ERROR)) { "目录尚未读取完整，请稍后重试" }
@@ -152,15 +167,25 @@ object SafOperations {
         ) != null
     }
 
-    fun delete(context: Context, treeUri: Uri, docId: String): Boolean {
-        return DocumentsContract.deleteDocument(context.contentResolver, SafBrowser.docUri(treeUri, docId))
+    private suspend fun verify(context: Context, treeUri: Uri, item: FileEntry): FileEntry {
+        val current = SafBrowser.currentEntry(context, treeUri, item.docId)
+        currentCoroutineContext().ensureActive()
+        return item.requireCurrent(current)
     }
 
-    fun rename(context: Context, treeUri: Uri, docId: String, newName: String): String {
+    suspend fun delete(context: Context, treeUri: Uri, item: FileEntry): Boolean {
+        val current = verify(context, treeUri, item)
+        return DocumentsContract.deleteDocument(context.contentResolver, SafBrowser.docUri(treeUri, current.docId))
+    }
+
+    suspend fun rename(context: Context, treeUri: Uri, item: FileEntry, newName: String): FileEntry {
+        val current = verify(context, treeUri, item)
         val renamed = DocumentsContract.renameDocument(
-            context.contentResolver, SafBrowser.docUri(treeUri, docId), newName
+            context.contentResolver, SafBrowser.docUri(treeUri, current.docId), newName
         ) ?: error("无法重命名文件")
-        return DocumentsContract.getDocumentId(renamed)
+        val newId = DocumentsContract.getDocumentId(renamed)
+        // 存储服务可能自动编号，修改扩展名后 MIME 类型也可能变化。
+        return SafBrowser.currentEntry(context, treeUri, newId) ?: current.copy(docId = newId, name = newName)
     }
 
     /** 同一层共用一份文件名集合，避免每复制一个文件就重新扫描整个目录。 */
@@ -174,6 +199,7 @@ object SafOperations {
     ) {
         val coroutineContext = currentCoroutineContext()
         coroutineContext.ensureActive()
+        val verified = if (copyRootId == null) verify(context, treeUri, source) else source
         val resolver = context.contentResolver
         val name = availableName(existing, source.name, source.isDir)
         val srcUri = SafBrowser.docUri(treeUri, source.docId)
@@ -192,7 +218,7 @@ object SafOperations {
             if (source.isDir) {
                 val newDirId = DocumentsContract.getDocumentId(created)
                 val childNames = mutableSetOf<String>()
-                for (child in SafBrowser.listChildren(context, treeUri, source.docId)) {
+                for (child in SafBrowser.listChildren(context, treeUri, source.docId, requireComplete = true)) {
                     copy(context, treeUri, child, newDirId, childNames, copyRootId ?: newDirId)
                 }
             } else {
@@ -200,13 +226,7 @@ object SafOperations {
                 input.use { ins ->
                     val output = resolver.openOutputStream(created, "wt") ?: error("无法写入文件")
                     output.use { out ->
-                        val buffer = ByteArray(128 * 1024)
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val n = ins.read(buffer)
-                            if (n < 0) break
-                            out.write(buffer, 0, n)
-                        }
+                        copyOutput(ins, out, verified.size.takeIf { it >= 0 }) { coroutineContext.ensureActive() }
                     }
                 }
             }
@@ -1181,11 +1201,11 @@ fun FileBrowserScreen(
                     renameTarget = null
                     if (n.isEmpty() || n == target.name) return@TextButton
                     runOperation("重命名") {
-                        val newId = withContext(Dispatchers.IO) {
-                            SafOperations.rename(context, treeUri, target.docId, n)
+                        val renamed = withContext(Dispatchers.IO) {
+                            SafOperations.rename(context, treeUri, target, n)
                         }
                         clipboard = clipboard.map {
-                            if (it.docId == target.docId) it.copy(docId = newId, name = n) else it
+                            if (it.docId == target.docId) renamed else it
                         }
                     }
                 }) { Text("确定") }
@@ -1218,7 +1238,7 @@ fun FileBrowserScreen(
                 TextButton(onClick = {
                     deleteTargets = emptyList()
                     processBatch(targets, "删除") { item ->
-                        check(SafOperations.delete(context, treeUri, item.docId)) { "文档提供方未能删除此项" }
+                        check(SafOperations.delete(context, treeUri, item)) { "文档提供方未能删除此项" }
                     }
                 }) { Text("确认删除", color = MaterialTheme.colorScheme.error) }
             },

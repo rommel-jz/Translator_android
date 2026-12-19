@@ -5,6 +5,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -56,6 +57,52 @@ class FileBatchTest {
         assertEquals(listOf(first), batch.remaining(all))
         assertTrue(batch.firstError.orEmpty().contains("只读"))
         assertTrue(batch.firstError.orEmpty().contains("readme.txt"))
+    }
+
+    @Test
+    fun `批量确认后同路径文件被新下载替换 保留新文件并继续删除其他项`() = runBlocking {
+        val middle = second.copy(name = "download.zip", modified = 12)
+        val replacement = middle.copy(size = 900, modified = 50)
+        val last = first.copy(docId = "3", name = "notes.txt")
+        val selected = listOf(first, middle, last)
+        val documents = selected.associateBy { it.docId }.toMutableMap()
+        val batch = FileBatch(selected)
+        batch.process { entry ->
+            val current = entry.requireCurrent(documents[entry.docId])
+            documents.remove(current.docId)
+            if (entry == first) documents[middle.docId] = replacement
+        }
+        assertEquals(listOf(replacement), documents.values.toList())
+        assertEquals(2, batch.completedCount)
+        assertEquals(listOf(middle), batch.remaining(selected))
+        assertTrue(batch.firstError.orEmpty().contains("download.zip"))
+        assertTrue(batch.firstError.orEmpty().contains("变化"))
+    }
+
+    @Test
+    fun `重命名和删除前拒绝同大小新版本 同名异物 文件变目录及无法读取的目标`() {
+        val old = first.copy(modified = 10)
+        for (replacement in listOf(
+            old.copy(modified = 11), old.copy(size = 11), old.copy(docId = "new"),
+            old.copy(name = "new.txt"), old.copy(mime = "application/zip"),
+            old.copy(isDir = true), null
+        )) {
+            val error = assertThrows(IllegalStateException::class.java) { old.requireCurrent(replacement) }
+            assertTrue(error.message.orEmpty().contains("刷新"))
+        }
+        assertThrows(IllegalStateException::class.java) { folder.requireCurrent(folder.copy(modified = 5)) }
+        assertEquals(old, old.requireCurrent(old.copy()))
+        assertEquals(folder, folder.requireCurrent(folder.copy()))
+    }
+
+    @Test
+    fun `目录大小和存储服务未提供的可选信息不会阻止操作`() {
+        val directory = folder.copy(size = 4096)
+        assertEquals(directory, folder.requireCurrent(directory))
+        val displayed = first.copy(size = 0, modified = 0)
+        val unknown = displayed.copy(size = -1)
+        assertEquals(unknown, displayed.requireCurrent(unknown))
+        assertThrows(IllegalStateException::class.java) { displayed.requireCurrent(first) }
     }
 
     @Test(expected = CancellationException::class)

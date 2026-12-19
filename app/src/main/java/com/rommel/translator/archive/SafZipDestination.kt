@@ -37,7 +37,7 @@ internal class SafZipDestination(
         Uri.parse(uri), arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE), null, null, null
     )?.use { it.moveToFirst() && it.getString(0) == id(uri) && it.getString(1) == Document.MIME_TYPE_DIR } == true
 
-    override fun create(uri: String, directory: Boolean) {
+    override fun create(uri: String, directory: Boolean): String {
         val path = id(uri)
         val parent = path.substringBeforeLast('/', path.substringBefore(':') + ":")
         val name = path.substringAfterLast('/').substringAfter(':')
@@ -46,7 +46,12 @@ internal class SafZipDestination(
         )
         check(created != null) { "无法创建：$name" }
         // 提供方可能在冲突时另取名字。不能把同名旧文件当作刚创建的目标。
-        check(created.toString() == uri) { "目标同名或名称不支持，已停止写入：$name" }
+        val actual = DocumentsContract.getDocumentId(created)
+        val actualName = actual.substringAfterLast('/').substringAfter(':')
+        check(created.toString() == uri || directory && created.toString() == child(document(parent).toString(), actualName)) {
+            "目标同名或名称不支持，已停止写入：$name"
+        }
+        return created.toString()
     }
 
     override fun snapshot(uri: String) = CleanupDocuments.snapshot(context, Uri.parse(uri))

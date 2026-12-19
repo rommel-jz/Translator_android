@@ -1,5 +1,7 @@
 package com.rommel.translator.archive
 
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -92,6 +94,55 @@ class ArchiveIntegrityTest {
         val out = temp.newFolder()
         assertFalse(extract(tar, out))
         assertEquals(1L, File(out, "a.txt").length())
+    }
+
+    @Test
+    fun `TAR 文件末尾的全零数据不能冒充两个结束块`() {
+        val tar = temp.newFile("cut.tar")
+        ArchiveFixtures.writeTar(tar, linkedMapOf("first.bin" to ByteArray(1024), "second" to byteArrayOf(1)))
+        val firstOnly = tar.readBytes().copyOf(512 + 1024)
+        for (endBlocks in 0..1) {
+            tar.writeBytes(firstOnly.copyOf(firstOnly.size + endBlocks * 512))
+            val out = temp.newFolder()
+            assertFalse("只有 $endBlocks 个真实结束块", extract(tar, out))
+            assertEquals(1024L, File(out, "first.bin").length())
+        }
+    }
+
+    @Test
+    fun `TAR 全零内容与空目录后有两个结束块或 GNU 零填充均可完整解压`() {
+        for (blockSize in listOf(512, 10240)) {
+            val tar = temp.newFile("zeros-$blockSize.tar")
+            TarArchiveOutputStream(tar.outputStream(), blockSize).use { output ->
+                output.putArchiveEntry(TarArchiveEntry("empty/"))
+                output.closeArchiveEntry()
+                output.putArchiveEntry(TarArchiveEntry("zero.bin").apply { size = 1024 })
+                output.write(ByteArray(1024))
+                output.closeArchiveEntry()
+            }
+            val out = temp.newFolder()
+            assertTrue(extract(tar, out))
+            assertTrue(File(out, "empty").isDirectory)
+            assertEquals(1024L, File(out, "zero.bin").length())
+        }
+    }
+
+    @Test
+    fun `TAR 只选首项也须核对末项和结束块后所有填充`() {
+        val tar = temp.newFile("tail.tar")
+        ArchiveFixtures.writeTar(tar, linkedMapOf("first" to byteArrayOf(1), "last" to ByteArray(1024)))
+        val body = tar.readBytes().copyOf(5 * 512)
+        val selected = ArchivePreviewer.list(tar, ArchiveFormat.TAR, tar.name, null, query = "first").entries
+        fun extractFirst() = ArchiveExtractor.extract(tar, ArchiveFormat.TAR, tar.name, null,
+            temp.newFolder(), selected = selected) { _, _ -> }
+        assertTrue(extractFirst())
+        tar.writeBytes(body)
+        assertFalse(extractFirst())
+        for (zeroBlocks in listOf(1, 2, 4)) {
+            val extra = ByteArray(512).apply { this[0] = 1 }
+            tar.writeBytes(body + ByteArray(zeroBlocks * 512) + extra + ByteArray(1024))
+            assertFalse(extractFirst())
+        }
     }
 
     @Test

@@ -16,6 +16,17 @@ data class FileEntry(
     val modified: Long = 0L
 )
 
+/** 本地存储的文档 ID 可能就是路径。执行前逐项复查，防止同一路径已换成其他文件。 */
+internal fun FileEntry.requireCurrent(actual: FileEntry?): FileEntry {
+    check(actual != null) { "无法核对文件，可能已移动或授权已失效，请刷新后重新选择" }
+    // 目录大小没有可比性。列表中未知的文件大小显示为 0，严格查询时用 -1 表示。
+    check(actual.docId == docId && actual.name == name && actual.mime == mime && actual.isDir == isDir &&
+        actual.modified == modified && (isDir || actual.size.coerceAtLeast(0L) == size.coerceAtLeast(0L))) {
+        "文件或文件夹已变化，请刷新后重新选择"
+    }
+    return actual
+}
+
 internal enum class BrowserSort(val label: String, val description: String) {
     NAME("名称 ↑", "名称升序"),
     TIME("时间 ↓", "最近修改优先"),

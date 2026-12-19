@@ -1,10 +1,10 @@
 {
-    "versionCode":  44,
-    "versionName":  "0.22.1",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.1/Translator_android-v0.22.1-debug.apk",
+    "versionCode":  45,
+    "versionName":  "0.22.2",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.2/Translator_android-v0.22.2-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.1/Translator_android-v0.22.1-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.1/Translator_android-v0.22.1-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.2/Translator_android-v0.22.2-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.2/Translator_android-v0.22.2-debug.apk"
                 ],
-    "notes":  "重要修复。v0.22.0 续解普通 ZIP 时可能出现内容损坏，即使显示成功也请保留原包，用新版重新解压到新目录。新版跳过核对通过的文件，只重写中断项，写完回读校验，遇到同名冲突或原包变化时保留原包。修复取消后重跑、队列重复提交、部分日文文件名识别和 ZIP 目录校验问题。"
+    "notes":  "删除、重命名和粘贴前重新核对文件，防止操作到同路径的新文件。选择提取普通 ZIP 时检查预览后的内容变化，续解显示中断文件核对进度，并提前识别同名冲突。修复 TAR 链接误列为 APK 和截断误判完整的问题。用 v0.22.0 续解过普通 ZIP 的用户，建议保留原包并重新解压到新目录。"
 }

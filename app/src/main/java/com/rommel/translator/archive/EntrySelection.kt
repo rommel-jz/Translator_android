@@ -9,7 +9,8 @@ internal class EntrySelection(entries: List<PreviewEntry>) {
 
     init {
         require(entries.size in 1..PreviewEntry.MAX_SELECTED && entries.size == targets.size &&
-            entries.all { !it.isDirectory && it.index >= 0 && it.size >= 0 && it.name.isNotEmpty() } &&
+            entries.all { !it.isDirectory && it.index >= 0 && it.size >= 0 && it.name.isNotEmpty() &&
+                (it.zipCrc32 == null || it.zipCrc32 in 0L..0xffff_ffffL) } &&
             entries.sumOf { it.name.length.toLong() } <= PreviewEntry.MAX_PATH_CHARS
         ) { "所选条目无效或超出限制，请重新预览" }
         bytes = entries.fold(0L) { sum, entry -> Math.addExact(sum, entry.size) }
@@ -18,9 +19,16 @@ internal class EntrySelection(entries: List<PreviewEntry>) {
     fun estimate() = ArchivePreview(emptyList(), targets.size, bytes, false,
         largestFile = targets.values.maxOf { it.size })
 
-    fun include(name: String, size: Long): Boolean {
+    fun skipLink() {
+        check(targets[index++] == null) { "所选条目是无法提取的 TAR 链接，请重新预览" }
+    }
+
+    fun include(name: String, size: Long, zipCrc32: Long? = null): Boolean {
         val expected = targets[index++] ?: return false
-        check(expected.name == name && expected.size == size) { "压缩包内容已变化，请重新预览" }
+        check(expected.name == name && expected.size == size &&
+            (expected.zipCrc32 == null || expected.zipCrc32 == zipCrc32)) {
+            "压缩包内容已变化，请重新预览"
+        }
         found++
         return true
     }
