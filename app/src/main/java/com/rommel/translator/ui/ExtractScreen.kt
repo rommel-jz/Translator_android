@@ -53,6 +53,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -97,6 +98,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -296,8 +298,10 @@ fun ExtractScreen() {
         }
     }
 
-    fun startIncomingExtraction(groups: List<ArchiveFile>, targetTree: String, automatic: Boolean = false) {
-        val batch = IncomingFileBus.incoming.value ?: return
+    fun startIncomingExtraction(
+        batch: IncomingBatch, groups: List<ArchiveFile>, targetTree: String, automatic: Boolean = false
+    ) {
+        if (IncomingFileBus.incoming.value !== batch || savingIncoming) return
         if (ExtractStatus.state.value.running || groups.isEmpty() || groups.any { it.volumeIssue != null }) return
         ensureNotifPermission()
         val requests = groups.map { archive ->
@@ -315,29 +319,27 @@ fun ExtractScreen() {
         if (ExtractStatus.state.value.running) {
             val submitted = requests.flatMap { it.volumeUris }.toSet()
             val remaining = batch.files.filter { it.uri !in submitted }
-            if (remaining.isEmpty()) IncomingFileBus.clear() else IncomingFileBus.post(remaining)
+            IncomingFileBus.finish(batch, remaining)
         }
     }
 
-    fun saveIncomingFiles(batch: IncomingBatch, targetTree: String) {
-        if (savingIncoming) return
+    fun saveIncomingFiles(batch: IncomingBatch, targetTree: String, targetName: String) {
+        if (savingIncoming || IncomingFileBus.incoming.value !== batch) return
         savingIncoming = true
         scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching {
+            try {
+                val verified = withContext(Dispatchers.IO) {
                     SafOutput.saveIncoming(context, Uri.parse(targetTree), batch.files)
                 }
-            }
-            savingIncoming = false
-            res.onSuccess {
-                val name = FolderPrefs.defaultFolderName(context).ifBlank {
-                    folderName.ifBlank { "我的文件夹" }
-                }
-                message = "已保存到：$name"
-                IncomingFileBus.clear()
+                message = if (verified) "已保存到：$targetName" else "已写入 $targetName，部分文件无法读回核对，请保留原件"
+                IncomingFileBus.finish(batch)
                 refreshKey++
-            }.onFailure { e ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 message = "保存失败：${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                savingIncoming = false
             }
         }
     }
@@ -347,6 +349,9 @@ fun ExtractScreen() {
         val batch = incomingFile ?: return@LaunchedEffect
         browserTarget = null
         selectedTab = TAB_HOME
+        // 上一批仍在保存时先等它关闭文件，再处理刚收到的分享。
+        if (autoExtractIncoming && savingIncoming) snapshotFlow { savingIncoming }.first { !it }
+        if (IncomingFileBus.incoming.value !== batch) return@LaunchedEffect
         if (!autoExtractIncoming || status.running || PendingExtractStore.currentId(context) != null) return@LaunchedEffect
         val targetTree = FolderPrefs.defaultFolder(context) ?: treeUriString ?: return@LaunchedEffect
         val group = archiveGroupsOf(batch).singleOrNull() ?: return@LaunchedEffect
@@ -358,8 +363,8 @@ fun ExtractScreen() {
                 SafFileRepository.detectMediaArchive(context, part.uri, part.name)
             } ?: return@LaunchedEffect
         }
-        if (IncomingFileBus.incoming.value == batch && autoExtractIncoming) {
-            startIncomingExtraction(listOf(group), targetTree, automatic = true)
+        if (autoExtractIncoming) {
+            startIncomingExtraction(batch, listOf(group), targetTree, automatic = true)
         }
     }
 
@@ -1038,9 +1043,9 @@ fun ExtractScreen() {
                                     autoExtractIncoming = enabled
                                     ExtractionOptions.set(context, ExtractionOptions.INCOMING, enabled)
                                 },
-                                onExtract = { groups -> target?.let { startIncomingExtraction(groups, it) } },
-                                onSave = { target?.let { saveIncomingFiles(batch, it) } },
-                                onDismiss = { IncomingFileBus.clear() }
+                                onExtract = { groups -> target?.let { startIncomingExtraction(batch, groups, it) } },
+                                onSave = { target?.let { saveIncomingFiles(batch, it, targetName) } },
+                                onDismiss = { IncomingFileBus.finish(batch) }
                             )
                         }
                         treeUriString?.let { tree ->

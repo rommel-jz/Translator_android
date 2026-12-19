@@ -89,7 +89,7 @@ class MainActivity : ComponentActivity() {
 
         val intentType = intent.type.orEmpty()
         val files = uris.map { uri ->
-            val name = queryDisplayName(uri) ?: uri.lastPathSegment ?: "共享文件"
+            val name = incomingFileName(queryDisplayName(uri), uri.lastPathSegment)
             val mime = if (intentType.isNotBlank() && intentType != "*/*") {
                 intentType
             } else {
@@ -97,7 +97,7 @@ class MainActivity : ComponentActivity() {
             }
             IncomingFile(uri, name, mime)
         }
-        IncomingFileBus.post(files)
+        IncomingFileBus.post(IncomingBatch(files))
     }
 
     /** 处理桌面快捷方式与“解压完成”通知点击 */

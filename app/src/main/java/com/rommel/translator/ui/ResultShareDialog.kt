@@ -1,5 +1,6 @@
 package com.rommel.translator.ui
 
+import com.rommel.translator.storage.SafBrowser
 import android.content.ClipData
 import android.content.Intent
 import android.net.Uri

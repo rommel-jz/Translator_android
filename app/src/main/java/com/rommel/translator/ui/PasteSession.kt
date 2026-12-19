@@ -4,24 +4,18 @@ import com.rommel.translator.archive.availableName
 import com.rommel.translator.archive.copyOutput
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import java.io.InputStream
-import java.io.OutputStream
+import com.rommel.translator.storage.CopyPhase
+import com.rommel.translator.storage.DIRECTORY_MIME
+import com.rommel.translator.storage.TreeDocuments
+import com.rommel.translator.storage.checkedWrite
 
-internal interface PasteDocuments {
-    fun entry(id: String): FileEntry?
-    fun children(id: String): List<FileEntry>
-    fun existing(id: String): List<FileEntry> = children(id)
-    fun isDirectChild(parent: String, id: String) = existing(parent).any { it.docId == id }
-    fun isChild(source: String, destination: String): Boolean
-    fun create(parent: String, name: String, source: FileEntry): String
-    fun input(id: String): InputStream
-    fun output(id: String): OutputStream
-    fun removeFile(id: String): Boolean
-}
+internal data class CopyProgress(
+    val phase: CopyPhase, val path: String, val completed: Int, val bytes: Long = 0, val total: Long? = null
+)
 
 /** 每批粘贴保留目标列表，新建项按存储服务实际返回的名称和 ID 登记。 */
 internal class PasteSession(
-    private val docs: PasteDocuments,
+    private val docs: TreeDocuments,
     destination: String,
     private val progress: (CopyProgress) -> Unit = {}
 ) {
@@ -46,7 +40,8 @@ internal class PasteSession(
         fun create(source: FileEntry): FileEntry {
             check(validZipName(source.name)) { "文件名无效" }
             val name = availableName(names, source.name, source.isDir)
-            val newId = docs.create(id, name, source)
+            val mime = if (source.isDir) DIRECTORY_MIME else source.mime.ifBlank { "application/octet-stream" }
+            val newId = docs.createDocument(id, name, mime)
             check(newId.isNotBlank() && newId !in protectedIds && created.add(newId) &&
                 docs.isDirectChild(id, newId)) {
                 "存储服务没有创建独立副本"

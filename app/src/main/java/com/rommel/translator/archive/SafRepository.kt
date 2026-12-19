@@ -7,6 +7,10 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import com.rommel.translator.IncomingFile
+import com.rommel.translator.storage.FileEntry
+import com.rommel.translator.storage.OutputFolder
+import com.rommel.translator.storage.SafTree
+import com.rommel.translator.storage.recordedWrite
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
@@ -80,33 +84,40 @@ object SafOutput {
     data class Published(
         val uri: Uri,
         val title: String,
-        val directories: List<Uri>
+        val directories: List<Uri>,
+        val verified: Boolean = true
     )
 
-    fun publishToTree(
+    internal suspend fun publishToTree(
         context: Context,
         sourceDir: File,
+        workDir: File,
         treeUri: Uri,
         folderName: String,
-        parentDocId: String? = null,
-        onFileWritten: ((Uri, Long, File) -> Unit)? = null,
-        onBytes: ((Long, Long) -> Unit)? = null,
-        onDirectoryCreated: (String, Uri) -> Unit = { _, _ -> },
-        onIncompleteFile: (Uri) -> Unit = {},
-        onProgress: (Int) -> Unit
+        parentDocId: String?,
+        protectedIds: Set<String>,
+        onFileWritten: (TrackedFile, File) -> Unit,
+        onVerified: (TrackedFile) -> Unit,
+        onDirectoryCreated: (String, Uri) -> Unit,
+        checkActive: () -> Unit,
+        onWriteBytes: (Long, Long) -> Unit,
+        onReadBytes: (Long, Long) -> Unit,
+        onProgress: (String, Int) -> Unit
     ): Published {
         val resolver = context.contentResolver
-        val rootDocId = parentDocId?.takeIf { it.isNotBlank() }
-            ?: DocumentsContract.getTreeDocumentId(treeUri)
-        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
-
+        val docs = SafTree(context, treeUri)
+        val rootId = parentDocId?.takeIf { it.isNotBlank() } ?: DocumentsContract.getTreeDocumentId(treeUri)
+        fun uri(id: String) = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
         val items = sourceDir.walkTopDown().onFail { _, error -> throw error }.drop(1)
         val releaseStaging = sourceDir.absoluteFile == File(context.cacheDir, "extract_out").absoluteFile
         var largest = 0L
         var expectedEntries = 0
+        var files = 0
         val total = items.sumOf {
+            checkActive()
             expectedEntries++
             if (it.isDirectory) return@sumOf 0L
+            files++
             val length = it.length()
             largest = maxOf(largest, length)
             length
@@ -114,80 +125,80 @@ object SafOutput {
         // 同一存储卷上边写边释放私有暂存，额外空间只需容纳最大的一个文件。
         val incremental = releaseStaging && StorageCheck.isPrimary(treeUri)
         StorageCheck.checkOutput(context, treeUri, if (incremental) largest else total)
-
-        // 始终新建输出目录。即使关闭两项自动清理，也不复用上次的同名文件。
-        val title = availableName(childNames(resolver, treeUri, rootDocId), folderName, true)
-        fun createFolder(parent: Uri, name: String): Uri =
-            create(resolver, parent, name, directory = true).also { onDirectoryCreated(title, it) }
-        val outDocUri = createFolder(parentDocUri, title)
+        val root = OutputFolder(docs, rootId, protectedIds).create(folderName, directory = true)
+        val outUri = uri(root.docId)
+        onDirectoryCreated(root.name, outUri)
+        val folders = hashMapOf<String, OutputFolder>()
+        fun children(parent: FileEntry) = folders.getOrPut(parent.docId) {
+            OutputFolder(docs, parent.docId, protectedIds)
+        }
         val buffer = ByteArray(64 * 1024)
         var written = 0L
         var count = 0
-        val dirs = writeOutputTree(sourceDir, outDocUri, { parent, name ->
-            onProgress((written * 100 / total.coerceAtLeast(1L)).coerceAtMost(99).toInt())
-            createFolder(parent, name)
-        }) { parent, file ->
-            val expected = file.length()
-            val target = create(resolver, parent, file.name)
-            try {
-                val output = resolver.openOutputStream(target, "wt") ?: error("无法写入文件：${file.name}")
-                output.use { out ->
+        fun progress(value: Long) = ((value.toDouble() / total.coerceAtLeast(1)) * 9).toInt().coerceIn(0, 9)
+        return StagedOutputCheck(workDir).use { log ->
+            onProgress("写入输出目录", 80)
+            val dirs = writeOutputTree(sourceDir, root, { parent, name ->
+                checkActive()
+                children(parent).create(name, directory = true).also {
+                    onDirectoryCreated(root.name, uri(it.docId))
+                }
+            }, onLeave = { folders.remove(it.docId) }) { parent, file ->
+                checkActive()
+                val expected = file.length()
+                val target = children(parent).create(file.name)
+                val saved = recordedWrite(docs, target, buffer) { output ->
                     file.inputStream().use { input ->
-                        copyOutput(input, out, expected, buffer) { bytes ->
-                            onBytes?.invoke(written + bytes, total)
-                            onProgress(((written + bytes) * 100 / total.coerceAtLeast(1L)).coerceAtMost(99).toInt())
+                        copyOutput(input, output, expected, buffer) { bytes ->
+                            onWriteBytes(written + bytes, total)
+                            onProgress("写入输出目录", 80 + progress(written + bytes))
                         }
                     }
                 }
-            } catch (e: Exception) {
-                // 仅撤回本次刚创建且未写完的文件。
-                if (!CleanupDocuments.delete(context, target)) onIncompleteFile(target)
-                throw e
-            }
-            onFileWritten?.invoke(target, expected, file)
-            written += expected
-            // 仅释放本次私有工作文件。原包、分卷仍由独立的清理规则控制。
-            if (releaseStaging && !file.delete() && incremental) {
-                StorageCheck.checkOutput(context, treeUri, minOf(largest, total - written))
-            }
-            count++
-            if (expected == 0L) onProgress((written * 100 / total.coerceAtLeast(1L)).coerceAtMost(99).toInt())
-        }
-        check(expectedEntries > 0 && dirs.size - 1 + count == expectedEntries && written == total) {
-            "输出文件或目录写入不完整"
-        }
-        onProgress(100)
-        return Published(outDocUri, title, dirs)
-    }
-
-    /** 外部文件也可能来自当前保存目录，必须先选新名字再打开写入流。 */
-    suspend fun saveIncoming(context: Context, treeUri: Uri, files: List<IncomingFile>) {
-        val resolver = context.contentResolver
-        val root = DocumentsContract.getTreeDocumentId(treeUri)
-        val parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, root)
-        val names = childNames(resolver, treeUri, root)
-        for (file in files) {
-            currentCoroutineContext().ensureActive()
-            val name = availableName(names, file.name, false)
-            val input = resolver.openInputStream(file.uri) ?: error("无法读取文件：$name")
-            input.use { source ->
-                val target = create(resolver, parent, name)
-                try {
-                    val output = resolver.openOutputStream(target, "wt") ?: error("无法写入文件：$name")
-                    output.use { source.copyTo(it) }
-                    names.add(name)
-                } catch (e: Exception) {
-                    CleanupDocuments.delete(context, target)
-                    throw e
+                val path = uri(saved.entry.docId).toString()
+                val snapshot = saved.entry.takeIf { it.size == saved.bytes && it.modified > 0L }?.let {
+                    TrackedFile(path, it.name, it.size, it.modified)
                 }
+                log.record(path, saved.bytes, saved.crc, snapshot)
+                if (snapshot != null) onFileWritten(snapshot, file)
+                written += saved.bytes
+                if (releaseStaging && !file.delete() && incremental) {
+                    StorageCheck.checkOutput(context, treeUri, minOf(largest, total - written))
+                }
+                count++
             }
+            check(expectedEntries > 0 && dirs.size - 1 + count == expectedEntries && written == total) {
+                "输出文件或目录写入不完整"
+            }
+            onProgress("读回核对输出", 90)
+            val verified = log.verify(files, total,
+                snapshot = { path ->
+                    docs.entry(DocumentsContract.getDocumentId(Uri.parse(path)))?.takeUnless { it.isDir }?.let {
+                        TrackedFile(path, it.name, it.size, it.modified)
+                    }
+                },
+                open = { resolver.openInputStream(Uri.parse(it)) },
+                checkActive = checkActive, onVerified = onVerified,
+                onRecheck = { onProgress("再次核对输出", 99) },
+                beforeMetadata = {
+                    onProgress("复查输出目录", 99)
+                    for (dir in dirs) {
+                        checkActive()
+                        val now = docs.entry(dir.docId)
+                        check(now != null && now.isDir && now.name == dir.name) { "输出目录已变化，已保留原包" }
+                    }
+                },
+                onBytes = { bytes, size ->
+                    onReadBytes(bytes, size)
+                    onProgress("读回核对输出", 90 + progress(bytes))
+                }
+            )
+            Published(outUri, root.name, dirs.map { uri(it.docId) }, verified)
         }
     }
 
-    private fun create(resolver: ContentResolver, parent: Uri, name: String, directory: Boolean = false): Uri =
-        DocumentsContract.createDocument(
-            resolver, parent, if (directory) DocumentsContract.Document.MIME_TYPE_DIR else "application/octet-stream", name
-        ) ?: error("无法创建：$name")
+    suspend fun saveIncoming(context: Context, treeUri: Uri, files: List<IncomingFile>) =
+        saveIncomingCopies(context, treeUri, files)
 
     internal fun childNames(resolver: ContentResolver, tree: Uri, parentId: String): MutableSet<String> {
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)

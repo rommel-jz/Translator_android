@@ -1,5 +1,6 @@
 package com.rommel.translator.ui
 
+import com.rommel.translator.storage.SafBrowser
 import android.net.Uri
 import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement

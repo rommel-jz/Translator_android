@@ -55,6 +55,7 @@ import com.rommel.translator.archive.StorageCheck
 import com.rommel.translator.archive.TrackedFile
 import com.rommel.translator.archive.TransferSpeed
 import com.rommel.translator.archive.ZipOutputChanged
+import com.rommel.translator.ui.ApkDetails
 import com.rommel.translator.ui.ApkDetailsCache
 import com.rommel.translator.prefs.ExtractionOptions
 import com.rommel.translator.archive.InstallCleanup
@@ -157,6 +158,7 @@ class ExtractService : Service() {
                     stopIfIdle()
                     return restartMode()
                 }
+                if (paused) resumeNumber++
                 paused = !paused
                 val st = ExtractStatus.state.value
                 if (paused) {
@@ -165,7 +167,6 @@ class ExtractService : Service() {
                     updateNotification("已暂停", st.percent)
                     updateOverlay("已暂停", st.percent, st.currentFile)
                 } else {
-                    resumeNumber++
                     ExtractStatus.update { it.copy(paused = false, stage = pausedStage, transferText = "") }
                     updateNotification(pausedStage, st.percent)
                     updateOverlay(pausedStage, st.percent, st.currentFile)
@@ -334,6 +335,10 @@ class ExtractService : Service() {
         var stats = BatchProgress()
         var total = 0
         var end = ExtractState()
+        var unfinishedFolder: String? = null
+        fun partialNotice() = unfinishedFolder?.let {
+            "请检查「$it」。未完成核对的文件可能会保留，清理中心只列出已登记的内容。"
+        }.orEmpty()
         val apps = mutableListOf<ExtractedApk>()
         var appCount = 0
         try {
@@ -354,12 +359,14 @@ class ExtractService : Service() {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val index = stats.completed
                 val req = batch.requests[index]
+                unfinishedFolder = null
                 val outcome = try {
                     TaskQueue.checkCancellation()
                     val current = if (batch.retry) WatchControl.refreshManualVolumes(this, req) else req
                     // 恢复游标首项可能已经写出部分文件，暂存写回没有 ZIP 断点可供判断。
                     val item = runExtract(id, current, index + 1, batch,
-                        allowWaiting = freshWatch || index > batch.progress.completed)
+                        allowWaiting = freshWatch || index > batch.progress.completed) { unfinishedFolder = it }
+                    unfinishedFolder = null
                     end = item.state
                     appCount += item.appCount
                     apps.addAll(item.apps.take(MAX_APKS - apps.size))
@@ -371,7 +378,7 @@ class ExtractService : Service() {
                     if (TaskQueue.finishFailure() || e is CancellationException) {
                         stats = stats.skip()
                         paused = false
-                        end = ExtractState(stage = "已取消", archiveName = req.archiveName)
+                        end = ExtractState(stage = "已取消", archiveName = req.archiveName, batchSummary = partialNotice())
                         "已取消"
                     } else if (e is WatchDownloadPending) {
                         stats = stats.waitForDownload()
@@ -381,7 +388,7 @@ class ExtractService : Service() {
                     } else {
                         val msg = friendlyError(e, !req.password.isNullOrEmpty())
                         stats = stats.advance(req.archiveName, msg)
-                        end = ExtractState(stage = "解压失败", error = msg, archiveName = req.archiveName)
+                        end = ExtractState(stage = "解压失败", error = msg, archiveName = req.archiveName, batchSummary = partialNotice())
                         "解压失败 · ${msg.take(180)}"
                     }
                 }
@@ -409,7 +416,8 @@ class ExtractService : Service() {
             )
         } catch (e: CancellationException) {
             end = ExtractState(stage = "已取消", batchTotal = total, apks = apps.toList(), apkCount = appCount,
-                batchSummary = if (total > 1) stats.summary(total) else "")
+                batchSummary = listOf(if (total > 1) stats.summary(total) else "", partialNotice())
+                    .filter { it.isNotEmpty() }.joinToString("\n"))
             if (!cancelled) throw e // 系统中断，保留当前位置供下次恢复。
         } catch (e: Exception) {
             end = ExtractState(stage = "解压失败", error = friendlyError(e, false))
@@ -564,7 +572,8 @@ class ExtractService : Service() {
     }
 
     private suspend fun runExtract(
-        id: String, req: ExtractRequest, index: Int, batch: PendingExtractStore.Batch, allowWaiting: Boolean
+        id: String, req: ExtractRequest, index: Int, batch: PendingExtractStore.Batch, allowWaiting: Boolean,
+        onStagedOutput: (String) -> Unit
     ): PublishedItem = withContext(Dispatchers.IO) {
         val total = batch.requests.size
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -627,13 +636,17 @@ class ExtractService : Service() {
                 }
             }
             val apps = mutableListOf<TrackedFile>()
+            val previews = mutableMapOf<TrackedFile, ApkDetails>()
+            var verifyGeneration: Int? = null
             var appCount = 0
             fun addApk(entry: TrackedFile, expectedSize: Long, file: File? = null) {
                 if (!entry.name.endsWith(".apk", true)) return
                 appCount++
                 if (entry.size == expectedSize && entry.size > 0 && apps.size < MAX_APKS) {
                     apps += entry
-                    if (file != null) ApkDetailsCache.capture(this@ExtractService, file, entry)
+                    if (file != null && previews.size < 24) {
+                        ApkDetailsCache.preview(this@ExtractService, file, entry)?.let { previews[entry] = it }
+                    }
                 }
             }
             val complete: Boolean
@@ -651,6 +664,7 @@ class ExtractService : Service() {
                     onFile = { addApk(it, it.size) },
                     checkActive = { ensureActive(); waitIfPaused() },
                     onProgress = { label, name, percent ->
+                        if (percent >= 80 && verifyGeneration == null) verifyGeneration = resumeNumber
                         ExtractStatus.update { it.copy(percent = percent, stage = label, currentFile = name,
                             transferText = if (it.stage == label) it.transferText else "") }
                         updateNotification(label, percent, name)
@@ -672,26 +686,37 @@ class ExtractService : Service() {
                 }
                 if (nested.extracted > 0) stage += "，已展开 ${nested.extracted} 个内包"
                 if (nested.skipped > 0) stage += "，跳过 ${nested.skipped} 个内包"
+                val readMeter = meter()
                 var lastWritePercent = -1
-                val checkWritten: (Uri, Long, File) -> Unit = { uri, expectedSize, file ->
-                    val entry = CleanupDocuments.snapshot(this@ExtractService, uri)
-                    if (entry?.size != expectedSize) outputVerified = false
-                    log.add(entry?.takeIf { it.size == expectedSize })
-                    if (complete && entry != null) addApk(entry, expectedSize, file)
-                }
+                var lastLabel = ""
                 val output = direct?.output ?: SafOutput.publishToTree(
-                    this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName,
-                    req.outputParentDocId, checkWritten, onBytes = meter(),
-                    onDirectoryCreated = log::directory, onIncompleteFile = log::incompleteFile
-                ) { p ->
-                    ensureActive()
-                    waitIfPaused()
-                    val mapped = 80 + (p * 19 / 100)
-                    if (mapped == lastWritePercent) return@publishToTree
-                    lastWritePercent = mapped
-                    ExtractStatus.update { it.copy(percent = mapped, stage = "写入输出目录", currentFile = "") }
-                    updateNotification("写入输出目录", mapped)
-                    updateOverlay("写入输出目录", mapped)
+                    this@ExtractService, outDir, workDir, req.outputTreeUri, req.outputFolderName,
+                    req.outputParentDocId,
+                    protectedIds = req.volumeUris.mapNotNullTo(hashSetOf()) { uri ->
+                        if (uri.authority != req.outputTreeUri.authority) null
+                        else runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+                    },
+                    onFileWritten = { entry, file ->
+                        if (complete) addApk(entry, entry.size, file)
+                    },
+                    onVerified = log::add, onDirectoryCreated = { title, uri ->
+                        onStagedOutput(title)
+                        log.directory(title, uri)
+                    },
+                    checkActive = { ensureActive(); waitIfPaused() },
+                    onWriteBytes = meter(),
+                    onReadBytes = { done, total ->
+                        if (verifyGeneration == null) verifyGeneration = resumeNumber
+                        readMeter(done, total)
+                    }
+                ) { label, percent ->
+                    if (percent == lastWritePercent && label == lastLabel) return@publishToTree
+                    lastWritePercent = percent
+                    lastLabel = label
+                    ExtractStatus.update { it.copy(percent = percent, stage = label, currentFile = "",
+                        transferText = if (it.stage == label) it.transferText else "") }
+                    updateNotification(label, percent)
+                    updateOverlay(label, percent)
                 }
                 ensureActive()
                 if (req.watchToken != null) {
@@ -701,9 +726,20 @@ class ExtractService : Service() {
                 waitIfPaused()
                 ensureActive()
                 TaskQueue.finishWriting()
+                // 暂停期间，用户可能更改前面已核对的文件。继续显示输出，但不再允许自动处理。
+                val interrupted = paused || verifyGeneration?.let { it != resumeNumber } == true
+                outputVerified = output.verified && !interrupted
+                if (!outputVerified) {
+                    log.add(null)
+                    apps.clear()
+                    appCount = 0
+                    val reason = if (interrupted) "核对期间曾暂停" else "输出信息有变化或未能完整核对"
+                    stage = "$reason，已保留原包并跳过安装和自动清理"
+                } else {
+                    ApkDetailsCache.publish(previews)
+                }
                 val trackForInstall = complete && cleanupEnabled && InstallCleanup.enabled(this@ExtractService) && appCount > 0
                 val deferred = SourceCleanup.sourcesForInstall(sources, deleteAfterExtract || !whole)
-                if (!outputVerified) stage = "无法核对输出文件大小，已保留原包并跳过自动清理"
                 if (complete && outputVerified && !log.register(output, deferred, if (deleteAfterExtract || !whole) 0 else req.volumeUris.size,
                         trackForInstall, watchToken = req.watchToken)) {
                     stage += if (trackForInstall) "，无法登记安装后清理" else "，未登记清理清单"

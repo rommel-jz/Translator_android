@@ -1,12 +1,12 @@
-package com.rommel.translator.ui
+package com.rommel.translator.storage
 
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
-import android.provider.DocumentsContract.Document
+import java.io.IOException
 
-/** 所有粘贴操作都限定在当前授权目录树中。 */
-internal class SafPasteDocuments(private val context: Context, private val tree: Uri) : PasteDocuments {
+/** 文件页、外部保存及解压写回都限定在当前授权目录树中。 */
+internal class SafTree(private val context: Context, private val tree: Uri) : TreeDocuments {
     private val resolver = context.contentResolver
     private fun uri(id: String) = SafBrowser.docUri(tree, id)
 
@@ -21,18 +21,13 @@ internal class SafPasteDocuments(private val context: Context, private val tree:
             return super.isDirectChild(parent, id)
         }
         val prefix = if (parent.substringAfter(':').isEmpty()) parent else "$parent/"
-        return id.startsWith(prefix) && validZipName(id.removePrefix(prefix))
+        return id.startsWith(prefix) && validDocumentName(id.removePrefix(prefix))
     }
 
     override fun isChild(source: String, destination: String) =
         DocumentsContract.isChildDocument(resolver, uri(source), uri(destination))
 
-    override fun create(parent: String, name: String, source: FileEntry): String {
-        val mime = if (source.isDir) Document.MIME_TYPE_DIR else source.mime.ifBlank { "application/octet-stream" }
-        return createDocument(parent, name, mime)
-    }
-
-    fun createDocument(parent: String, name: String, mime: String): String {
+    override fun createDocument(parent: String, name: String, mime: String): String {
         val created = DocumentsContract.createDocument(resolver, uri(parent), mime, name)
             ?: error("无法创建：$name")
         check(created.authority == tree.authority && DocumentsContract.isTreeUri(created) &&
@@ -42,7 +37,7 @@ internal class SafPasteDocuments(private val context: Context, private val tree:
         return DocumentsContract.getDocumentId(created)
     }
 
-    override fun input(id: String) = resolver.openInputStream(uri(id)) ?: error("无法读取文件")
+    override fun input(id: String) = resolver.openInputStream(uri(id)) ?: throw IOException("无法读取文件")
     override fun output(id: String) = resolver.openOutputStream(uri(id), "wt") ?: error("无法写入文件")
     override fun removeFile(id: String) = DocumentsContract.deleteDocument(resolver, uri(id))
 }

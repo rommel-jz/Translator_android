@@ -1,5 +1,9 @@
 package com.rommel.translator.ui
 
+import com.rommel.translator.storage.SafBrowser
+import com.rommel.translator.storage.SafTree
+import com.rommel.translator.storage.CopyPhase
+import com.rommel.translator.storage.checkedWrite
 import android.content.Context
 import android.net.Uri
 import com.rommel.translator.ExtractStatus
@@ -27,7 +31,7 @@ internal class BrowserFileStorage(
         progress: (CopyProgress) -> Unit = {}
     ): String {
         require(validZipName(requestedName))
-        val docs = SafPasteDocuments(context, tree)
+        val docs = SafTree(context, tree)
         val existing = children(parentId)
         val byId = existing.associateBy { it.docId }
         val job = currentCoroutineContext()

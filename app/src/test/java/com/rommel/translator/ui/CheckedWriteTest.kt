@@ -1,5 +1,8 @@
 package com.rommel.translator.ui
 
+import com.rommel.translator.storage.CopyPhase
+import com.rommel.translator.storage.TreeDocuments
+import com.rommel.translator.storage.checkedWrite
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -12,7 +15,7 @@ import java.io.OutputStream
 
 class CheckedWriteTest {
     /** 同一路径始终返回相同 ID。已打开的流仍指向被替换前的文件。 */
-    private class Memory : PasteDocuments {
+    private class Memory : TreeDocuments {
         val target = FileEntry("out", "out.zip", "application/zip", 0, false, 1)
         val userFile = FileEntry("out/keep", "keep", "text/plain", 4, false)
         var current: FileEntry? = target
@@ -27,7 +30,7 @@ class CheckedWriteTest {
         override fun entry(id: String) = current?.takeIf { it.docId == id }
         override fun children(id: String) = if (entry(id)?.isDir == true) listOf(userFile) else emptyList()
         override fun isChild(source: String, destination: String) = children(source).any { it.docId == destination }
-        override fun create(parent: String, name: String, source: FileEntry): String = error("目标已创建")
+        override fun createDocument(parent: String, name: String, mime: String): String = error("目标已创建")
 
         fun replace(data: ByteArray) {
             bytes = data
@@ -145,6 +148,18 @@ class CheckedWriteTest {
             assertEquals(0, docs.removals)
             assertEquals(text, docs.bytes.decodeToString())
         }
+    }
+
+    @Test fun `取消时提供方始终不报告修改时间则保留当前路径`() {
+        val docs = Memory()
+        docs.afterWrite = { docs.current = docs.current!!.copy(modified = 0L) }
+        docs.afterRead = {
+            docs.replace("mine".toByteArray())
+            docs.current = docs.current!!.copy(modified = 0L)
+        }
+        docs.expectFailure(cancel = true)
+        assertEquals(0, docs.removals)
+        assertNotNull(docs.current)
     }
 
     @Test fun `取消时仍是自己的半成品则核对内容并撤回`() {

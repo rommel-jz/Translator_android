@@ -1,11 +1,11 @@
 {
-    "versionCode":  51,
-    "versionName":  "0.22.8",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.8/Translator_android-v0.22.8-debug.apk",
+    "versionCode":  52,
+    "versionName":  "0.22.9",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.9/Translator_android-v0.22.9-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.8/Translator_android-v0.22.8-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.8/Translator_android-v0.22.8-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.9/Translator_android-v0.22.9-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.9/Translator_android-v0.22.9-debug.apk"
                 ],
-    "notes":  "修复压缩过程中 ZIP 被同名目录或文件替换后点停止可能误删内容的问题。新压缩包写完后会回读核对。粘贴文件夹可查看当前子文件、读写进度和已核对的文件数。",
-    "apkSha256":  "e7a633603b8a701229c84cdff99660c6061bc7a502efae6f6598a0b4e4e8b1c8"
+    "notes":  "修复暂存解压输出被移走后仍报成功、取消时可能误删同名替换文件的问题。写完后逐项回读核对，无法确认时保留原包并跳过自动清理。外部文件保存增加读回检查，连续收到分享时保留新批次。",
+    "apkSha256":  "ae9d93894fa4cf6037cee57cb7ef9730cc3f64fc890324e189f0ee0624deb237"
 }

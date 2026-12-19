@@ -22,14 +22,17 @@ internal fun extractionProgress(base: Int, percent: Int): Int =
     base + percent.coerceIn(0, 100) * (80 - base) / 100
 
 /** 按父目录优先的顺序发布，单独的空目录也必须创建。只保留目录索引。 */
-internal fun <T : Any> writeOutputTree(
+internal inline fun <T : Any> writeOutputTree(
     source: File,
     root: T,
     createDirectory: (T, String) -> T,
+    crossinline onLeave: (T) -> Unit = {},
     writeFile: (T, File) -> Unit
 ): List<T> {
     val directories = linkedMapOf(source to root)
-    for (item in source.walkTopDown().onFail { _, error -> throw error }.drop(1)) {
+    val items = source.walkTopDown().onFail { _, error -> throw error }
+        .onLeave { onLeave(directories.getValue(it)) }
+    for (item in items.drop(1)) {
         val parent = directories.getValue(requireNotNull(item.parentFile))
         if (item.isDirectory) directories[item] = createDirectory(parent, item.name)
         else {
@@ -52,6 +55,7 @@ internal fun copyOutput(
     while (true) {
         val n = input.read(buffer)
         if (n < 0) break
+        check(n > 0 && (expected == null || n <= expected - copied)) { "读取的文件长度异常" }
         output.write(buffer, 0, n)
         copied += n
         onProgress(copied)

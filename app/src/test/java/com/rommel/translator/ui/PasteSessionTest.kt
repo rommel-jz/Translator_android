@@ -1,5 +1,8 @@
 package com.rommel.translator.ui
 
+import com.rommel.translator.storage.CopyPhase
+import com.rommel.translator.storage.TreeDocuments
+import com.rommel.translator.storage.DIRECTORY_MIME
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
@@ -12,12 +15,12 @@ import java.io.OutputStream
 
 class PasteSessionTest {
     /** 模拟本地 SAF，路径被替换后仍可返回同一个文档 ID。 */
-    private class Memory : PasteDocuments {
+    private class Memory : TreeDocuments {
         data class Node(val parent: String, val entry: FileEntry, val text: String?)
         val nodes = linkedMapOf<String, Node>()
         val writes = mutableListOf<String>()
         val removals = mutableListOf<String>()
-        var createAs: (FileEntry) -> String? = { null }
+        var createAs: (String) -> String? = { null }
         var afterEntry: (FileEntry) -> Unit = {}
         var afterWrite: (String) -> Unit = {}
         private var clock = 0L
@@ -41,8 +44,8 @@ class PasteSessionTest {
         override fun isChild(source: String, destination: String) =
             generateSequence(destination) { nodes[it]?.parent }.take(nodes.size + 1).any { it == source }
 
-        override fun create(parent: String, name: String, source: FileEntry): String =
-            createAs(source) ?: add(parent, "copy-$clock", name, if (source.isDir) null else "").docId
+        override fun createDocument(parent: String, name: String, mime: String): String =
+            createAs(name) ?: add(parent, "copy-$clock", name, if (mime == DIRECTORY_MIME) null else "").docId
 
         override fun input(id: String): InputStream = checkNotNull(nodes.getValue(id).text).byteInputStream()
 
@@ -149,7 +152,7 @@ class PasteSessionTest {
         val folder = docs.add("", "folder")
         docs.add("folder", "first", text = "data")
         docs.add("folder", "sibling", text = "")
-        docs.createAs = { if (it.docId == "first") "sibling" else null }
+        docs.createAs = { if (it == "first") "sibling" else null }
         docs.failure(folder)
         assertTrue(docs.writes.isEmpty())
         assertTrue(docs.removals.isEmpty())

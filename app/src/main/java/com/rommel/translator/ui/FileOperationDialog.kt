@@ -1,5 +1,6 @@
 package com.rommel.translator.ui
 
+import com.rommel.translator.storage.CopyPhase
 import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column

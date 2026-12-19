@@ -116,13 +116,14 @@ internal object ApkDetailsCache {
 
     fun cached(file: TrackedFile): ApkDetails? = if (file.modified > 0) cache.get(file) else null
 
-    /** 解压服务的 IO 线程在写入后、移除暂存文件前调用。 */
-    fun capture(context: Context, staged: File, entry: TrackedFile) {
-        if (entry.modified <= 0 || entry.size <= 0) return
-        synchronized(parseLock) {
-            cache.remove(entry)
-            if (staged.length() == entry.size) read(context, staged)?.let { cache.put(entry, it) }
-        }
+    /** 在移除暂存前解析，整批输出核对通过后再将结果放入缓存。 */
+    fun preview(context: Context, staged: File, entry: TrackedFile): ApkDetails? = synchronized(parseLock) {
+        cache.remove(entry)
+        if (entry.modified > 0 && entry.size > 0 && staged.length() == entry.size) read(context, staged) else null
+    }
+
+    fun publish(previews: Map<TrackedFile, ApkDetails>) = synchronized(parseLock) {
+        for ((entry, details) in previews) cache.put(entry, details)
     }
 
     /** 仅查看当前可见的 APK。管道、未知长度和不支持随机访问的文档回退到文件名。 */

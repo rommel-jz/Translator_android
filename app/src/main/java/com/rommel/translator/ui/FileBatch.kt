@@ -6,15 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
-/** 目录项只保留元数据。时间未知时按最旧处理。 */
-data class FileEntry(
-    val docId: String,
-    val name: String,
-    val mime: String,
-    val size: Long,
-    val isDir: Boolean,
-    val modified: Long = 0L
-)
+typealias FileEntry = com.rommel.translator.storage.FileEntry
 
 /** 本地存储的文档 ID 可能就是路径。执行前逐项复查，防止同一路径已换成其他文件。 */
 internal fun FileEntry.requireCurrent(actual: FileEntry?): FileEntry {
