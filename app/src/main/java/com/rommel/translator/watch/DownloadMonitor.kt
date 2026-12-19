@@ -53,7 +53,7 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
         }
     }
 
-    suspend fun run(enqueue: (List<ExtractRequest>) -> Boolean) {
+    suspend fun run(enqueue: suspend (List<ExtractRequest>) -> Boolean) {
         try {
             val used = config.folders.mapTo(hashSetOf()) { it.ledgerId }
             WatchControl.directory(context).listFiles()?.forEach {

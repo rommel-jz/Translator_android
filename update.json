@@ -1,10 +1,10 @@
 {
-    "versionCode":  43,
-    "versionName":  "0.22.0",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.0/Translator_android-v0.22.0-debug.apk",
+    "versionCode":  44,
+    "versionName":  "0.22.1",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.1/Translator_android-v0.22.1-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.0/Translator_android-v0.22.0-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.0/Translator_android-v0.22.0-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.1/Translator_android-v0.22.1-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.1/Translator_android-v0.22.1-debug.apk"
                 ],
-    "notes":  "普通单卷 ZIP 现在可以直接逐文件写入本地目录，减少临时空间占用。被系统中断后，重新打开译盒会核对并跳过已完成文件，接着处理未完成的内容。源包或已完成文件有变化时停止续解。分卷、加密、选择提取和递归解压仍使用原流程。"
+    "notes":  "重要修复。v0.22.0 续解普通 ZIP 时可能出现内容损坏，即使显示成功也请保留原包，用新版重新解压到新目录。新版跳过核对通过的文件，只重写中断项，写完回读校验，遇到同名冲突或原包变化时保留原包。修复取消后重跑、队列重复提交、部分日文文件名识别和 ZIP 目录校验问题。"
 }

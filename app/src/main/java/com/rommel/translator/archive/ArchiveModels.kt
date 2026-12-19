@@ -93,12 +93,27 @@ data class ExtractState(
     val apkCount: Int = 0,
     val autoInstallPending: Boolean = false,
     val watchToken: String? = null
-)
+) {
+    /** 队列保存和服务启动期间已占用入口，直到 TaskQueue.open 发布批次数量后才能响应操作。 */
+    val canControl get() = running && batchTotal > 0
+}
 
 data class ExtractedApk(
     val uri: String, val name: String, val size: Long, val modified: Long,
     val folder: String, val rootUri: String
 )
+
+/** 进度已落盘、通知发出前进程退出。只还原状态，不能重放安装或清理。 */
+internal fun BatchProgress.restoredSingleState(name: String): ExtractState {
+    require(completed == 1)
+    return when {
+        cancelled > 0 -> ExtractState(stage = "已取消", archiveName = name)
+        failed > 0 -> ExtractState(stage = "解压失败", archiveName = name,
+            error = details.firstOrNull() ?: "上次解压未成功，请检查原包")
+        else -> ExtractState(done = true, percent = 100, archiveName = name,
+            stage = if (partial > 0) "部分解压完成，已保留原包" else "解压完成，请查看最近解压")
+    }
+}
 
 /** 两个同名压缩包可能来自不同目录，按发布的实际目录移除对应快捷入口。 */
 internal fun ExtractState.afterOutputCleanup(root: String): ExtractState {

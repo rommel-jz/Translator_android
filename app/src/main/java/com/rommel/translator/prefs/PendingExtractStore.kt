@@ -96,16 +96,29 @@ internal object PendingExtractStore {
         return array.toString()
     }
 
+    /** SharedPreferences 写盘失败后内存仍可能已更新。停止任务并撤销待办，避免按旧进度重跑。 */
+    internal fun persistOrAbort(write: () -> Boolean, discard: () -> Unit) {
+        val saved = try { write() } catch (_: Exception) { false }
+        if (!saved) {
+            discard()
+            error("无法保存解压队列，已停止处理。请检查手机剩余空间")
+        }
+    }
+
     @Synchronized
     fun save(context: Context, requests: List<ExtractRequest>, retry: Boolean = false): String {
+        check(currentId(context) == null) { "已有未完成的解压队列，请先继续或取消原任务" }
         val id = UUID.randomUUID().toString()
-        store(context).edit().putString("pending", encode(requests)).putString("id", id)
-            .putBoolean("selectionCounts", true)
-            .putBoolean("watched", requests.any { it.watchToken != null })
-            .putBoolean("retry", retry)
-            .putBoolean("deleteSources", SourceCleanup.enabled(context))
-            .putBoolean("cleanupAfterInstall", InstallCleanup.enabled(context))
-            .apply()
+        val pending = encode(requests)
+        persistOrAbort({
+            store(context).edit().putString("pending", pending).putString("id", id)
+                .putBoolean("selectionCounts", true)
+                .putBoolean("watched", requests.any { it.watchToken != null })
+                .putBoolean("retry", retry)
+                .putBoolean("deleteSources", SourceCleanup.enabled(context))
+                .putBoolean("cleanupAfterInstall", InstallCleanup.enabled(context))
+                .commit()
+        }) { clear(context, id) }
         return id
     }
 
@@ -120,12 +133,42 @@ internal object PendingExtractStore {
     fun zipCheckpoint(context: Context, id: String, index: Int) =
         File(context.noBackupFilesDir, "zip_progress/$id-$index.bin")
 
-    fun checkpoint(context: Context, id: String, progress: BatchProgress) {
-        val advanced = cursor(context).edit().putString("id", id).putInt("completed", progress.completed)
+    private fun readProgress(context: Context, id: String): BatchProgress {
+        val saved = cursor(context)
+        if (saved.getString("id", null) != id) return BatchProgress()
+        val details = JSONArray(saved.getString("details", "[]"))
+        return BatchProgress(
+            saved.getInt("completed", 0), saved.getInt("failed", 0), saved.getInt("partial", 0),
+            (0 until details.length()).map { details.getString(it) },
+            saved.getString("retryState", "").orEmpty()
+        )
+    }
+
+    private fun writeProgress(context: Context, id: String, progress: BatchProgress): Boolean =
+        cursor(context).edit().putString("id", id).putInt("completed", progress.completed)
             .putInt("failed", progress.failed).putInt("partial", progress.partial)
             .putString("retryState", progress.retryState)
             .putString("details", JSONArray(progress.details).toString()).commit()
-        if (advanced) zipCheckpoint(context, id, progress.completed).delete()
+
+    /** 先记取消再通知正在写入的任务。ZIP 日志留到解码器停止后，由 checkpoint 或 clear 回收。 */
+    @Synchronized
+    fun cancelCurrent(context: Context, id: String, index: Int): Boolean = try {
+        currentId(context) == id && readProgress(context, id).let { previous ->
+            previous.cancelCurrent(index) { skipped ->
+                val written = writeProgress(context, id, skipped)
+                if (!written) writeProgress(context, id, previous)
+                written
+            }
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    @Synchronized
+    fun checkpoint(context: Context, id: String, progress: BatchProgress) {
+        check(currentId(context) == id) { "解压队列已变化，已停止处理" }
+        persistOrAbort({ writeProgress(context, id, progress) }) { clear(context, id) }
+        zipCheckpoint(context, id, progress.completed).delete()
     }
 
     @Synchronized
@@ -156,15 +199,7 @@ internal object PendingExtractStore {
                 selected = obj.readSelection(strict)
             )
         }
-        val saved = cursor(context)
-        val progress = if (saved.getString("id", null) == id) {
-            val details = JSONArray(saved.getString("details", "[]"))
-            BatchProgress(
-                saved.getInt("completed", 0), saved.getInt("failed", 0), saved.getInt("partial", 0),
-                (0 until details.length()).map { details.getString(it) },
-                saved.getString("retryState", "").orEmpty()
-            )
-        } else BatchProgress()
+        val progress = readProgress(context, id)
         return Batch(requests, progress, prefs.getBoolean("deleteSources", false),
             prefs.getBoolean("cleanupAfterInstall", false), prefs.getBoolean("retry", false))
     }
@@ -172,12 +207,11 @@ internal object PendingExtractStore {
     @Synchronized
     fun clear(context: Context, id: String) {
         if (currentId(context) != id) return
-        val cleared = store(context).edit().clear().commit()
+        // 清单仍存在时不能先删进度，否则进程重启会从第一项重新执行。
+        if (!store(context).edit().clear().commit()) return
         cursor(context).edit().clear().apply()
-        if (cleared) {
-            File(context.noBackupFilesDir, "zip_progress").listFiles()?.forEach {
-                if (it.name.startsWith("$id-") && it.extension == "bin") it.delete()
-            }
+        File(context.noBackupFilesDir, "zip_progress").listFiles()?.forEach {
+            if (it.name.startsWith("$id-") && it.extension == "bin") it.delete()
         }
     }
 }

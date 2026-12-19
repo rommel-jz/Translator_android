@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RetryTest {
+    @Test fun `单包收尾时被系统中断 重开后保留本次完成状态`() {
+        val done = BatchProgress().advance("a.zip", null).restoredSingleState("a.zip")
+        assertEquals(100, done.percent)
+        assertTrue(done.done)
+        assertEquals("a.zip", done.archiveName)
+        assertFalse(done.autoInstallPending)
+        assertNull(done.sourceDeletePlan)
+        val stopped = BatchProgress().skip().restoredSingleState("a.zip")
+        assertEquals("已取消", stopped.stage)
+        assertFalse(stopped.done)
+        val failed = BatchProgress().advance("a.zip", "空间不足").restoredSingleState("a.zip")
+        assertFalse(failed.done)
+        assertTrue(failed.error.orEmpty().contains("空间不足"))
+    }
     @Test fun restoreOnlyFailuresByPositionEvenWhenNamesMatch() {
         val progress = BatchProgress()
             .advance("a.zip", null)

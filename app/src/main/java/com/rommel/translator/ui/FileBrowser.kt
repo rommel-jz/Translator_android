@@ -871,11 +871,13 @@ fun FileBrowserScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(
                                         onClick = { ExtractService.togglePause(context) },
+                                        enabled = st.canControl,
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier.weight(1f).height(38.dp)
                                     ) { Text(if (st.paused) "继续解压" else "暂停解压") }
                                     OutlinedButton(
                                         onClick = { ExtractService.cancel(context) },
+                                        enabled = st.canControl,
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier.weight(1f).height(38.dp)
                                     ) { Text(if (st.batchTotal > 1) "取消队列" else "取消解压") }

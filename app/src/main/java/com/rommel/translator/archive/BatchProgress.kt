@@ -14,6 +14,10 @@ internal data class BatchProgress(
 
     fun skip() = copy(completed = completed + 1, retryState = retryState.padEnd(completed, '-') + 'C')
 
+    /** 提交取消和任务完成可能交错。只推进仍指向该请求的游标，落盘成功后才通知解码器。 */
+    fun cancelCurrent(index: Int, persist: (BatchProgress) -> Boolean): Boolean =
+        completed == index && persist(skip())
+
     fun advance(name: String, error: String?, partial: Boolean = false): BatchProgress {
         val problem = error ?: if (partial) "有内容未能展开或核对，已保留原包" else null
         return copy(

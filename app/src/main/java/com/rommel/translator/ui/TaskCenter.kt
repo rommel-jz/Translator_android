@@ -133,10 +133,10 @@ private fun CurrentTaskActions(onCancel: () -> Unit) {
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilledTonalButton(onClick = { ExtractService.togglePause(context) }, enabled = status.running,
+        FilledTonalButton(onClick = { ExtractService.togglePause(context) }, enabled = status.canControl,
             modifier = Modifier.weight(1f)) {
             Text(if (status.paused) "继续解压" else "暂停解压")
         }
-        TextButton(onClick = onCancel) { Text("取消当前", color = MaterialTheme.colorScheme.error) }
+        TextButton(onClick = onCancel, enabled = status.canControl) { Text("取消当前", color = MaterialTheme.colorScheme.error) }
     }
 }

@@ -105,6 +105,12 @@ internal object TaskQueue {
         publish()
     }
 
+    /** 解码器可能在收到取消时同时报错。按同一把锁内已经确认的取消决定结果，禁止迟到的取消改写失败项。 */
+    @Synchronized fun finishFailure(): Boolean {
+        finalizing = true
+        return skip
+    }
+
     private fun change(context: Context, action: (Context) -> Boolean) {
         val app = context.applicationContext
         edits.launch {
@@ -142,7 +148,7 @@ internal object TaskQueue {
     private fun edit(context: Context, id: String, delta: Int?) = change(context) { app ->
         val index = slots.indexOfFirst { it.id == id }
         if (index == cursor && delta == null) {
-            if (finalizing) return@change false
+            if (finalizing || skip || !PendingExtractStore.cancelCurrent(app, batchId, cursor)) return@change false
             skip = true
         } else {
             val next = editWaiting(slots, cursor, index, delta) ?: return@change false

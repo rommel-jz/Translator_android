@@ -109,7 +109,7 @@ internal object ZipCentralDirectory {
         }
         val available = layout.centralOffset - layout.shift - 30L
         if (needsZip64 || offset > available || compressed > available - offset) invalid()
-        val directory = name.last().toInt() == '/'.code || name.last().toInt() == '\\'.code ||
+        val directory = endsInSeparator(name, unicodeName, flags) ||
             header[38].toInt() and 0x10 != 0 || header[41].toInt() and 0xf0 == 0x40
         if (directory && size != 0L) invalid()
         // 直写只接管首卷中的普通文件和目录，允许 DEFLATE 选项、数据描述符和 UTF-8 标志。
@@ -118,6 +118,15 @@ internal object ZipCentralDirectory {
             (type == 0 || type == 0x40 || type == 0x80)
         return Entry(name, unicodeName, flags, directory, ZipShort.getValue(header, 10), size,
             compressed, ZipLong.getValue(header, 16), layout.shift + offset, ordinary)
+    }
+
+    /** Shift_JIS 的「表」等双字节字符也以 0x5c 结束，不能直接当成目录分隔符。 */
+    private fun endsInSeparator(raw: ByteArray, unicode: String?, flags: Int): Boolean {
+        if (unicode != null) return unicode.endsWith('/') || unicode.endsWith('\\')
+        if (raw.last().toInt() != '\\'.code) return raw.last().toInt() == '/'.code
+        if (flags and 0x800 != 0 || raw.size == 1 || raw[raw.lastIndex - 1] >= 0) return true
+        val charset = ZipNameEncoding.detectCharset(listOf(raw)) ?: return true
+        return String(raw, charset).endsWith('\\')
     }
 
     private fun invalid(): Nothing = throw IOException("ZIP 中央目录损坏或不完整")

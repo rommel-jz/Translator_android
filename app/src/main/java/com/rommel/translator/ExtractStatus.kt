@@ -10,6 +10,13 @@ object ExtractStatus {
     private val _state = MutableStateFlow(ExtractState())
     val state = _state.asStateFlow()
 
+    /** 手动提交、监听和进程重建共用入口。清单已写入但服务尚未接管时也不能重复启动。 */
+    internal fun reserve(recovering: Boolean = false): Boolean {
+        val old = _state.value
+        val stage = if (recovering) "正在恢复解压队列" else "正在保存解压队列"
+        return !old.running && _state.compareAndSet(old, ExtractState(running = true, stage = stage))
+    }
+
     fun update(transform: (ExtractState) -> ExtractState) {
         _state.update(transform)
     }

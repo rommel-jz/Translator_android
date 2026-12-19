@@ -54,6 +54,7 @@ import com.rommel.translator.archive.NestedExtractor
 import com.rommel.translator.archive.StorageCheck
 import com.rommel.translator.archive.TrackedFile
 import com.rommel.translator.archive.TransferSpeed
+import com.rommel.translator.archive.ZipOutputChanged
 import com.rommel.translator.ui.ApkDetailsCache
 import com.rommel.translator.prefs.ExtractionOptions
 import com.rommel.translator.archive.InstallCleanup
@@ -62,6 +63,7 @@ import com.rommel.translator.archive.SafOutput
 import com.rommel.translator.archive.SourceCleanup
 import com.rommel.translator.archive.extractionProgress
 import com.rommel.translator.archive.isDecoderMemoryLimit
+import com.rommel.translator.archive.restoredSingleState
 import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
 import com.rommel.translator.prefs.RecentExtract
@@ -139,7 +141,8 @@ class ExtractService : Service() {
                 syncWatch()
                 // 系统重建常驻服务时，优先恢复中断的队列。
                 if (monitor != null && job == null && !ManualCleanup.active.value) {
-                    PendingExtractStore.currentId(this)?.let { beginQueue(it) }
+                    val id = PendingExtractStore.currentId(this)
+                    if (id != null && ExtractStatus.reserve(recovering = true)) beginQueue(id)
                 }
                 return restartMode()
             }
@@ -243,11 +246,24 @@ class ExtractService : Service() {
                 watchJob = scope.launch {
                     try {
                         next.run { requests ->
-                            if (monitor !== next || job != null || ExtractStatus.state.value.running ||
-                                PendingExtractStore.currentId(this@ExtractService) != null) false
-                            else {
-                                beginQueue(PendingExtractStore.save(this@ExtractService, requests))
-                                true
+                            if (monitor !== next || job != null || !ExtractStatus.reserve()) false
+                            else withContext(NonCancellable) {
+                                val id = try {
+                                    withContext(Dispatchers.IO) { PendingExtractStore.save(this@ExtractService, requests) }
+                                } catch (e: Exception) {
+                                    ExtractStatus.update { ExtractState(stage = "解压失败", error = e.message ?: "保存监听任务失败") }
+                                    return@withContext false
+                                }
+                                // 保存期间可能收到新的监听指令，不能清除或再次启动已交接的任务。
+                                if (job != null) return@withContext false
+                                if (monitor !== next || !scope.isActive || PendingExtractStore.currentId(this@ExtractService) != id) {
+                                    withContext(Dispatchers.IO) { PendingExtractStore.clear(this@ExtractService, id) }
+                                    ExtractStatus.reset()
+                                    false
+                                } else {
+                                    beginQueue(id)
+                                    true
+                                }
                             }
                         }
                     } catch (e: CancellationException) {
@@ -326,6 +342,9 @@ class ExtractService : Service() {
             if (watchBatch) WatchControl.noteQueued(this, batch.requests)
             total = batch.requests.size
             stats = batch.progress
+            if (total == 1 && stats.completed == 1) {
+                end = stats.restoredSingleState(batch.requests.single().archiveName)
+            }
             fun canInstall() = batch.requests.all {
                 it.allowAutoInstall && WatchControl.allowInstall(this, it.watchToken)
             }
@@ -343,23 +362,25 @@ class ExtractService : Service() {
                     apps.addAll(item.apps.take(MAX_APKS - apps.size))
                     stats = stats.advance(req.archiveName, null, !item.complete)
                     end.stage
-                } catch (e: CancellationException) {
-                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    if (cancelled) throw e
-                    stats = stats.skip()
-                    paused = false
-                    end = ExtractState(stage = "已取消", archiveName = req.archiveName)
-                    "已取消"
                 } catch (e: Exception) {
-                    val msg = friendlyError(e, !req.password.isNullOrEmpty())
-                    stats = stats.advance(req.archiveName, msg)
-                    end = ExtractState(stage = "解压失败", error = msg, archiveName = req.archiveName)
-                    "解压失败 · ${msg.take(180)}"
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (cancelled) throw CancellationException("取消解压队列")
+                    if (TaskQueue.finishFailure() || e is CancellationException) {
+                        stats = stats.skip()
+                        paused = false
+                        end = ExtractState(stage = "已取消", archiveName = req.archiveName)
+                        "已取消"
+                    } else {
+                        val msg = friendlyError(e, !req.password.isNullOrEmpty())
+                        stats = stats.advance(req.archiveName, msg)
+                        end = ExtractState(stage = "解压失败", error = msg, archiveName = req.archiveName)
+                        "解压失败 · ${msg.take(180)}"
+                    }
                 }
+                PendingExtractStore.checkpoint(this, id, stats)
                 val updated = TaskQueue.advance(id, outcome)
                 batch = batch.copy(requests = updated)
                 total = updated.size
-                if (total > 1 || stats.cancelled > 0) PendingExtractStore.checkpoint(this, id, stats)
             }
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val summary = if (total > 1) stats.summary(total) else ""
@@ -389,7 +410,7 @@ class ExtractService : Service() {
             hideOverlayCompat()
             withContext(NonCancellable + Dispatchers.Main.immediate) {
                 if (cancelled || job?.isActive == true) {
-                    PendingExtractStore.clear(this@ExtractService, id)
+                    withContext(Dispatchers.IO) { PendingExtractStore.clear(this@ExtractService, id) }
                     val result = end
                     val target = result.outputUri?.takeIf { total == 1 }
                     val installOffer = id.takeIf { watchBatch && result.autoInstallPending && target != null }
@@ -609,7 +630,8 @@ class ExtractService : Service() {
                     onFile = { addApk(it, it.size) },
                     checkActive = { ensureActive(); waitIfPaused() },
                     onProgress = { label, name, percent ->
-                        ExtractStatus.update { it.copy(percent = percent, stage = label, currentFile = name) }
+                        ExtractStatus.update { it.copy(percent = percent, stage = label, currentFile = name,
+                            transferText = if (it.stage == label) it.transferText else "") }
                         updateNotification(label, percent, name)
                         updateOverlay(label, percent, name)
                     },
@@ -624,6 +646,7 @@ class ExtractService : Service() {
                     !complete -> "未能确认全部内容完整，已保留原包并跳过自动清理"
                     !whole -> "已提取所选 ${req.selected!!.size} 项，已保留原包"
                     direct != null && direct.resumed > 0 -> "续解完成，已跳过 ${direct.resumed} 个核对通过的文件"
+                    direct?.continued == true -> "续解完成"
                     else -> "解压完成"
                 }
                 if (nested.extracted > 0) stage += "，已展开 ${nested.extracted} 个内包"
@@ -719,6 +742,7 @@ class ExtractService : Service() {
         val raw = (e.message ?: "").trim()
         val lower = raw.lowercase()
         return when {
+            e is ZipOutputChanged -> raw
             e.isDecoderMemoryLimit() -> "压缩包的解码内存需求超过应用上限，请用更小的字典重新打包或在电脑上解压"
             raw.contains("密码本中没有可用密码") -> "压缩包已加密，密码本中没有可用密码，请手动输入密码"
             raw.contains("未找到常见简单密码") -> "未找到常见简单密码，请手动输入密码"
@@ -1090,6 +1114,7 @@ class ExtractService : Service() {
         private const val ACTION_TEST_NOTIFICATION = "com.rommel.translator.action.TEST_NOTIFICATION"
         private const val EXTRA_BATCH = "batch"
         private const val MAX_APKS = 50
+        private val submissions = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         internal fun configureWatch(context: Context, enabled: Boolean) {
             val intent = Intent(context, ExtractService::class.java).setAction(ACTION_WATCH)
@@ -1109,31 +1134,44 @@ class ExtractService : Service() {
                 Toast.makeText(context, "请等待当前清理完成", Toast.LENGTH_SHORT).show()
                 return
             }
-            val id = PendingExtractStore.save(context, requests, retry)
-            launchQueue(context, id)
+            val app = context.applicationContext
+            if (!ExtractStatus.reserve()) return
+            submissions.launch {
+                val id = try {
+                    PendingExtractStore.save(app, requests, retry)
+                } catch (e: Exception) {
+                    ExtractStatus.update { ExtractState(stage = "解压失败", error = e.message ?: "无法保存解压队列") }
+                    return@launch
+                }
+                launchQueue(app, id)
+            }
         }
 
         fun resumePending(context: Context): Boolean {
             if (ExtractStatus.state.value.running || ManualCleanup.active.value) return false
             val id = PendingExtractStore.currentId(context) ?: return false
-            return launchQueue(context, id)
+            if (!ExtractStatus.reserve(recovering = true)) return false
+            return launchQueue(context, id, recovering = true)
         }
 
-        private fun launchQueue(context: Context, id: String): Boolean {
+        private fun launchQueue(context: Context, id: String, recovering: Boolean = false): Boolean {
             ExtractStatus.update { ExtractState(running = true, stage = "准备解压") }
             return try {
                 val intent = Intent(context, ExtractService::class.java)
                     .setAction(ACTION_START).putExtra(EXTRA_BATCH, id)
-                ContextCompat.startForegroundService(context, intent)
+                checkNotNull(ContextCompat.startForegroundService(context, intent))
                 true
             } catch (e: Exception) {
-                PendingExtractStore.clear(context, id)
-                ExtractStatus.update { ExtractState(stage = "解压失败", error = "无法启动解压服务，请重新打开应用后重试") }
+                if (!recovering) PendingExtractStore.clear(context, id)
+                val message = if (recovering) "续解服务未启动，已保留任务，请重新打开译盒重试"
+                    else "无法启动解压服务，请重新打开应用后重试"
+                ExtractStatus.update { ExtractState(stage = "解压失败", error = message) }
                 false
             }
         }
 
         fun cancel(context: Context) {
+            if (!ExtractStatus.state.value.canControl) return
             context.startService(
                 Intent(context, ExtractService::class.java).setAction(ACTION_CANCEL)
             )
@@ -1148,7 +1186,7 @@ class ExtractService : Service() {
 
         /** 暂停 / 继续解压 */
         fun togglePause(context: Context) {
-            if (ExtractStatus.state.value.running) {
+            if (ExtractStatus.state.value.canControl) {
                 context.startService(
                     Intent(context, ExtractService::class.java).setAction(ACTION_PAUSE)
                 )

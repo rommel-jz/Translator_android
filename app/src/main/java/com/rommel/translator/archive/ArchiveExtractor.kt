@@ -144,6 +144,7 @@ object ArchiveExtractor {
                 ZipCentralDirectory.visit(archive, layout) { entry ->
                     val name = entry.name(charset)
                     if (entry.isDirectory) {
+                        if (selection == null) verifyZipDirectory(source.channel, entry, layout.centralOffset, charset)
                         writer.directory(name)
                     } else if (writer.include(name, entry.size)) {
                         readZipEntry(source.channel, entry, layout.centralOffset, charset) { zip ->
@@ -157,10 +158,22 @@ object ArchiveExtractor {
         return writer.finish()
     }
 
-    /** 普通 ZIP 暂存和直写共用相同的本地文件头校验。通道由调用者关闭。 */
+    /** 目录同样有本地头，DEFLATE 压缩的空目录还有合法的压缩流，不能只相信目录表上的 0。 */
+    internal fun verifyZipDirectory(
+        source: FileChannel, entry: ZipCentralDirectory.Entry, end: Long, charset: Charset?
+    ) {
+        readZipEntry(source, entry, end, charset) { zip ->
+            if (entry.crc != 0L || zip.read() != -1) {
+                throw IOException("ZIP 目录条目包含异常数据：${entry.name(charset)}")
+            }
+            true
+        }
+    }
+
+    /** 暂存和直写共用本地头及压缩长度校验。consume 返回 false 表示因目标冲突跳过了此条目。 */
     internal fun readZipEntry(
         source: FileChannel, entry: ZipCentralDirectory.Entry, end: Long,
-        charset: Charset?, consume: (ZipArchiveInputStream) -> Unit
+        charset: Charset?, consume: (ZipArchiveInputStream) -> Boolean
     ) {
         val part = BoundedSeekableByteChannelInputStream(entry.offset, end - entry.offset, source)
         // 解码器内部会做小块读取，大文件加缓冲，避免每次都重新定位文件。
@@ -174,7 +187,9 @@ object ArchiveExtractor {
                     local.compressedSize != entry.compressedSize))) {
                 throw IOException("ZIP 文件头与中央目录不符：${entry.name(charset)}")
             }
-            consume(zip)
+            if (consume(zip) && zip.compressedCount != entry.compressedSize) {
+                throw IOException("ZIP 条目压缩长度异常：${entry.name(charset)}")
+            }
         }
     }
 
@@ -468,11 +483,11 @@ object ArchiveExtractor {
             else if (dir != destDir.canonicalFile) hasContent = true
         }
 
-        fun write(name: String, input: InputStream, expected: Long, expectedCrc: Long?) {
+        fun write(name: String, input: InputStream, expected: Long, expectedCrc: Long?): Boolean {
             val target = safeResolve(destDir, name)
             if (target == null || target.exists()) {
                 complete = false
-                return
+                return false
             }
             target.parentFile?.mkdirs()
             val before = done
@@ -488,6 +503,7 @@ object ArchiveExtractor {
                 }
             }
             hasContent = true
+            return true
         }
 
         fun finish(): Boolean {

@@ -1101,7 +1101,7 @@ fun ExtractScreen() {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    "解压到 $targetName / $outFolder",
+                                    "解压到 $targetName / $outFolder（同名时自动编号）",
                                     modifier = Modifier.weight(1f),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,

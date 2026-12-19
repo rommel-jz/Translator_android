@@ -7,6 +7,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.nio.charset.Charset
 import java.util.concurrent.CancellationException
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -28,6 +29,74 @@ class DirectZipTest {
     }
 
     private fun File.inspect() = inputStream().use { DirectZip.open(it.channel) {} }
+
+    private fun File.extract(out: File = temp.newFolder()) =
+        ArchiveExtractor.extract(this, ArchiveFormat.ZIP, name, null, out) { _, _ -> }
+
+    private fun fakeDirectory(): File = temp.newFile().also { file ->
+        ArchiveFixtures.writeZip(file, mapOf("docs/" to byteArrayOf(1, 2, 3)))
+        val cd = requireNotNull(ArchiveExtractor.findZipLayout(file)).centralOffset.toInt()
+        file.writeBytes(file.readBytes().apply {
+            // 目录记录声明空内容，但本地条目实际包含数据。
+            fill(0, cd + 16, cd + 20)
+            fill(0, cd + 24, cd + 28)
+        })
+    }
+
+    @Test fun `直写不能将隐藏数据的条目当作空目录`() {
+        val file = fakeDirectory()
+        assertThrows(IOException::class.java) { file.inspect() }
+    }
+
+    @Test fun `暂存解压不能将隐藏数据的条目当作空目录`() {
+        val file = fakeDirectory()
+        assertThrows(IOException::class.java) { file.extract() }
+    }
+
+    @Test fun `带描述符时目录记录的压缩长度也必须与实际一致`() {
+        val file = temp.newFile()
+        ArchiveFixtures.writeZip(file, mapOf("a.bin" to byteArrayOf(1, 2, 3)))
+        val cd = requireNotNull(ArchiveExtractor.findZipLayout(file)).centralOffset.toInt()
+        file.writeBytes(file.readBytes().apply { this[cd + 20] = 1 })
+        assertThrows(IOException::class.java) { file.extract() }
+    }
+
+    @Test fun `日文文件名末字节为反斜杠时仍为普通文件`() {
+        val file = temp.newFile()
+        val name = "日本語テスト表"
+        val charset = Charset.forName("Shift_JIS")
+        assertEquals(0x5c, name.toByteArray(charset).last().toInt())
+        ZipOutputStream(file.outputStream(), charset).use { out ->
+            out.putNextEntry(ZipEntry(name))
+            out.write(42)
+        }
+        val entry = requireNotNull(file.inspect()).entries.single()
+        assertFalse(entry.directory)
+        assertEquals(name, entry.path)
+        val preview = ArchivePreviewer.list(file, ArchiveFormat.ZIP, file.name, null)
+        assertEquals(name, preview.entries.single().name)
+        val out = temp.newFolder()
+        assertTrue(file.extract(out))
+        assertArrayEquals(byteArrayOf(42), File(out, name).readBytes())
+    }
+
+    @Test fun `空目录可包含合法压缩流也可零字节存储`() {
+        val file = temp.newFile()
+        ZipOutputStream(file.outputStream()).use { zip ->
+            zip.putNextEntry(ZipEntry("deflated/"))
+            zip.closeEntry()
+            zip.putNextEntry(ZipEntry("stored/").apply {
+                method = ZipEntry.STORED
+                size = 0
+                crc = 0
+            })
+        }
+        val entries = requireNotNull(file.inspect()).entries
+        assertEquals(2, entries.count { it.directory })
+        val out = temp.newFolder()
+        assertTrue(file.extract(out))
+        assertTrue(File(out, "deflated").isDirectory && File(out, "stored").isDirectory)
+    }
 
     @Test fun `按序号读任意条目且不关闭外部流`() {
         val file = temp.newFile()
@@ -67,6 +136,25 @@ class DirectZipTest {
             assertArrayEquals(byteArrayOf(1, 2, 3), output.toByteArray())
             assertEquals(zip.fingerprint, a.inspect()!!.fingerprint)
             assertNotEquals(zip.fingerprint, b.inspect()!!.fingerprint)
+        }
+    }
+
+    @Test fun `同一文档被等长同时间的另一包替换时必须核对新句柄`() {
+        val original = stored(byteArrayOf(1, 2, 3))
+        val replacement = stored(byteArrayOf(1, 2, 4))
+        assertTrue(replacement.setLastModified(original.lastModified()))
+        assertEquals(original.length(), replacement.length())
+        assertEquals(original.lastModified(), replacement.lastModified())
+        original.inputStream().use { held ->
+            val zip = requireNotNull(DirectZip.open(held.channel) {})
+            // 模拟相同 SAF URI 重新打开时指向另一个文件，旧句柄仍可读取。
+            fun matches(current: File) = current.inputStream().use { zip.unchanged(it.channel) {} }
+            assertTrue(matches(original))
+            assertFalse(matches(replacement))
+            assertTrue(held.channel.isOpen)
+            val extended = original.copyTo(File(temp.root, "longer.zip"))
+            extended.appendBytes(byteArrayOf(0))
+            assertFalse(matches(extended))
         }
     }
 

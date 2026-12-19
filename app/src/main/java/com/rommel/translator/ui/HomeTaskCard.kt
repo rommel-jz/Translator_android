@@ -171,11 +171,11 @@ private fun RunningTask(status: ExtractState) {
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        FilledTonalButton(onClick = { ExtractService.togglePause(context) },
+        FilledTonalButton(onClick = { ExtractService.togglePause(context) }, enabled = status.canControl,
             modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) {
             Text(if (status.paused) "继续解压" else "暂停解压")
         }
-        TextButton(onClick = { ExtractService.cancel(context) }) {
+        TextButton(onClick = { ExtractService.cancel(context) }, enabled = status.canControl) {
             Text(if (status.batchTotal > 1) "取消队列" else "取消解压", color = colors.onSurfaceVariant)
         }
     }

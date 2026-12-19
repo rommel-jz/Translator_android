@@ -16,6 +16,13 @@ class ZipPublisherTest {
     private val created = mutableListOf<String>()
     private var space = Long.MAX_VALUE
     private var crashAfterRename = false
+    private var failOnConcurrentAccess = false
+    private var readers = 0
+    private var writes = 0
+    private var beforePublish: (File) -> Unit = {}
+    private var renameCalls = 0
+    private var missingQueryError: RuntimeException? = null
+    private val recorded = mutableListOf<TrackedFile>()
     private val incomplete = mutableListOf<String>()
     private class Killed : Error()
 
@@ -24,6 +31,11 @@ class ZipPublisherTest {
         override fun root(title: String) = File(tmp.root, title).path
         override fun child(parent: String, name: String) = File(parent, name).path
         override fun childNames(parent: String) = File(parent).list()!!.toSet()
+        override fun exists(uri: String): Boolean {
+            if (File(uri).exists()) return true
+            missingQueryError?.let { throw it }
+            return false
+        }
         override fun isDirectory(uri: String): Boolean {
             // Android 14 的 SAF 在查询不存在的目标 URI 时可能直接拒绝访问。
             if (!File(uri).exists()) throw SecurityException("无法确认不存在的文档属于目录树")
@@ -36,11 +48,42 @@ class ZipPublisherTest {
         override fun snapshot(uri: String) = File(uri).takeIf { it.isFile }?.let {
             TrackedFile(uri, it.name, it.length(), it.lastModified())
         }
-        override fun input(uri: String) = File(uri).inputStream()
-        override fun append(uri: String) = FileOutputStream(uri, true)
-        override fun publish(temp: String, dest: String) {
-            check(!File(dest).exists() && File(temp).renameTo(File(dest)))
+        override fun input(uri: String): java.io.InputStream {
+            readers++
+            return object : java.io.FilterInputStream(File(uri).inputStream()) {
+                private var closed = false
+                override fun close() {
+                    if (!closed) readers--
+                    closed = true
+                    super.close()
+                }
+            }
+        }
+        override fun output(uri: String): FileOutputStream {
+            check(!failOnConcurrentAccess || readers == 0) { "同一文档仍在读取中" }
+            writes++
+            if (File(uri).length() > 0L && File(uri).length() % 4096L != 0L) {
+                val gap = (4096L - File(uri).length() % 4096L).toInt()
+                // 模拟 Android 14 上复现的故障：向旧临时文件追加时，页尾读回全零。
+                return object : FileOutputStream(uri, true) {
+                    var remaining = gap
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        val n = minOf(remaining, len)
+                        super.write(ByteArray(n), 0, n)
+                        remaining -= n
+                        super.write(b, off + n, len - n)
+                    }
+                }
+            }
+            return FileOutputStream(uri, true)
+        }
+        override fun publish(temp: String, dest: String): String {
+            renameCalls++
+            beforePublish(File(temp))
+            val name = if (File(dest).exists()) File("$dest (1)") else File(dest)
+            check(File(temp).renameTo(name))
             if (crashAfterRename) throw Killed()
+            return name.path
         }
         override fun discard(uri: String) = File(uri).delete()
         override fun checkSpace(remaining: Long) { check(remaining <= space) }
@@ -49,7 +92,8 @@ class ZipPublisherTest {
     private fun extract(progress: (String, Long) -> Unit = { _, _ -> }) = zip.inputStream().use { stream ->
         val source = requireNotNull(DirectZip.open(stream.channel) {})
         ZipPublisher(source, target, log).run(
-            "source", onIncomplete = { incomplete += it }, onProgress = { name, done, _ -> progress(name, done) }
+            "source", onFile = { recorded += it }, onIncomplete = { incomplete += it },
+            onProgress = { name, done, _ -> progress(name, done) }
         )
     }
 
@@ -66,7 +110,7 @@ class ZipPublisherTest {
         space = 31L * data.size
         val result = extract()
         assertEquals(69, result.resumed)
-        assertEquals(30, created.count { it.endsWith(".part") })
+        assertEquals(31, created.count { it.endsWith(".part") })
         assertTrue(root.resolve("empty").isDirectory)
         assertEquals(100, root.walk().count { it.isFile })
         assertFalse(File(tmp.root, "game (1)").exists())
@@ -76,13 +120,95 @@ class ZipPublisherTest {
         assertTrue(zip.isFile)
     }
 
+    @Test fun `强停在非整页边界时重写本项防止页尾被清零`() {
+        val data = ByteArray(200_000) { ((it % 251) + 1).toByte() }
+        ArchiveFixtures.writeZip(zip, mapOf("data" to data))
+        assertThrows(Killed::class.java) { extract { _, count -> if (count > 8192) throw Killed() } }
+        val part = File(log.read()!!.pending!!.uri)
+        java.io.RandomAccessFile(part, "rw").use { it.setLength(7753) }
+        extract()
+        assertArrayEquals(data, root.resolve("data").readBytes())
+        assertFalse(part.exists())
+        assertEquals(2, created.count { it.endsWith(".part") })
+    }
+
     private fun interrupt() {
         ArchiveFixtures.writeZip(zip, mapOf("one" to byteArrayOf(1), "two" to ByteArray(150000)))
         assertThrows(Killed::class.java) { extract { name, n -> if (name == "two" && n > 1) throw Killed() } }
     }
 
+    @Test fun `校验前缀完成且读句柄关闭后才能打开写入流`() {
+        interrupt()
+        failOnConcurrentAccess = true
+        extract()
+        assertEquals(0, readers)
+        assertArrayEquals(ByteArray(150000), root.resolve("two").readBytes())
+    }
+
+    @Test fun `已经写满但没有改名的临时文件不再打开写入`() {
+        ArchiveFixtures.writeZip(zip, mapOf("tiny" to byteArrayOf(7)))
+        assertThrows(Killed::class.java) { extract { _, done -> if (done == 1L) throw Killed() } }
+        writes = 0
+        assertTrue(extract().continued)
+        assertEquals(0, writes)
+        assertArrayEquals(byteArrayOf(7), root.resolve("tiny").readBytes())
+    }
+
+    @Test fun `输出介质写坏同尺寸文件时不能成功`() {
+        ArchiveFixtures.writeZip(zip, mapOf("data" to byteArrayOf(1,2,3)))
+        beforePublish = { it.writeBytes(byteArrayOf(1,2,4)) }
+        assertThrows(IllegalStateException::class.java) { extract() }
+        assertTrue(zip.isFile)
+    }
+
+    @Test fun `写后面条目时前面文件被等长修改不能成功`() {
+        ArchiveFixtures.writeZip(zip, linkedMapOf("one" to byteArrayOf(1), "two" to byteArrayOf(2)))
+        assertThrows(IllegalStateException::class.java) {
+            extract { name, done ->
+                if (name == "two" && done == 2L) {
+                    val old = root.resolve("one")
+                    val time = old.lastModified()
+                    old.writeBytes(byteArrayOf(8))
+                    old.setLastModified(time)
+                }
+            }
+        }
+        assertArrayEquals(byteArrayOf(8), root.resolve("one").readBytes())
+        assertFalse(recorded.any { it.name == "one" })
+    }
+
+    @Test fun `核对最后一个大文件期间先前文件被移走时必须保留原包`() {
+        ArchiveFixtures.writeZip(zip, linkedMapOf("one" to byteArrayOf(1), "two" to ByteArray(100000)))
+        zip.inputStream().use { stream ->
+            val source = requireNotNull(DirectZip.open(stream.channel) {})
+            assertThrows(ZipOutputChanged::class.java) {
+                ZipPublisher(source, target, log).run(
+                    "source", onVerify = { name, _, _, restoring ->
+                        if (!restoring && name == "two") root.resolve("one").delete()
+                    }
+                ) { _, _, _ -> }
+            }
+        }
+        assertTrue(zip.isFile)
+    }
+
+    @Test fun `Android本地提供方拒绝查询尚不存在的子文档时可以续解`() {
+        interrupt()
+        missingQueryError = IllegalArgumentException("Failed to determine if two is child of game: java.io.FileNotFoundException: Missing file")
+        assertEquals(1, extract().resumed)
+        assertArrayEquals(ByteArray(150000), root.resolve("two").readBytes())
+    }
+
+    @Test fun `空目录在写入期间被移动也不能判定整包完成`() {
+        ArchiveFixtures.writeZip(zip, linkedMapOf("empty/" to byteArrayOf(), "next" to byteArrayOf(1)))
+        assertThrows(IllegalStateException::class.java) {
+            extract { _, n -> if (n == 1L) assertTrue(root.resolve("empty").delete()) }
+        }
+    }
+
     @Test fun `同尺寸同修改时间的用户改动也禁止续写`() {
         interrupt()
+        val part = File(log.read()!!.pending!!.uri)
         val file = root.resolve("one")
         val time = file.lastModified()
         file.writeBytes(byteArrayOf(3))
@@ -90,6 +216,40 @@ class ZipPublisherTest {
         assertThrows(IllegalStateException::class.java) { extract() }
         assertEquals(3, file.readBytes().single().toInt())
         assertFalse(root.resolve("two").exists())
+        assertEquals(listOf(part.path), incomplete)
+        assertTrue(part.isFile)
+    }
+
+    @Test fun `用户放入同名文件时只登记经校验的临时文件`() {
+        interrupt()
+        val part = File(log.read()!!.pending!!.uri)
+        val mine = root.resolve("two").apply { writeText("user") }
+        assertThrows(IllegalStateException::class.java) { extract() }
+        assertEquals("user", mine.readText())
+        assertEquals(listOf(part.path), incomplete)
+        incomplete.clear()
+        part.writeText("unrelated")
+        assertThrows(IllegalStateException::class.java) { extract() }
+        assertTrue(incomplete.isEmpty())
+        assertEquals("unrelated", part.readText())
+    }
+
+    @Test fun `暂停期间新建同名文件不能让系统额外生成副本`() {
+        ArchiveFixtures.writeZip(zip, mapOf("file" to byteArrayOf(7)))
+        assertThrows(IllegalStateException::class.java) {
+            extract { _, n -> if (n > 0) root.resolve("file").writeText("mine") }
+        }
+        assertEquals(0, renameCalls)
+        assertEquals("mine", root.resolve("file").readText())
+        assertEquals(listOf("file"), root.list()!!.toList())
+    }
+
+    @Test fun `提供方恰好在改名时发生冲突也能登记副本供手动清理`() {
+        ArchiveFixtures.writeZip(zip, mapOf("file" to byteArrayOf(7)))
+        beforePublish = { root.resolve("file").writeText("mine") }
+        assertThrows(IllegalStateException::class.java) { extract() }
+        assertEquals("mine", root.resolve("file").readText())
+        assertEquals(listOf(root.resolve("file (1)").path), incomplete)
     }
 
     @Test fun `恢复后可在尚未创建的新子目录继续写入`() {
@@ -119,7 +279,9 @@ class ZipPublisherTest {
         interrupt()
         val part = File(log.read()!!.pending!!.uri)
         part.writeText("edited")
+        writes = 0
         assertThrows(IllegalStateException::class.java) { extract() }
+        assertEquals(0, writes)
         assertEquals("edited", part.readText())
         assertTrue(incomplete.isEmpty())
         ArchiveFixtures.writeZip(zip, mapOf("other" to byteArrayOf(9)))
@@ -127,15 +289,30 @@ class ZipPublisherTest {
         assertFalse(root.resolve("other").exists())
     }
 
-    @Test fun `续解时取消仅在核实原有前缀后登记临时文件`() {
+    @Test fun `续解时取消清理已核实的临时文件和本次新文件`() {
         interrupt()
         val part = File(log.read()!!.pending!!.uri)
         val previous = part.length()
         assertThrows(CancellationException::class.java) {
             extract { _, done -> if (done > previous + 1) throw CancellationException() }
         }
-        assertEquals(listOf(part.path), incomplete)
-        assertTrue(part.exists())
+        assertTrue(incomplete.isEmpty())
+        assertFalse(part.exists())
+        assertTrue(root.list()!!.none { it.endsWith(".part") })
+    }
+
+    @Test fun `取消时临时文件已被等长替换则不得误删或登记`() {
+        ArchiveFixtures.writeZip(zip, mapOf("one" to ByteArray(19)))
+        assertThrows(CancellationException::class.java) {
+            extract { _, count ->
+                if (count == 19L) {
+                    File(created.last()).writeBytes(ByteArray(19) { 7 })
+                    throw CancellationException()
+                }
+            }
+        }
+        assertArrayEquals(ByteArray(19) { 7 }, File(created.last()).readBytes())
+        assertTrue(incomplete.isEmpty())
     }
 
     @Test fun `重命名和记账之间被杀可校验恢复`() {

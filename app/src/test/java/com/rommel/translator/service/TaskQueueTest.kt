@@ -31,4 +31,30 @@ class TaskQueueTest {
         assertEquals(listOf(2), stats.retryItems { index, _ -> index })
         assertFalse(stats.shouldOfferInstall(true, 1))
     }
+
+    @Test fun `取消刚确认就被杀掉 重启后跳过当前且不跳过追加项`() {
+        var disk = BatchProgress().advance("a", "失败")
+        assertTrue(disk.cancelCurrent(1) { disk = it; true })
+        // 进程在解码器抛出取消异常前退出，只能依赖持久游标。
+        val restored = disk.copy()
+        assertEquals(2, restored.completed)
+        assertEquals(1, restored.cancelled)
+        assertEquals(listOf("first", "second"), queue.drop(restored.completed))
+        assertEquals(listOf(0), restored.retryItems { index, _ -> index })
+        assertFalse(restored.shouldOfferInstall(true, 1))
+        assertTrue(restored.cancelCurrent(2) { disk = it; true })
+        assertEquals(3, disk.completed)
+        assertEquals(2, disk.cancelled)
+    }
+
+    @Test fun `单项取消后重启不能重跑 过期取消不能跳过下一项`() {
+        var disk = BatchProgress()
+        assertTrue(disk.cancelCurrent(0) { disk = it; true })
+        assertEquals(1, disk.completed)
+        assertEquals(1, disk.cancelled)
+        assertFalse(disk.cancelCurrent(0) { error("不能重复持久化同一次取消") })
+        assertFalse(disk.cancelCurrent(2) { error("不能越过下一项") })
+        assertFalse(disk.cancelCurrent(1) { false })
+        assertEquals(1, disk.completed)
+    }
 }

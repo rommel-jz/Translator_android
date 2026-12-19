@@ -50,14 +50,17 @@ internal class SafZipDestination(
     }
 
     override fun snapshot(uri: String) = CleanupDocuments.snapshot(context, Uri.parse(uri))
+    override fun exists(uri: String): Boolean =
+        resolver.query(Uri.parse(uri), arrayOf(Document.COLUMN_DOCUMENT_ID), null, null, null)
+            ?.use { it.moveToFirst() } ?: error("无法核对目标文件名")
     override fun input(uri: String): InputStream = resolver.openInputStream(Uri.parse(uri))
         ?: error("无法读取续解文件")
-    override fun append(uri: String): OutputStream = resolver.openOutputStream(Uri.parse(uri), "wa")
+    override fun output(uri: String): OutputStream = resolver.openOutputStream(Uri.parse(uri), "wt")
         ?: error("无法写入解压临时文件")
-    override fun publish(temp: String, dest: String) {
+    override fun publish(temp: String, dest: String): String {
         val name = id(dest).substringAfterLast('/').substringAfter(':')
         val result = DocumentsContract.renameDocument(resolver, Uri.parse(temp), name)
-        check(result?.toString() == dest) { "无法确认文件名或已存在同名文件：$name" }
+        return result?.toString() ?: error("无法确认文件名或已存在同名文件：$name")
     }
     override fun discard(uri: String) = CleanupDocuments.delete(context, Uri.parse(uri))
     override fun checkSpace(remaining: Long) = StorageCheck.checkOutput(context, tree, remaining)

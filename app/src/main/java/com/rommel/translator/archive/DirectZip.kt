@@ -26,8 +26,8 @@ internal class DirectZip private constructor(
 
     private val buffer = ByteArray(64 * 1024)
 
-    fun unchanged(check: () -> Unit) =
-        channel.size() == layout.zipEnd && fingerprint(channel, layout, check) == fingerprint
+    fun unchanged(current: FileChannel, check: () -> Unit) =
+        current.size() == layout.zipEnd && fingerprint(current, layout, check) == fingerprint
 
     /** 只访问指定条目的本地头及数据，恢复时无需顺序解码之前的条目。 */
     fun write(item: Item, output: OutputStream, onBytes: (Long) -> Unit) {
@@ -37,9 +37,7 @@ internal class DirectZip private constructor(
         val end = headers.getOrNull(item.index + 1)?.offset ?: layout.centralOffset
         ArchiveExtractor.readZipEntry(channel, entry, end, charset) { zip ->
             ArchiveExtractor.copyZipEntry(item.path, zip, output, item.size, item.crc, buffer, onBytes)
-            if (zip.compressedCount != entry.compressedSize) {
-                throw IOException("ZIP 条目压缩长度异常：${item.path}")
-            }
+            true
         }
     }
 
@@ -75,7 +73,7 @@ internal class DirectZip private constructor(
                     8 -> true
                     else -> false
                 }
-                if (!entry.ordinary || !supported || entry.isDirectory && entry.crc != 0L ||
+                if (!entry.ordinary || !supported ||
                     entry.offset < nextOffset || entry.size > Long.MAX_VALUE - total) return@visit false
                 val dataEnd = entry.offset + 30L + entry.compressedSize
                 if (layout.centralOffset - dataEnd < entry.rawName.size) return@visit false
@@ -87,6 +85,14 @@ internal class DirectZip private constructor(
                 true
             }
             if (items.size.toLong() != layout.entryCount) return null
+            // 文件写入时再校验，目录只创建一次，必须在发布之前核实其本地内容。
+            headers.forEachIndexed { index, entry ->
+                if (entry.isDirectory) {
+                    check()
+                    val end = headers.getOrNull(index + 1)?.offset ?: layout.centralOffset
+                    ArchiveExtractor.verifyZipDirectory(channel, entry, end, charset)
+                }
+            }
             val fingerprint = fingerprint(channel, layout, check)
             return DirectZip(channel, layout, charset, headers, items, total, fingerprint)
         }
