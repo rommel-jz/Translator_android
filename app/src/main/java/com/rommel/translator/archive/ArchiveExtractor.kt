@@ -22,7 +22,10 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
+import java.nio.charset.Charset
 import java.util.zip.CRC32
 
 /**
@@ -143,19 +146,7 @@ object ArchiveExtractor {
                     if (entry.isDirectory) {
                         writer.directory(name)
                     } else if (writer.include(name, entry.size)) {
-                        val part = BoundedSeekableByteChannelInputStream(
-                            entry.offset, layout.centralOffset - entry.offset, source.channel
-                        )
-                        // 解码器内部会做小块读取，大文件加缓冲，避免每次都重新定位文件。
-                        val input = if (entry.compressedSize >= 64 * 1024) part.buffered(64 * 1024) else part
-                        ZipArchiveInputStream(input, charset?.name() ?: "UTF-8").use { zip ->
-                            val local = zip.nextEntry ?: throw IOException("ZIP 条目缺失：$name")
-                            if (local.method != entry.method || !entry.rawName.contentEquals(local.rawName) ||
-                                local.generalPurposeBit.usesDataDescriptor() != entry.hasDataDescriptor ||
-                                (!entry.hasDataDescriptor && (local.crc != entry.crc || local.size != entry.size ||
-                                    local.compressedSize != entry.compressedSize))) {
-                                throw IOException("ZIP 文件头与中央目录不符：$name")
-                            }
+                        readZipEntry(source.channel, entry, layout.centralOffset, charset) { zip ->
                             writer.write(name, zip, entry.size, entry.crc)
                         }
                     }
@@ -164,6 +155,27 @@ object ArchiveExtractor {
             }
         }
         return writer.finish()
+    }
+
+    /** 普通 ZIP 暂存和直写共用相同的本地文件头校验。通道由调用者关闭。 */
+    internal fun readZipEntry(
+        source: FileChannel, entry: ZipCentralDirectory.Entry, end: Long,
+        charset: Charset?, consume: (ZipArchiveInputStream) -> Unit
+    ) {
+        val part = BoundedSeekableByteChannelInputStream(entry.offset, end - entry.offset, source)
+        // 解码器内部会做小块读取，大文件加缓冲，避免每次都重新定位文件。
+        val input = if (entry.compressedSize >= 64 * 1024) part.buffered(64 * 1024) else part
+        ZipArchiveInputStream(input, charset?.name() ?: "UTF-8").use { zip ->
+            val local = zip.nextEntry ?: throw IOException("ZIP 条目缺失：${entry.name(charset)}")
+            if (local.method != entry.method || !entry.rawName.contentEquals(local.rawName) ||
+                local.generalPurposeBit.usesEncryption() != entry.encrypted ||
+                local.generalPurposeBit.usesDataDescriptor() != entry.hasDataDescriptor ||
+                (!entry.hasDataDescriptor && (local.crc != entry.crc || local.size != entry.size ||
+                    local.compressedSize != entry.compressedSize))) {
+                throw IOException("ZIP 文件头与中央目录不符：${entry.name(charset)}")
+            }
+            consume(zip)
+        }
     }
 
     private const val ZIP_TAIL_SCAN_STANDARD = 65557
@@ -412,6 +424,27 @@ object ArchiveExtractor {
         return LZMAInputStream(raw, -1L, propsByte, dictSize)
     }
 
+    /** 验证条目解压后的长度和 CRC，超过声明长度的数据不会写入目标。 */
+    internal fun copyZipEntry(
+        name: String, input: InputStream, output: OutputStream, expected: Long, expectedCrc: Long?,
+        buffer: ByteArray, onBytes: (Long) -> Unit
+    ) {
+        val crc = CRC32()
+        var size = 0L
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            if (n > expected - size) throw IOException("ZIP 条目长度异常：$name")
+            output.write(buffer, 0, n)
+            if (expectedCrc != null) crc.update(buffer, 0, n)
+            size += n
+            onBytes(size)
+        }
+        if (size != expected || expectedCrc != null && crc.value != expectedCrc) {
+            throw IOException("ZIP 条目大小或 CRC 校验失败：$name")
+        }
+    }
+
     /** 所有 ZIP 解码器共用同一套输出、进度与完整性检查。 */
     private class ZipWriter(
         private val destDir: File,
@@ -442,17 +475,10 @@ object ArchiveExtractor {
                 return
             }
             target.parentFile?.mkdirs()
-            val crc = CRC32()
-            var size = 0L
+            val before = done
             target.outputStream().buffered().use { output ->
-                while (true) {
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    size += n
-                    if (size > expected) throw IOException("ZIP 条目长度异常：$name")
-                    output.write(buffer, 0, n)
-                    if (expectedCrc != null) crc.update(buffer, 0, n)
-                    done += n
+                copyZipEntry(name, input, output, expected, expectedCrc, buffer) { size ->
+                    done = before + size
                     onBytes?.invoke(done, total)
                     val percent = (done * 100 / total.coerceAtLeast(1)).toInt().coerceIn(0, 99)
                     if (percent != previous) {
@@ -460,9 +486,6 @@ object ArchiveExtractor {
                         progress(percent, name)
                     }
                 }
-            }
-            if (size != expected || expectedCrc != null && crc.value != expectedCrc) {
-                throw IOException("ZIP 条目大小或 CRC 校验失败：$name")
             }
             hasContent = true
         }

@@ -6,6 +6,7 @@ import java.io.File
 /** 发布途中逐项记账。异常退出时只登记已核对的输出，原包和安装清理均不参与。 */
 internal class OutputJournal(
     workDir: File,
+    private val willResume: () -> Boolean = { false },
     private val saveManual: (File, Boolean) -> Boolean
 ) : AutoCloseable {
     private val pending = File(workDir, "cleanup.pending")
@@ -61,7 +62,8 @@ internal class OutputJournal(
 
     override fun close() {
         // use 在取消和写入失败时也会关闭日志，此时绝不能登记原卷。
-        finish(emptyList(), 0, true, null)
+        // 系统重建服务时，断点中的文件将由下一轮重新核对和登记，不能同时列为残留。
+        if (!willResume()) finish(emptyList(), 0, true, null)
         runCatching { stream?.close() }
     }
 }

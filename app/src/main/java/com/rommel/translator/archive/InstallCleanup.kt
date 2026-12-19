@@ -65,8 +65,8 @@ internal object InstallCleanup {
     }
 
     /** 只有完整发布的批次才允许登记安装后自动清理。 */
-    class Recorder(private val context: Context, workDir: File) : AutoCloseable {
-        private val journal = OutputJournal(workDir) { file, incomplete ->
+    class Recorder(private val context: Context, workDir: File, willResume: () -> Boolean = { false }) : AutoCloseable {
+        private val journal = OutputJournal(workDir, willResume) { file, incomplete ->
             ManualCleanup.register(context, file, incomplete)
         }
 

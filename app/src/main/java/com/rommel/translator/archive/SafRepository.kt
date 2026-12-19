@@ -189,7 +189,7 @@ object SafOutput {
             resolver, parent, if (directory) DocumentsContract.Document.MIME_TYPE_DIR else "application/octet-stream", name
         ) ?: error("无法创建：$name")
 
-    private fun childNames(resolver: ContentResolver, tree: Uri, parentId: String): MutableSet<String> {
+    internal fun childNames(resolver: ContentResolver, tree: Uri, parentId: String): MutableSet<String> {
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
         val column = DocumentsContract.Document.COLUMN_DISPLAY_NAME
         val names = sortedSetOf(String.CASE_INSENSITIVE_ORDER)

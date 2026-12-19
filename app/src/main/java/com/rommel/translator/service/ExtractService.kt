@@ -48,6 +48,7 @@ import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.ExtractState
 import com.rommel.translator.archive.ExtractedApk
 import com.rommel.translator.archive.FailedExtraction
+import com.rommel.translator.archive.LocalZip
 import com.rommel.translator.archive.ManualCleanup
 import com.rommel.translator.archive.NestedExtractor
 import com.rommel.translator.archive.StorageCheck
@@ -81,7 +82,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-/** 前台服务：在后台完成“合并分卷 → 解压到临时目录 → 写入 SAF 输出目录” */
+/** 前台服务：普通 ZIP 可直接逐文件写入，其他格式先解码至私有暂存目录。 */
 class ExtractService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -336,7 +337,7 @@ class ExtractService : Service() {
                 val outcome = try {
                     TaskQueue.checkCancellation()
                     val current = if (batch.retry) WatchControl.refreshManualVolumes(this, req) else req
-                    val item = runExtract(current, index + 1, batch)
+                    val item = runExtract(id, current, index + 1, batch)
                     end = item.state
                     appCount += item.appCount
                     apps.addAll(item.apps.take(MAX_APKS - apps.size))
@@ -412,7 +413,124 @@ class ExtractService : Service() {
         }
     }
 
-    private suspend fun runExtract(req: ExtractRequest, index: Int, batch: PendingExtractStore.Batch): PublishedItem = withContext(Dispatchers.IO) {
+    private data class Staged(val complete: Boolean, val nested: NestedExtractor.Result, val password: String?)
+
+    private suspend fun CoroutineScope.stageArchive(
+        req: ExtractRequest, workDir: File, outDir: File, nestedEnabled: Boolean,
+        meter: () -> (Long, Long) -> Unit
+    ): Staged {
+        val prepared = ArchivePreparer.prepare(
+            this@ExtractService, req.volumeUris, req.format, req.archiveName, workDir, onBytes = meter()
+        ) { p ->
+            if (job?.isActive != true) throw CancellationException("cancelled")
+            waitIfPaused()
+            val mapped = p * 10 / 100
+            val cur = if (req.volumeUris.size > 1) "合并分卷（共 ${req.volumeUris.size} 卷）" else req.archiveName
+            ExtractStatus.update { it.copy(percent = mapped, stage = "准备压缩包", currentFile = cur) }
+            updateNotification("准备压缩包", mapped, cur)
+            updateOverlay("准备压缩包", mapped, cur)
+        }
+        ensureActive()
+        waitIfPaused()
+
+        var effectivePassword = req.password?.takeIf { it.isNotEmpty() }
+        var usedCrack = false
+        if (effectivePassword == null) {
+            // 不做字典/穷举破解，只尝试密码本中已经记住的密码
+            val savedPasswords = PasswordVault.commonPasswords(this@ExtractService)
+            ExtractStatus.update { it.copy(percent = 10, stage = "尝试密码本密码", currentFile = "", transferText = "") }
+            updateNotification("尝试密码本密码", 10)
+            updateOverlay("尝试密码本密码", 10, req.archiveName)
+            val crackResult = PasswordCracker.crack(
+                archive = prepared.file,
+                format = prepared.format,
+                archiveName = req.archiveName,
+                volumeFiles = prepared.volumeFiles,
+                options = PasswordCracker.Options(
+                    preferred = savedPasswords,
+                    onlyPreferred = true
+                ),
+                isCancelled = { job?.isActive != true },
+                onProgress = { tried, total, _ ->
+                    ensureActive()
+                    waitIfPaused()
+                    val mapped = 10 + ((tried.toLong() * 20) / total.coerceAtLeast(1)).toInt().coerceIn(0, 20)
+                    val cur = "正在尝试密码本中的密码（$tried/$total）"
+                    ExtractStatus.update { it.copy(percent = mapped, stage = "尝试密码本密码", currentFile = cur) }
+                    updateNotification("尝试密码本密码", mapped, cur)
+                    updateOverlay("尝试密码本密码", mapped, cur)
+                }
+            )
+            ensureActive()
+            waitIfPaused()
+            if (crackResult.encrypted) {
+                if (crackResult.password != null) {
+                    effectivePassword = crackResult.password
+                    usedCrack = true
+                    ExtractStatus.update { it.copy(foundPassword = effectivePassword) }
+                } else if (savedPasswords.isEmpty()) {
+                    throw IllegalStateException("压缩包已加密，请输入密码")
+                } else {
+                    throw IllegalStateException("压缩包已加密，密码本中没有可用密码，请手动输入密码")
+                }
+            }
+        }
+
+        val cached = prepared.volumeFiles.ifEmpty { listOf(prepared.file) }
+        ExtractStatus.update { it.copy(stage = "检查剩余空间", currentFile = req.archiveName, transferText = "") }
+        val estimate = if (req.selected == null) StorageCheck.estimateOutput(prepared, req.archiveName, effectivePassword)
+            else EntrySelection(req.selected).estimate()
+        estimate?.let { info ->
+            val shared = StorageCheck.isPrimary(req.outputTreeUri)
+            val required = StorageCheck.remainingNeeded(cached.sumOf { it.length() }, info.totalSize,
+                shared, info.largestFile)
+            StorageCheck.check(required, workDir, "手机存储")
+            if (!shared) StorageCheck.checkOutput(this@ExtractService, req.outputTreeUri, info.totalSize)
+        }
+        ensureActive()
+        waitIfPaused()
+        val extractBase = if (usedCrack) 30 else 10
+        ExtractStatus.update { it.copy(percent = extractBase, stage = "解压中", currentFile = "") }
+        updateNotification("解压中", extractBase)
+        updateOverlay("解压中", extractBase, req.archiveName)
+        val outerComplete = ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, effectivePassword, outDir, prepared.volumeFiles, onBytes = meter(), selected = req.selected) { p, file ->
+            ensureActive()
+            waitIfPaused()
+            val mapped = extractionProgress(extractBase, p)
+            ExtractStatus.update { it.copy(percent = mapped, stage = "解压中", currentFile = file) }
+            updateNotification("解压中", mapped, file)
+            updateOverlay("解压中", mapped, file)
+        }
+        ensureActive()
+        waitIfPaused()
+        if (outDir.walkTopDown().drop(1).none { it.isFile || it.isDirectory }) {
+            throw IllegalStateException("压缩包内没有可解压的内容，可能已损坏、不完整或格式特殊")
+        }
+        // 解码器已关闭，先释放本次准备阶段的私有副本，为写入目标目录腾出空间。
+        cached.filter { it.parentFile == workDir }.forEach { it.delete() }
+        val nested = if (outerComplete && nestedEnabled &&
+            ExtractionOptions.enabled(this@ExtractService, ExtractionOptions.NESTED)) {
+            updateNotification("检查内层压缩包", 80)
+            NestedExtractor.extract(outDir) { name ->
+                ensureActive()
+                waitIfPaused()
+                ExtractStatus.update { it.copy(stage = "解压内层压缩包", currentFile = name, transferText = "") }
+            }
+        } else NestedExtractor.Result(0, 0)
+        val complete = outerComplete && nested.skipped == 0
+        if (req.watchToken != null) {
+            val latest = req.volumeUris.mapNotNull { CleanupDocuments.snapshot(this@ExtractService, it) }
+            WatchControl.verify(this@ExtractService, req, latest, checkGroup = false)
+        }
+        ensureActive()
+        waitIfPaused()
+
+        ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "", transferText = "") }
+        updateOverlay("写入输出目录", 80)
+        return Staged(complete, nested, effectivePassword)
+    }
+
+    private suspend fun runExtract(id: String, req: ExtractRequest, index: Int, batch: PendingExtractStore.Batch): PublishedItem = withContext(Dispatchers.IO) {
         val total = batch.requests.size
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Translator:extract").apply {
@@ -465,143 +583,59 @@ class ExtractService : Service() {
                     }
                 }
             }
-            val prepared = ArchivePreparer.prepare(
-                this@ExtractService, req.volumeUris, req.format, req.archiveName, workDir, onBytes = meter()
-            ) { p ->
-                if (job?.isActive != true) throw CancellationException("cancelled")
-                waitIfPaused()
-                val mapped = p * 10 / 100
-                val cur = if (req.volumeUris.size > 1) "合并分卷（共 ${req.volumeUris.size} 卷）" else req.archiveName
-                ExtractStatus.update { it.copy(percent = mapped, stage = "准备压缩包", currentFile = cur) }
-                updateNotification("准备压缩包", mapped, cur)
-                updateOverlay("准备压缩包", mapped, cur)
-            }
-            ensureActive()
-            waitIfPaused()
-
-            var effectivePassword = req.password?.takeIf { it.isNotEmpty() }
-            var usedCrack = false
-            if (effectivePassword == null) {
-                // 不做字典/穷举破解，只尝试密码本中已经记住的密码
-                val savedPasswords = PasswordVault.commonPasswords(this@ExtractService)
-                ExtractStatus.update { it.copy(percent = 10, stage = "尝试密码本密码", currentFile = "", transferText = "") }
-                updateNotification("尝试密码本密码", 10)
-                updateOverlay("尝试密码本密码", 10, req.archiveName)
-                val crackResult = PasswordCracker.crack(
-                    archive = prepared.file,
-                    format = prepared.format,
-                    archiveName = req.archiveName,
-                    volumeFiles = prepared.volumeFiles,
-                    options = PasswordCracker.Options(
-                        preferred = savedPasswords,
-                        onlyPreferred = true
-                    ),
-                    isCancelled = { job?.isActive != true },
-                    onProgress = { tried, total, _ ->
-                        ensureActive()
-                        waitIfPaused()
-                        val mapped = 10 + ((tried.toLong() * 20) / total.coerceAtLeast(1)).toInt().coerceIn(0, 20)
-                        val cur = "正在尝试密码本中的密码（$tried/$total）"
-                        ExtractStatus.update { it.copy(percent = mapped, stage = "尝试密码本密码", currentFile = cur) }
-                        updateNotification("尝试密码本密码", mapped, cur)
-                        updateOverlay("尝试密码本密码", mapped, cur)
-                    }
-                )
-                ensureActive()
-                waitIfPaused()
-                if (crackResult.encrypted) {
-                    if (crackResult.password != null) {
-                        effectivePassword = crackResult.password
-                        usedCrack = true
-                        ExtractStatus.update { it.copy(foundPassword = effectivePassword) }
-                    } else if (savedPasswords.isEmpty()) {
-                        throw IllegalStateException("压缩包已加密，请输入密码")
-                    } else {
-                        throw IllegalStateException("压缩包已加密，密码本中没有可用密码，请手动输入密码")
-                    }
-                }
-            }
-
-            val cached = prepared.volumeFiles.ifEmpty { listOf(prepared.file) }
-            ExtractStatus.update { it.copy(stage = "检查剩余空间", currentFile = req.archiveName, transferText = "") }
-            val estimate = if (req.selected == null) StorageCheck.estimateOutput(prepared, req.archiveName, effectivePassword)
-                else EntrySelection(req.selected).estimate()
-            estimate?.let { info ->
-                val shared = StorageCheck.isPrimary(req.outputTreeUri)
-                val required = StorageCheck.remainingNeeded(cached.sumOf { it.length() }, info.totalSize,
-                    shared, info.largestFile)
-                StorageCheck.check(required, workDir, "手机存储")
-                if (!shared) StorageCheck.checkOutput(this@ExtractService, req.outputTreeUri, info.totalSize)
-            }
-            ensureActive()
-            waitIfPaused()
-            val extractBase = if (usedCrack) 30 else 10
-            ExtractStatus.update { it.copy(percent = extractBase, stage = "解压中", currentFile = "") }
-            updateNotification("解压中", extractBase)
-            updateOverlay("解压中", extractBase, req.archiveName)
-            val outerComplete = ArchiveExtractor.extract(prepared.file, prepared.format, req.archiveName, effectivePassword, outDir, prepared.volumeFiles, onBytes = meter(), selected = req.selected) { p, file ->
-                ensureActive()
-                waitIfPaused()
-                val mapped = extractionProgress(extractBase, p)
-                ExtractStatus.update { it.copy(percent = mapped, stage = "解压中", currentFile = file) }
-                updateNotification("解压中", mapped, file)
-                updateOverlay("解压中", mapped, file)
-            }
-            ensureActive()
-            waitIfPaused()
-            if (outDir.walkTopDown().drop(1).none { it.isFile || it.isDirectory }) {
-                throw IllegalStateException("压缩包内没有可解压的内容，可能已损坏、不完整或格式特殊")
-            }
-            // 解码器已关闭，先释放本次准备阶段的私有副本，为写入目标目录腾出空间。
-            cached.filter { it.parentFile == workDir }.forEach { it.delete() }
-            val nested = if (outerComplete && nestedEnabled &&
-                ExtractionOptions.enabled(this@ExtractService, ExtractionOptions.NESTED)) {
-                updateNotification("检查内层压缩包", 80)
-                NestedExtractor.extract(outDir) { name ->
-                    ensureActive()
-                    waitIfPaused()
-                    ExtractStatus.update { it.copy(stage = "解压内层压缩包", currentFile = name, transferText = "") }
-                }
-            } else NestedExtractor.Result(0, 0)
-            val complete = outerComplete && nested.skipped == 0
-            if (req.watchToken != null) {
-                val latest = req.volumeUris.mapNotNull { CleanupDocuments.snapshot(this@ExtractService, it) }
-                WatchControl.verify(this@ExtractService, req, latest, checkGroup = false)
-            }
-            ensureActive()
-            waitIfPaused()
-
-            ExtractStatus.update { it.copy(percent = 80, stage = "写入输出目录", currentFile = "", transferText = "") }
-            updateOverlay("写入输出目录", 80)
-            val trackForInstall = complete && cleanupEnabled && InstallCleanup.enabled(this@ExtractService) &&
-                outDir.walkTopDown().any { it.isFile && it.extension.equals("apk", ignoreCase = true) }
-            val deleteAfterExtract = complete && deleteRequested && SourceCleanup.enabled(this@ExtractService)
-            val recorder = InstallCleanup.Recorder(this@ExtractService, workDir)
             val apps = mutableListOf<TrackedFile>()
             var appCount = 0
-            var stage = when {
-                !complete -> "未能确认全部内容完整，已保留原包并跳过自动清理"
-                !whole -> "已提取所选 ${req.selected!!.size} 项，已保留原包"
-                else -> "解压完成"
+            fun addApk(entry: TrackedFile, expectedSize: Long, file: File? = null) {
+                if (!entry.name.endsWith(".apk", true)) return
+                appCount++
+                if (entry.size == expectedSize && entry.size > 0 && apps.size < MAX_APKS) {
+                    apps += entry
+                    if (file != null) ApkDetailsCache.capture(this@ExtractService, file, entry)
+                }
             }
-            if (nested.extracted > 0) stage += "，已展开 ${nested.extracted} 个内包"
-            if (nested.skipped > 0) stage += "，跳过 ${nested.skipped} 个内包"
-            var lastWritePercent = -1
+            val complete: Boolean
+            val effectivePassword: String?
+            val deleteAfterExtract: Boolean
+            var stage: String
             var outputVerified = true
+            val checkpointFile = PendingExtractStore.zipCheckpoint(this@ExtractService, id, index)
+            val recorder = InstallCleanup.Recorder(this@ExtractService, workDir) {
+                !isActive && !cancelled && checkpointFile.exists()
+            }
             val published = recorder.use { log ->
+                val direct = LocalZip.publishIfSupported(
+                    this@ExtractService, req, sources.singleOrNull(), nestedEnabled,
+                    checkpointFile, log,
+                    onFile = { addApk(it, it.size) },
+                    checkActive = { ensureActive(); waitIfPaused() },
+                    onProgress = { label, name, percent ->
+                        ExtractStatus.update { it.copy(percent = percent, stage = label, currentFile = name) }
+                        updateNotification(label, percent, name)
+                        updateOverlay(label, percent, name)
+                    },
+                    onBytes = meter()
+                )
+                val staged = if (direct == null) stageArchive(req, workDir, outDir, nestedEnabled, ::meter) else null
+                complete = staged?.complete ?: true
+                effectivePassword = staged?.password
+                val nested = staged?.nested ?: NestedExtractor.Result(0, 0)
+                deleteAfterExtract = complete && deleteRequested && SourceCleanup.enabled(this@ExtractService)
+                stage = when {
+                    !complete -> "未能确认全部内容完整，已保留原包并跳过自动清理"
+                    !whole -> "已提取所选 ${req.selected!!.size} 项，已保留原包"
+                    direct != null && direct.resumed > 0 -> "续解完成，已跳过 ${direct.resumed} 个核对通过的文件"
+                    else -> "解压完成"
+                }
+                if (nested.extracted > 0) stage += "，已展开 ${nested.extracted} 个内包"
+                if (nested.skipped > 0) stage += "，跳过 ${nested.skipped} 个内包"
+                var lastWritePercent = -1
                 val checkWritten: (Uri, Long, File) -> Unit = { uri, expectedSize, file ->
                     val entry = CleanupDocuments.snapshot(this@ExtractService, uri)
                     if (entry?.size != expectedSize) outputVerified = false
                     log.add(entry?.takeIf { it.size == expectedSize })
-                    if (complete && entry != null && entry.name.endsWith(".apk", true)) {
-                        appCount++
-                        if (entry.size == expectedSize && entry.size > 0 && apps.size < MAX_APKS) {
-                            apps += entry
-                            ApkDetailsCache.capture(this@ExtractService, file, entry)
-                        }
-                    }
+                    if (complete && entry != null) addApk(entry, expectedSize, file)
                 }
-                val output = SafOutput.publishToTree(
+                val output = direct?.output ?: SafOutput.publishToTree(
                     this@ExtractService, outDir, req.outputTreeUri, req.outputFolderName,
                     req.outputParentDocId, checkWritten, onBytes = meter(),
                     onDirectoryCreated = log::directory, onIncompleteFile = log::incompleteFile
@@ -623,6 +657,7 @@ class ExtractService : Service() {
                 waitIfPaused()
                 ensureActive()
                 TaskQueue.finishWriting()
+                val trackForInstall = complete && cleanupEnabled && InstallCleanup.enabled(this@ExtractService) && appCount > 0
                 val deferred = SourceCleanup.sourcesForInstall(sources, deleteAfterExtract || !whole)
                 if (!outputVerified) stage = "无法核对输出文件大小，已保留原包并跳过自动清理"
                 if (complete && outputVerified && !log.register(output, deferred, if (deleteAfterExtract || !whole) 0 else req.volumeUris.size,

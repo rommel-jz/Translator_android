@@ -25,7 +25,8 @@ internal object ZipCentralDirectory {
         val size: Long,
         val compressedSize: Long,
         val crc: Long,
-        val offset: Long
+        val offset: Long,
+        val ordinary: Boolean
     ) {
         val encrypted get() = flags and 1 != 0
         val hasDataDescriptor get() = flags and 8 != 0
@@ -111,8 +112,12 @@ internal object ZipCentralDirectory {
         val directory = name.last().toInt() == '/'.code || name.last().toInt() == '\\'.code ||
             header[38].toInt() and 0x10 != 0 || header[41].toInt() and 0xf0 == 0x40
         if (directory && size != 0L) invalid()
+        // 直写只接管首卷中的普通文件和目录，允许 DEFLATE 选项、数据描述符和 UTF-8 标志。
+        val type = header[41].toInt() and 0xf0
+        val ordinary = ZipShort.getValue(header, 34) == 0 && flags and 0x080e.inv() == 0 &&
+            (type == 0 || type == 0x40 || type == 0x80)
         return Entry(name, unicodeName, flags, directory, ZipShort.getValue(header, 10), size,
-            compressed, ZipLong.getValue(header, 16), layout.shift + offset)
+            compressed, ZipLong.getValue(header, 16), layout.shift + offset, ordinary)
     }
 
     private fun invalid(): Nothing = throw IOException("ZIP 中央目录损坏或不完整")

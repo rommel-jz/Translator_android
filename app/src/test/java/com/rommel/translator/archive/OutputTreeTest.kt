@@ -54,6 +54,18 @@ class OutputTreeTest {
     private fun onlyPlan(current: Map<String, TrackedFile>) =
         ManualPlan.inspect(records.listFiles()!!.single(), snapshot = current::get)
 
+    @Test fun `保留续解进度的中断不能把待复用的文件登记为残留`() {
+        var interrupted = false
+        OutputJournal(temp.newFolder(), { interrupted }) { file, partial ->
+            ManualCleanup.register(records, file, partial)
+        }.use {
+            it.directory("Game", "out")
+            it.add(first)
+            interrupted = true
+        }
+        assertTrue(records.listFiles()!!.isEmpty())
+    }
+
     @Test
     fun `写出中取消只登记已写文件 清理时保留用户改动和后来新增的文件`() {
         val failure = runCatching {

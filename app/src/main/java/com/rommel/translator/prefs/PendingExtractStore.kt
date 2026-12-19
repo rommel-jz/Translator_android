@@ -11,6 +11,7 @@ import com.rommel.translator.archive.PreviewEntry
 import com.rommel.translator.archive.SourceCleanup
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 /** Intent 仅携带任务 ID。队列清单与进度分别存放，只在追加或调整顺序时重写清单。 */
@@ -115,11 +116,16 @@ internal object PendingExtractStore {
         false
     }
 
+    /** 同一批次仅允许调整当前位置之后的任务，以批次和序号隔离不同压缩包。 */
+    fun zipCheckpoint(context: Context, id: String, index: Int) =
+        File(context.noBackupFilesDir, "zip_progress/$id-$index.bin")
+
     fun checkpoint(context: Context, id: String, progress: BatchProgress) {
-        cursor(context).edit().putString("id", id).putInt("completed", progress.completed)
+        val advanced = cursor(context).edit().putString("id", id).putInt("completed", progress.completed)
             .putInt("failed", progress.failed).putInt("partial", progress.partial)
             .putString("retryState", progress.retryState)
             .putString("details", JSONArray(progress.details).toString()).commit()
+        if (advanced) zipCheckpoint(context, id, progress.completed).delete()
     }
 
     @Synchronized
@@ -166,7 +172,12 @@ internal object PendingExtractStore {
     @Synchronized
     fun clear(context: Context, id: String) {
         if (currentId(context) != id) return
-        store(context).edit().clear().apply()
+        val cleared = store(context).edit().clear().commit()
         cursor(context).edit().clear().apply()
+        if (cleared) {
+            File(context.noBackupFilesDir, "zip_progress").listFiles()?.forEach {
+                if (it.name.startsWith("$id-") && it.extension == "bin") it.delete()
+            }
+        }
     }
 }

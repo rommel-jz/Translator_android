@@ -1,10 +1,10 @@
 {
-    "versionCode":  42,
-    "versionName":  "0.21.10",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.21.10/Translator_android-v0.21.10-debug.apk",
+    "versionCode":  43,
+    "versionName":  "0.22.0",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.22.0/Translator_android-v0.22.0-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.10/Translator_android-v0.21.10-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.21.10/Translator_android-v0.21.10-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.0/Translator_android-v0.22.0-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.22.0/Translator_android-v0.22.0-debug.apk"
                 ],
-    "notes":  "新增包内搜索、选择提取、提取 APK 和已安装版本对比。任务中心可追加、调整和取消任务。文件页可压缩 ZIP、查找重复文件。修复原包删除、空目录、解压残留及密码本问题。监听目录支持独立规则，升级后默认保留原件，自动清理需逐个目录允许。"
+    "notes":  "普通单卷 ZIP 现在可以直接逐文件写入本地目录，减少临时空间占用。被系统中断后，重新打开译盒会核对并跳过已完成文件，接着处理未完成的内容。源包或已完成文件有变化时停止续解。分卷、加密、选择提取和递归解压仍使用原流程。"
 }
