@@ -193,8 +193,8 @@ object ArchiveExtractor {
         }
     }
 
-    private const val ZIP_TAIL_SCAN_STANDARD = 65557
-    private const val ZIP_TAIL_SCAN_EXTENDED = 1024 * 1024
+    internal const val ZIP_TAIL_SCAN_STANDARD = 65557
+    internal const val ZIP_TAIL_SCAN_EXTENDED = 1024 * 1024
 
     private data class EocdFields(
         val eocdAbs: Long,
@@ -257,6 +257,12 @@ object ArchiveExtractor {
             }
         }
         return null
+    }
+
+    /** 数字分卷的结束记录可以跨卷，也可能跟有附加数据。这里只判断是否还要等下一卷。 */
+    internal fun hasZipEnd(tail: ByteArray): Boolean {
+        val end = findEocd(tail.size.toLong(), tail.size) { _, _ -> tail } ?: return false
+        return end.eocdAbs + 22 + end.commentLen <= tail.size
     }
 
     internal fun findZipLayout(archive: File): ZipLayout? {

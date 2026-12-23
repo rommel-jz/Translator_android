@@ -134,7 +134,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
     }
 
     WatchSection {
-        OptionSwitch("监听新下载", "后台监听会显示常驻通知。仅处理新增或更新的压缩包，文件稳定 30 秒后按目录规则处理。", config.enabled) {
+        OptionSwitch("监听新下载", "每个新包或分卷组单独计时，稳定 30 秒后依次处理。其他文件可以继续下载。后台监听会显示常驻通知。", config.enabled) {
             if (it && config.folders.isEmpty()) pick(enable = true)
             else applyRules(config.copy(enabled = it))
         }

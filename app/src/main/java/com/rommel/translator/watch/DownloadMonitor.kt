@@ -3,6 +3,7 @@ package com.rommel.translator.watch
 import android.content.Context
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import com.rommel.translator.ExtractStatus
@@ -33,6 +34,7 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
         override fun onChange(selfChange: Boolean) { refresh() }
     }
     private val registered = mutableSetOf<Uri>()
+    private val volumes = config.folders.associate { it.ledgerId to WatchVolumes() }
     private val observerLimit = 2 * (config.folders.size +
         config.folders.count(config::recursive) * (WatchPlanner.MAX_DIRECTORIES - 1))
     // 单独监听的子目录不会计入父目录。用授权列表区分范围切换和监听中创建的新目录。
@@ -64,18 +66,14 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
             while (true) {
                 currentCoroutineContext().ensureActive()
                 if (WatchControl.config(context).value != config) return
-                var waiting = false
-                var pendingVolume: String? = null
+                val round = WatchRound()
                 var issue: String? = null
                 val requests = mutableListOf<ExtractRequest>()
                 val excluded = exclusions()
                 for (folder in config.folders) {
                     try {
                         val excludedIds = excluded[Uri.parse(folder.uri).authority].orEmpty()
-                        val result = scan(folder, excludedIds, requests) {
-                            if (pendingVolume == null) pendingVolume = it
-                        }
-                        waiting = waiting || result
+                        scan(folder, excludedIds, requests, round)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: WatchLimitExceeded) {
@@ -90,15 +88,13 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
                     WatchControl.config(context).value == config && !busy() && enqueue(requests)
                 }
                 currentCoroutineContext().ensureActive()
-                WatchControl.status.value = issue ?: when {
-                    accepted -> "已提交 ${requests.size} 个新压缩包"
-                    waiting && busy() -> "新下载将在当前操作结束后处理"
-                    waiting -> "等待下载完成 · 正在核对文件"
-                    else -> pendingVolume ?: "监听 ${config.folders.size} 个文件夹 · 等待新下载"
-                }
+                val occupied = busy()
+                WatchControl.status.value = issue ?: if (accepted) "已提交 ${requests.size} 个新压缩包"
+                    else round.status(occupied, config.folders.size)
                 // 下载器可能每写一个分块就通知一次。合并事件，空闲时不持有唤醒锁。
-                delay(3_000)
-                withTimeoutOrNull(if (waiting) 7_000 else 87_000) { changes.receive() }
+                val coalesce = 3_000L
+                delay(coalesce)
+                withTimeoutOrNull(round.pollInterval(occupied) - coalesce) { changes.receive() }
             }
         } finally {
             runCatching { resolver.unregisterContentObserver(observer) }
@@ -123,11 +119,9 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
     }
 
     private suspend fun scan(
-        folder: WatchFolder, excluded: Set<String>, requests: MutableList<ExtractRequest>,
-        onPendingVolume: (String) -> Unit
-    ): Boolean {
+        folder: WatchFolder, excluded: Set<String>, requests: MutableList<ExtractRequest>, round: WatchRound
+    ) {
         val ledger = WatchControl.ledger(context, folder)
-        if (busy() && ledger.initialized()) return false
         val tree = Uri.parse(folder.uri)
         val root = DocumentsContract.getTreeDocumentId(tree)
         val recursive = config.recursive(folder)
@@ -136,36 +130,34 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
             listen(children)
             listWatchFiles(context, children, maxFiles = remaining, onDirectory = add, listen = ::listen)
         }
-        scan.waiting?.let(onPendingVolume)
         val groups = scan.groups.filterNot { ManualZipOutputs.contains(tree.authority, it) }
-        val now = System.currentTimeMillis()
+        val volumeCheck = volumes.getValue(folder.ledgerId)
+        volumeCheck.retain(groups)
         currentCoroutineContext().ensureActive()
-        if (WatchControl.config(context).value != config) return false
-        val marks = ledger.observe(groups, now, if (recursive) scopes[tree.authority].orEmpty() else "")
-        if (marks.values.none { !it.handled }) return false
-        if (busy()) return true
+        if (WatchControl.config(context).value != config) return
         // 每批只使用一个目录的安装和清理策略。仅提醒目录不读取密码，也不需要输出目录。
         val notifyOnly = folder.rules.notifyOnly
-        if (!notifyOnly && requests.isNotEmpty()) return true
+        val scope = if (recursive) scopes[tree.authority].orEmpty() else ""
+        val candidates = round.candidates(scan.copy(groups = groups), ledger, scope, System.currentTimeMillis(),
+            busy = busy() || (!notifyOnly && requests.isNotEmpty()))
+        if (candidates.isEmpty()) return
         val useDefault = !notifyOnly && config.defaultOutput(folder)
         val output = if (useDefault) Uri.parse(requireNotNull(FolderPrefs.defaultFolder(context))) else tree
         val ignored = mutableListOf<String>()
         val reminders = mutableListOf<WatchGroup>()
         var probed = 0
-        var waiting = false
-        for (group in groups) {
+        for (group in candidates) {
             currentCoroutineContext().ensureActive()
-            val mark = marks.getValue(group.fingerprint)
-            if (mark.handled) continue
-            if (!WatchPlanner.ready(mark, now) || (!notifyOnly && requests.size >= 32) || busy()) {
-                waiting = true
-                continue
-            }
-            if (group.parts.size == 1 && group.format == ArchiveFormat.UNKNOWN && probed >= 32) {
-                waiting = true
-                continue
-            }
+            if ((!notifyOnly && requests.size >= 32) || busy()) break
+            if (group.parts.size == 1 && group.format == ArchiveFormat.UNKNOWN && probed >= 32) continue
             val uris = group.parts.map { DocumentsContract.buildDocumentUriUsingTree(tree, it.id) }
+            val missing = volumeCheck.needsMore(group) { index ->
+                resolver.openFileDescriptor(uris[index], "r")?.let { ParcelFileDescriptor.AutoCloseInputStream(it) }
+            }
+            if (missing) {
+                round.waitForVolumes(group)
+                continue
+            }
             val format = if (group.format == ArchiveFormat.UNKNOWN && group.parts.size == 1) {
                 // 每轮仅探测少量新文件，避免同时打开大量视频、图片或说明文档。
                 probed++
@@ -199,8 +191,10 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
             WatchReminder.post(context, folder, root, reminders)
             ignored += reminders.map { it.fingerprint }
         }
-        if (ignored.isNotEmpty()) ledger.markHandled(ignored)
-        return waiting || requests.isNotEmpty()
+        if (ignored.isNotEmpty()) {
+            ledger.markHandled(ignored)
+            round.handled(ignored.size)
+        }
     }
 }
 

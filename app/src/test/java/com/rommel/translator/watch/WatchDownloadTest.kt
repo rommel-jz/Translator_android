@@ -5,13 +5,139 @@ import com.rommel.translator.archive.ArchiveFixtures
 import com.rommel.translator.archive.ArchivePreparer
 import com.rommel.translator.archive.BatchProgress
 import com.rommel.translator.archive.MediaArchiveDetector
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
 
 class WatchDownloadTest {
     @get:Rule val temp = TemporaryFolder()
+
+    private fun missing(vararg files: File): Boolean {
+        val group = WatchPlanner.groups(files.map { WatchFile(it.name, it.name, it.length(), 100) }).single()
+        return WatchVolumes().needsMore(group) { index -> temp.root.resolve(group.parts[index].name).inputStream() }
+    }
+
+    @Test fun `连续编号的 7z 还没到包头声明的长度时等待末卷`() {
+        val original = temp.newFile("source.7z")
+        ArchiveFixtures.write7z(original, mapOf("test" to ByteArray(4096).also(java.util.Random(1)::nextBytes)))
+        val bytes = original.readBytes()
+        val first = temp.newFile("game.7z.001删").apply { writeBytes(bytes.copyOfRange(0, 1500)) }
+        val second = temp.newFile("game.7z.002").apply { writeBytes(bytes.copyOfRange(1500, 3000)) }
+        val last = temp.newFile("game.7z.003").apply { writeBytes(bytes.copyOfRange(3000, bytes.size)) }
+        assertTrue(missing(second, first))
+        assertFalse(missing(second, last, first))
+        // 损坏的起始头不能用来判断总长度，交给解压器报告错误。
+        bytes[8] = (bytes[8].toInt() xor 1).toByte()
+        first.writeBytes(bytes.copyOfRange(0, 1500))
+        assertFalse(missing(first, second))
+    }
+
+    @Test fun `原生 ZIP 尾卷先到时按尾卷写明的总卷数等待`() {
+        val tail = temp.root.resolve("sample.zip")
+        ArchiveFixtures.writeSplitZip(tail, mapOf("file" to ByteArray(170000)), 65536)
+        val first = temp.root.resolve("sample.z01")
+        val second = temp.root.resolve("sample.z02")
+        assertTrue(missing(tail))
+        assertTrue(missing(first, tail))
+        assertFalse(missing(second, tail, first))
+    }
+
+    @Test fun `数字 ZIP 切片缺少末尾记录时等待 结束记录跨卷时也能识别`() {
+        val src = temp.newFile("source.zip")
+        ArchiveFixtures.writeZip(src, mapOf("file" to ByteArray(4096).also(java.util.Random(2)::nextBytes)))
+        val bytes = src.readBytes()
+        val first = temp.newFile("a.zip.001").apply { writeBytes(bytes.copyOfRange(0, 2048)) }
+        val second = temp.newFile("a.zip.002").apply { writeBytes(bytes.copyOfRange(2048, bytes.size - 10)) }
+        val last = temp.newFile("a.zip.003").apply { writeBytes(bytes.takeLast(10).toByteArray()) }
+        assertTrue(missing(first, second))
+        assertFalse(missing(first, second, last))
+    }
+
+    @Test fun `缺卷缓存只对同一目录的同一组生效 补齐后重新探测`() {
+        val source = temp.newFile("stream.7z")
+        ArchiveFixtures.write7z(source, mapOf("piece" to ByteArray(512)))
+        val parts = listOf(WatchFile("1", "stream.7z.001", 32, 10), WatchFile("2", "stream.7z.002", 32, 20))
+        val short = WatchPlanner.groups(parts).single()
+        val complete = WatchPlanner.groups(parts + WatchFile("3", "stream.7z.003", source.length() - 64, 30)).single()
+        val folder = WatchVolumes()
+        assertTrue(folder.needsMore(short) { source.inputStream() })
+        assertTrue(folder.needsMore(short) { error("同一指纹不应反复打开") })
+        assertFalse(WatchVolumes().needsMore(short) { null })
+        assertFalse(folder.needsMore(complete) { source.inputStream() })
+        folder.retain(listOf(complete))
+        assertFalse(folder.needsMore(short) { null })
+    }
+
+    @Test fun `队列占用期间也持续计时 空闲后先处理更早稳定的包且不重复`() {
+        val ledger = WatchLedger(temp.root.resolve("queue"))
+        ledger.observe(emptyList(), 0)
+        val first = WatchFile("1", "z.zip", 120, 100)
+        val second = WatchFile("2", "a.rar", 90, 200)
+        fun scan(time: Long, busy: Boolean, vararg files: WatchFile): List<WatchGroup> {
+            val scan = WatchScan(WatchPlanner.groups(files.toList()), null)
+            return WatchRound().candidates(scan, ledger, "", time, busy)
+        }
+        assertTrue(scan(1_000, true, first).isEmpty())
+        assertTrue(scan(10_000, true, second, first).isEmpty())
+        assertTrue(scan(41_000, true, second, first).isEmpty())
+        val ready = scan(42_000, false, second, first)
+        assertEquals(listOf("z.zip", "a.rar"), ready.map { it.name })
+        ledger.markHandled(ready.map { it.fingerprint })
+        assertTrue(scan(90_000, false, first, second).isEmpty())
+    }
+
+    @Test fun `没有变化通知时 临时文件和缺卷仍按活跃下载补查`() = runBlocking {
+        val ledger = WatchLedger(temp.root.resolve("poll"))
+        val idle = WatchRound()
+        idle.candidates(WatchScan(emptyList(), null), ledger, "", 0, false)
+        for (name in listOf("x.7z.001", "x.zip.part")) {
+            val scan = WatchPlanner.scan("root", false, emptySet()) { _, _, _ ->
+                listOf(WatchFile("1", name, 10, 20))
+            }
+            val active = WatchRound()
+            assertTrue(active.candidates(scan, ledger, "", 1_000, false).isEmpty())
+            assertTrue(active.pollInterval(false) < idle.pollInterval(false))
+            assertTrue(active.pollInterval(false) <= 10_000)
+        }
+        assertTrue(idle.pollInterval(true) < idle.pollInterval(false))
+    }
+
+    @Test fun `连续下载时单包和分卷分别计时 其它包一直增长也不推迟处理`() {
+        val ledger = WatchLedger(temp.root.resolve("stream"))
+        ledger.observe(emptyList(), 0)
+        fun file(name: String, size: Long = 128) = WatchFile(name, name, size, 100)
+        fun scan(second: Int): List<String> {
+            val files = listOf(
+                file("first.zip"), file("second.7z.001"),
+                file(if (second < 10) "second.7z.002.part" else "second.7z.002"),
+                file("third.rar", 100L + second), file("fourth.zip.crdownload", 50L + second),
+                file("gap.7z.001"), file("gap.7z.003")
+            )
+            val now = second * 1000L
+            val groups = WatchPlanner.groups(files)
+            val ready = WatchRound().candidates(WatchScan(groups, null), ledger, "", now, busy = false)
+            ledger.markHandled(ready.map { it.fingerprint })
+            return ready.map { it.name }
+        }
+        for (second in 0..60 step 5) {
+            val expected = when (second) {
+                30 -> listOf("first.zip")
+                40 -> listOf("second.7z")
+                else -> emptyList()
+            }
+            assertEquals("第 $second 秒", expected, scan(second))
+        }
+    }
+
+    @Test fun `存储服务标为未下载完成的候选也要继续复查`() {
+        val pending = mutableListOf<String>()
+        val groups = WatchPlanner.groups(listOf(WatchFile("partial", "game.mp4", 0, 20))) { pending += it }
+        assertTrue(groups.isEmpty())
+        assertTrue(pending.isNotEmpty())
+    }
 
     @Test fun `首次预检同组未完成优先于坏快照 无标记时替换或快照缺失仍失败`() {
         val zip = WatchFile("id", "game.zip", 128, 20)

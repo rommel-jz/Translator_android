@@ -21,6 +21,48 @@ internal data class WatchScan(val groups: List<WatchGroup>, val waiting: String?
 internal class WatchLimitExceeded(message: String) : Exception(message)
 internal class WatchDownloadPending : IllegalStateException("等待下载完成")
 
+/** 每轮只汇总进度。各包的稳定时间由所在目录的清单独立保存，队列占用只阻止提交。 */
+internal class WatchRound {
+    private var pending: String? = null
+    private var checking = 0
+    private var ready = 0
+
+    fun candidates(
+        scan: WatchScan, ledger: WatchLedger, scope: String, now: Long, busy: Boolean
+    ): List<WatchGroup> {
+        if (pending == null) pending = scan.waiting
+        val marks = ledger.observe(scan.groups, now, scope)
+        val candidates = mutableListOf<WatchGroup>()
+        for (group in scan.groups) {
+            val mark = marks.getValue(group.fingerprint)
+            if (mark.handled) continue
+            if (WatchPlanner.ready(mark, now)) {
+                ready++
+                if (!busy) candidates += group
+            } else checking++
+        }
+        // 每批有数量上限，持续下载时新到的同目录文件不能凭名称反复排到旧包前面。
+        return candidates.sortedBy { marks.getValue(it.fingerprint).firstSeen }
+    }
+
+    fun handled(count: Int) { ready -= count }
+
+    fun waitForVolumes(group: WatchGroup) {
+        if (pending == null) pending = "等待其他分卷 · ${group.name}"
+        ready--
+    }
+
+    fun pollInterval(busy: Boolean): Long =
+        if (busy || pending != null || checking > 0 || ready > 0) 10_000L else 30_000L
+
+    fun status(busy: Boolean, folders: Int): String = when {
+        ready > 0 && busy -> "$ready 组已稳定，当前操作结束后处理"
+        ready > 0 -> "$ready 组已稳定，等待处理"
+        checking > 0 -> "正在分别核对 $checking 组下载，稳定后依次处理"
+        else -> pending ?: "监听 $folders 个文件夹 · 等待新下载"
+    }
+}
+
 /** 写入或核对本机新建的 ZIP 时只排除该文档，其他目录和文件仍正常监听。 */
 internal object ManualZipOutputs {
     private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<Pair<String?, String>>()
@@ -143,7 +185,6 @@ internal object WatchPlanner {
             val name = originalName(file.name, pending)
             if (name.isBlank() || name.startsWith('.') || '/' in name || '\\' in name) continue
             if (!VolumeResolver.isProbeCandidate(name) && !VolumeResolver.isArchiveName(name)) continue
-            if (pending != null && VolumeResolver.isProbeCandidate(name)) onWaiting("等待下载完成 · $name")
             val key = name.lowercase()
             // 临时文件也占住对应的卷号。若 .003.tmp 仍在下载，不能先提交 .001 和 .002。
             byName[key] = if (pending != null || file.id.isBlank() || key in byName) {
@@ -157,7 +198,10 @@ internal object WatchPlanner {
         for (file in byName.values) {
             // 图片、视频等普通候选无需经过分卷排序，稳定后再由调用方探测内容。
             if (VolumeResolver.isProbeCandidate(file.name)) {
-                if (file.size <= 0) continue
+                if (file.size <= 0) {
+                    onWaiting("等待下载完成 · ${file.name}")
+                    continue
+                }
                 val parts = listOf(file)
                 result += WatchGroup(file.name, ArchiveFormat.UNKNOWN, parts, fingerprint(parts, digest), parentDocId)
             } else archiveNames += file.name

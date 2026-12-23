@@ -61,7 +61,7 @@ internal fun SettingsHome(
                 val summary = when (page) {
                     SettingsPage.FOLDERS -> folder.ifBlank { "未设置" }
                     SettingsPage.WATCH -> if (watch.enabled) "已开启 · ${watch.folders.size} 个文件夹" else "选择要监听的文件夹"
-                    SettingsPage.CLEANUP -> if (automaticCleanup) "自动清理已开" else "查看可清理文件"
+                    SettingsPage.CLEANUP -> if (automaticCleanup) "自动清理已开启" else "自动清理已关闭"
                     SettingsPage.PASSWORDS -> "$passwords 条"
                     SettingsPage.OPENING -> if (incoming) "外部分享时自动解压" else "从其他应用打开或分享"
                     SettingsPage.BACKGROUND -> if (overlay) "悬浮窗已开" else "悬浮窗已关"

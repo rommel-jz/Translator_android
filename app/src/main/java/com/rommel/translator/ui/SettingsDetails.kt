@@ -23,6 +23,7 @@ import com.rommel.translator.prefs.ExtractionOptions
 import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.SavedPassword
 import com.rommel.translator.service.ExtractService
+import com.rommel.translator.watch.WatchControl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
@@ -37,9 +38,14 @@ internal fun CleanupSettings(onOpenOutput: (Uri, String, String) -> Unit) {
     var confirmCleanup by rememberSaveable { mutableStateOf(false) }
     var deleteSources by remember { mutableStateOf(SourceCleanup.enabled(context)) }
     var confirmDeleteSources by rememberSaveable { mutableStateOf(false) }
+    val watch by WatchControl.config(context).collectAsState()
 
     Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            Text("自动清理", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 6.dp))
+            Text("开启后，符合条件的新任务会自动清理，无需逐个勾选。已有文件不会补删。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             OptionSwitch(
                 "解压成功后删除原压缩包",
                 "写入并核对成功后立即删除原包和同组分卷，保留解出的文件。",
@@ -66,6 +72,19 @@ internal fun CleanupSettings(onOpenOutput: (Uri, String, String) -> Unit) {
                 }
             }
             if (cleanupEnabled) RetryInstallCleanupButton()
+            val folders = watch.folders.filterNot { it.rules.notifyOnly }
+            if (watch.enabled && folders.isNotEmpty()) {
+                val allowed = folders.count { watch.allowCleanup(it.token) }
+                val hint = when {
+                    allowed == 0 -> "监听目录均保留原件。"
+                    allowed == folders.size -> "自动解压的目录均已允许按全局设置清理。"
+                    else -> "$allowed 个监听目录已允许清理，其余 ${folders.size - allowed} 个保留原件。"
+                }
+                HorizontalDivider()
+                Text(hint + if (allowed < folders.size) "如需自动清理，请在「下载后自动解压 → 规则」开启「按全局设置清理」。" else "",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 10.dp))
+            }
         }
     }
     if (confirmDeleteSources) {

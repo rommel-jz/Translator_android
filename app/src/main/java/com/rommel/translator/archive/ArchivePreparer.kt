@@ -428,6 +428,10 @@ object ArchivePreparer {
             raf.seek(length - tail.size)
             raf.readFully(tail)
         }
+        return zipDiskCount(tail)
+    }
+
+    internal fun zipDiskCount(tail: ByteArray): Int {
         fun u16(i: Int) = (tail[i].toInt() and 255) or ((tail[i + 1].toInt() and 255) shl 8)
         for (i in tail.size - 22 downTo 0) {
             if (u16(i) == 0x4b50 && u16(i + 2) == 0x0605 && i + 22 + u16(i + 20) == tail.size) {

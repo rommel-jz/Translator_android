@@ -28,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +55,18 @@ internal fun CleanupCenter(onOpenOutput: (Uri, String, String) -> Unit) {
     val state by ExtractStatus.state.collectAsState()
     val installing by ApkSession.busy.collectAsState()
     val working by ManualCleanup.active.collectAsState()
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("手动清理", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text("按需清理历史记录中的文件和闲置缓存，不影响自动清理。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        TextButton(onClick = { expanded = !expanded }, enabled = !working) {
+            Text(if (expanded) "收起清单" else "查看清单")
+        }
+    }
+    if (!expanded) return
     val resume by AppEvents.resumeTick.collectAsState()
     var inventory by remember { mutableStateOf<ManualCleanup.Inventory?>(null) }
     var selected by remember { mutableStateOf(ManualCleanup.Selection()) }
@@ -176,7 +189,7 @@ internal fun CleanupCenter(onOpenOutput: (Uri, String, String) -> Unit) {
                         Button(onClick = { confirm = true }, enabled = canChoose && selected.items > 0,
                             modifier = Modifier.fillMaxWidth()) {
                             Text(when {
-                                selected.items == 0 -> "请选择要清理的内容"
+                                selected.items == 0 -> "未选择文件或文件夹"
                                 selected.files == 0 -> "清理所选 · ${selected.folders} 个文件夹"
                                 else -> "清理所选 · ${size(selected.size)}"
                             })
