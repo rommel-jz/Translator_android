@@ -1,11 +1,11 @@
 {
-    "versionCode":  55,
-    "versionName":  "0.23",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.23/Translator_android-v0.23-debug.apk",
+    "versionCode":  56,
+    "versionName":  "0.23.1",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.23.1/Translator_android-v0.23.1-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.23/Translator_android-v0.23-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.23/Translator_android-v0.23-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.1/Translator_android-v0.23.1-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.1/Translator_android-v0.23.1-debug.apk"
                 ],
-    "notes":  "修复首页、清理中心与安装后清理可能重复删除放回原处的压缩包。清理前复核输出目录位置，保护移出或改动的文件和剩余原卷。修复旧任务重试可能误删同路径新文件的问题。",
-    "apkSha256":  "50a64cb64a916d1eadac329d103c1a6778187ec63fe8a70bbdc976faa5e3408f"
+    "notes":  "连续下载时，每个压缩包或分卷组独立计时，稳定 30 秒后依次解压。解压期间继续监听，改进 7z 和 ZIP 缺卷判断。空间与清理页面区分自动与手动清理，显示监听目录的清理授权，自动清理无需逐个勾选。",
+    "apkSha256":  "556ea1725468b6174d9c6d394839d24091c3ffcd41c749cdc0c38a29e416c7ba"
 }
