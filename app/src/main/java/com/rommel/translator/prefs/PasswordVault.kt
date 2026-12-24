@@ -20,10 +20,7 @@ internal class VaultContents(val passwords: Map<String, String>, history: List<S
         VaultContents(passwords + (key to password), listOf(password) + common)
 }
 
-/**
- * 记住解压成功的密码（按压缩包基础名），以及常用密码列表。
- * 下次选择同名/同系列压缩包时自动填入，并在自动尝试密码时优先使用常用密码。
- */
+/** 保存解压成功的密码，供用户按压缩包名称手动选用。 */
 object PasswordVault {
     private const val PREFS = "extract_prefs"
     private const val KEY_MAP = "password_map"
@@ -37,17 +34,6 @@ object PasswordVault {
             .substringAfterLast('/')
             .substringAfterLast('\\')
             .lowercase()
-
-    fun passwordFor(context: Context, archiveName: String): String? {
-        val key = keyOf(archiveName)
-        if (key.isBlank()) return null
-        val raw = prefs(context).getString(KEY_MAP, null) ?: return null
-        return try {
-            JSONObject(raw).optString(key, "").takeIf { it.isNotEmpty() }
-        } catch (_: Exception) {
-            null
-        }
-    }
 
     private fun read(context: Context): VaultContents {
         val prefs = prefs(context)
@@ -80,9 +66,6 @@ object PasswordVault {
             .putString(KEY_COMMON, JSONArray(book.common).toString())
             .apply()
     }
-
-    @Synchronized
-    fun commonPasswords(context: Context): List<String> = read(context).common
 
     @Synchronized
     fun save(context: Context, archiveName: String, password: String?) {

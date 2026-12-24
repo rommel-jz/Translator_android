@@ -149,7 +149,7 @@ internal fun PasswordSettings(vaultEntries: List<SavedPassword>, onChange: (List
             }
             if (vaultEntries.isEmpty()) {
                 Text(
-                    "解压成功的密码会自动记住，下次自动填入",
+                    "成功解压后会记住密码。下次需要时，可以手动从密码本选择。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

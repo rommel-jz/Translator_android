@@ -307,7 +307,7 @@ fun ExtractScreen() {
                 archiveName = archive.name,
                 format = archive.format,
                 volumeUris = archive.volumes.map { it.uri }.ifEmpty { listOf(archive.uri) },
-                password = PasswordVault.passwordFor(context, archive.name),
+                password = null,
                 outputTreeUri = Uri.parse(targetTree),
                 outputFolderName = VolumeResolver.baseName(archive.name) + "_extracted",
                 allowAutoInstall = !automatic
@@ -979,6 +979,7 @@ fun ExtractScreen() {
             ) {
                 item("overview") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        PasswordRequestButton()
                         if (showTask) {
                             HomeTaskCard(
                                 status = latest,
@@ -1094,7 +1095,7 @@ fun ExtractScreen() {
                         onSelect = {
                             if (latest.error != null) taskDismissed = true
                             selected = if (isSelected) null else archive
-                            password = if (isSelected) "" else PasswordVault.passwordFor(context, archive.name).orEmpty()
+                            password = ""
                             if (!isSelected) scope.launch { homeList.animateScrollToItem(index + 1) }
                         }
                     ) {

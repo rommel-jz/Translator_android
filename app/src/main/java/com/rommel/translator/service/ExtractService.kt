@@ -59,7 +59,7 @@ import com.rommel.translator.ui.ApkDetails
 import com.rommel.translator.ui.ApkDetailsCache
 import com.rommel.translator.prefs.ExtractionOptions
 import com.rommel.translator.archive.InstallCleanup
-import com.rommel.translator.archive.PasswordCracker
+import com.rommel.translator.archive.needsArchivePassword
 import com.rommel.translator.archive.SafOutput
 import com.rommel.translator.archive.SourceAccess
 import com.rommel.translator.archive.SourceCleanup
@@ -67,6 +67,8 @@ import com.rommel.translator.archive.extractionProgress
 import com.rommel.translator.archive.isDecoderMemoryLimit
 import com.rommel.translator.archive.restoredSingleState
 import com.rommel.translator.prefs.PasswordVault
+import com.rommel.translator.prefs.PasswordRequests
+import com.rommel.translator.prefs.PendingPassword
 import com.rommel.translator.prefs.PendingExtractStore
 import com.rommel.translator.prefs.RecentExtract
 import com.rommel.translator.prefs.RecentExtractStore
@@ -426,6 +428,7 @@ class ExtractService : Service() {
                         allowWaiting = freshWatch || index > batch.progress.completed) { unfinishedFolder = it }
                     unfinishedFolder = null
                     end = item.state
+                    PasswordRequests.completed(this, req)
                     appCount += item.appCount
                     apps.addAll(item.apps.take(MAX_APKS - apps.size))
                     if (watchBatch) offer = PendingWatchInstall.from(
@@ -445,6 +448,10 @@ class ExtractService : Service() {
                         stats = stats.waitForDownload()
                         end = ExtractState(stage = "等待下载完成", archiveName = req.archiveName,
                             batchSummary = "文件稳定后将自动重新检查")
+                        end.stage
+                    } else if (e.needsArchivePassword() && PasswordRequests.add(this, req, batch)) {
+                        stats = stats.waitForPassword()
+                        end = ExtractState(stage = "等待输入密码", archiveName = req.archiveName)
                         end.stage
                     } else {
                         val msg = friendlyError(e, !req.password.isNullOrEmpty())
@@ -502,7 +509,8 @@ class ExtractService : Service() {
                     val result = end
                     val target = result.outputUri?.takeIf { total == 1 }
                     // 单独的安装通知已经覆盖整批时，避免重复发完成通知。其他结果仍保留查看入口。
-                    val allOffered = offered > 0 && offered == total && result.error == null && !cancelled
+                    val allOffered = total > 0 && offered + stats.passwordCount == total &&
+                        result.error == null && !cancelled
                     if (!allOffered) runCatching {
                         postFinalNotification(
                             if (result.autoInstallPending) "解压完成 · 点此确认安装" else result.stage,
@@ -547,49 +555,7 @@ class ExtractService : Service() {
         ensureActive()
         waitIfPaused()
 
-        var effectivePassword = req.password?.takeIf { it.isNotEmpty() }
-        var usedCrack = false
-        if (effectivePassword == null) {
-            // 不做字典/穷举破解，只尝试密码本中已经记住的密码
-            val savedPasswords = PasswordVault.commonPasswords(this@ExtractService)
-            ExtractStatus.update { it.copy(percent = 10, stage = "尝试密码本密码", currentFile = "", transferText = "") }
-            updateNotification("尝试密码本密码", 10)
-            updateOverlay("尝试密码本密码", 10, req.archiveName)
-            val crackResult = PasswordCracker.crack(
-                archive = prepared.file,
-                format = prepared.format,
-                archiveName = req.archiveName,
-                volumeFiles = prepared.volumeFiles,
-                options = PasswordCracker.Options(
-                    preferred = savedPasswords,
-                    onlyPreferred = true
-                ),
-                isCancelled = { job?.isActive != true },
-                onProgress = { tried, total, _ ->
-                    ensureActive()
-                    waitIfPaused()
-                    val mapped = 10 + ((tried.toLong() * 20) / total.coerceAtLeast(1)).toInt().coerceIn(0, 20)
-                    val cur = "正在尝试密码本中的密码（$tried/$total）"
-                    ExtractStatus.update { it.copy(percent = mapped, stage = "尝试密码本密码", currentFile = cur) }
-                    updateNotification("尝试密码本密码", mapped, cur)
-                    updateOverlay("尝试密码本密码", mapped, cur)
-                }
-            )
-            ensureActive()
-            waitIfPaused()
-            if (crackResult.encrypted) {
-                if (crackResult.password != null) {
-                    effectivePassword = crackResult.password
-                    usedCrack = true
-                    ExtractStatus.update { it.copy(foundPassword = effectivePassword) }
-                } else if (savedPasswords.isEmpty()) {
-                    throw IllegalStateException("压缩包已加密，请输入密码")
-                } else {
-                    throw IllegalStateException("压缩包已加密，密码本中没有可用密码，请手动输入密码")
-                }
-            }
-        }
-
+        val effectivePassword = req.password?.takeIf { it.isNotEmpty() }
         val cached = prepared.volumeFiles.ifEmpty { listOf(prepared.file) }
         ExtractStatus.update { it.copy(stage = "检查剩余空间", currentFile = req.archiveName, transferText = "") }
         val estimate = if (req.selected == null) StorageCheck.estimateOutput(prepared, req.archiveName, effectivePassword)
@@ -603,7 +569,7 @@ class ExtractService : Service() {
         }
         ensureActive()
         waitIfPaused()
-        val extractBase = if (usedCrack) 30 else 10
+        val extractBase = 10
         ExtractStatus.update { it.copy(percent = extractBase, stage = "解压中", currentFile = "") }
         updateNotification("解压中", extractBase)
         updateOverlay("解压中", extractBase, req.archiveName)
@@ -664,7 +630,7 @@ class ExtractService : Service() {
                     batchIndex = index, batchTotal = total,
                     stage = "准备压缩包", currentFile = "", transferText = "",
                     outputFolderName = req.outputFolderName, outputTreeUri = req.outputTreeUri,
-                    outputUri = null, foundPassword = null,
+                    outputUri = null,
                     archiveName = req.archiveName, sourceDeletePlan = null
                 )
             }
@@ -886,14 +852,11 @@ class ExtractService : Service() {
         return when {
             e is ZipOutputChanged -> raw
             e.isDecoderMemoryLimit() -> "压缩包的解码内存需求超过应用上限，请用更小的字典重新打包或在电脑上解压"
-            raw.contains("密码本中没有可用密码") -> "压缩包已加密，密码本中没有可用密码，请手动输入密码"
-            raw.contains("未找到常见简单密码") -> "未找到常见简单密码，请手动输入密码"
+            e.needsArchivePassword() -> if (hadPassword) "请检查解压密码后重试" else "压缩包已加密，请输入密码"
             lower.contains("bad 7z signature") ->
                 "不是有效的 7z 文件（可能文件损坏、缺少分卷或实际是其他格式）"
-            lower.contains("password") || lower.contains("密码") || lower.contains("encrypted") ->
-                if (hadPassword) "密码错误，请重试" else "压缩包已加密，请输入密码"
-            lower.contains("checksum") || lower.contains("crc") || lower.contains("wrong") ->
-                "密码错误或压缩包已损坏（校验失败）"
+            lower.contains("checksum") || lower.contains("crc") ->
+                "校验失败，请检查压缩包和分卷是否完整"
             lower.contains("central directory") || lower.contains("unexpected end") || lower.contains("end of central") ->
                 "压缩包已损坏或不完整（无法读取中央目录）"
             lower.contains("no space") || lower.contains("enospc") || lower.contains("disk full") ->
@@ -1268,7 +1231,15 @@ class ExtractService : Service() {
 
         fun start(context: Context, request: ExtractRequest) = startBatch(context, listOf(request))
 
-        fun startBatch(context: Context, requests: List<ExtractRequest>, retry: Boolean = false) {
+        fun startBatch(context: Context, requests: List<ExtractRequest>, retry: Boolean = false) =
+            submitBatch(context, requests, retry, null)
+
+        internal fun answerPassword(context: Context, item: PendingPassword, password: String) {
+            if (password.isEmpty() || item !in PasswordRequests.pending(context).value) return
+            submitBatch(context, listOf(item.request.copy(password = password)), true, item)
+        }
+
+        private fun submitBatch(context: Context, requests: List<ExtractRequest>, retry: Boolean, resumed: PendingPassword?) {
             if (requests.isEmpty() || ExtractStatus.state.value.running) return
             if (ManualCleanup.active.value) {
                 Toast.makeText(context, "请等待当前清理完成", Toast.LENGTH_SHORT).show()
@@ -1278,12 +1249,12 @@ class ExtractService : Service() {
             if (!ExtractStatus.reserve()) return
             submissions.launch {
                 val id = try {
-                    PendingExtractStore.save(app, requests, retry)
+                    PendingExtractStore.save(app, requests, retry, resumed)
                 } catch (e: Exception) {
                     ExtractStatus.update { ExtractState(stage = "解压失败", error = e.message ?: "无法保存解压队列") }
                     return@launch
                 }
-                launchQueue(app, id)
+                if (launchQueue(app, id) && resumed != null) PasswordRequests.remove(app, resumed.id)
             }
         }
 

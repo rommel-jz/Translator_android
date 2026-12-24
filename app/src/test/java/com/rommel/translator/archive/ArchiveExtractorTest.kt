@@ -80,8 +80,8 @@ class ArchiveExtractorTest {
         try {
             extract(archive, ArchiveFormat.ZIP, wrongDest, password = "wrong")
             fail("错误密码应该抛异常")
-        } catch (_: Exception) {
-            // 预期失败
+        } catch (e: Exception) {
+            assertTrue(e.needsArchivePassword())
         }
 
         val noPwdDest = File(dir, "out-nopwd")
@@ -90,6 +90,7 @@ class ArchiveExtractorTest {
             fail("无密码应该抛异常")
         } catch (e: Exception) {
             assertTrue("报错信息应提示输入密码：${e.message}", e.message?.contains("密码") == true)
+            assertTrue(e.needsArchivePassword())
         }
     }
 
@@ -163,6 +164,24 @@ class ArchiveExtractorTest {
         val destUnknown = File(dir, "out-unknown")
         extract(archive, ArchiveFormat.UNKNOWN, destUnknown, displayName = "video.mp4")
         assertEquals("inside", File(destUnknown, "data.txt").readText())
+    }
+
+    @Test
+    fun `加密 7z 的目录和内容都支持首次提示与输错后重新输入`() {
+        // 两份示例均由 7-Zip 用相同的 Readme.txt 生成，headers 额外开启文件名加密。
+        for (name in listOf("headers.7z", "content.7z")) {
+            val dir = temp.newFolder(name)
+            val archive = File(dir, name)
+            ArchiveFixtures.copyResource("samples/7z/$name", archive)
+            val missing = runCatching { extract(archive, ArchiveFormat.SEVEN_Z, File(dir, "missing")) }.exceptionOrNull()
+            assertTrue("$name 无密码: $missing", missing?.needsArchivePassword() == true)
+            val wrong = runCatching {
+                extract(archive, ArchiveFormat.SEVEN_Z, File(dir, "incorrect"), password = "24680")
+            }.exceptionOrNull()
+            assertTrue("$name 错误密码: $wrong", wrong?.needsArchivePassword() == true)
+            extract(archive, ArchiveFormat.SEVEN_Z, File(dir, "ok"), password = "13579")
+            assertTrue(File(dir, "ok/Readme.txt").readText().contains("示例资料"))
+        }
     }
 
     @Test
@@ -470,16 +489,16 @@ class ArchiveExtractorTest {
             try {
                 extract(archive, ArchiveFormat.RAR, wrongDest, password = "not-the-password")
                 fail("$name 错误密码应该抛异常")
-            } catch (_: Exception) {
-                // 预期失败
+            } catch (e: Exception) {
+                assertTrue("$name $e", e.needsArchivePassword())
             }
 
             val noPwdDest = File(dir, "nopwd-$name")
             try {
                 extract(archive, ArchiveFormat.RAR, noPwdDest, password = null)
                 fail("$name 无密码应该抛异常")
-            } catch (_: Exception) {
-                // 预期失败
+            } catch (e: Exception) {
+                assertTrue(name, e.needsArchivePassword())
             }
         }
     }

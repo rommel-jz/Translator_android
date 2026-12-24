@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
@@ -23,6 +24,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.rommel.translator.AppEvents
 import com.rommel.translator.AppForegroundState
+import com.rommel.translator.prefs.PasswordRequests
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.CleanupResult
 import com.rommel.translator.archive.InstallCleanup
@@ -271,6 +273,14 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
         )
     }
     val blocked = pending != null || preparing != null || error != null
-    OfferInstallation(extraction, resumeTick, blocked) { install(Uri.parse(it.uri), keepReason = it.keepReason) }
+    val passwords by remember { PasswordRequests.pending(context) }.collectAsState()
+    val busy by ApkSession.busy.collectAsState()
+    val prompt = passwords.firstOrNull { !it.deferred }
+    if (!blocked && !busy && prompt != null) {
+        key(prompt.id) { PasswordRequestDialog(prompt, extraction.running) }
+    }
+    OfferInstallation(extraction, resumeTick, blocked || prompt != null && !extraction.running) {
+        install(Uri.parse(it.uri), keepReason = it.keepReason)
+    }
     return { uri -> if (!blocked) install(uri) }
 }

@@ -11,6 +11,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import com.rommel.translator.service.ExtractService
+import com.rommel.translator.prefs.PasswordRequests
 import com.rommel.translator.watch.WatchControl
 import com.rommel.translator.ui.ExtractScreen
 import com.rommel.translator.ui.TranslatorTheme
@@ -103,6 +104,7 @@ class MainActivity : ComponentActivity() {
     private fun handleUiIntent(intent: Intent?) {
         if (intent == null) return
         when (intent.action) {
+            IntentExtras.ACTION_PASSWORD -> PasswordRequests.show(this)
             IntentExtras.ACTION_SHORTCUT -> {
                 val shortcut = intent.getStringExtra(IntentExtras.EXTRA_SHORTCUT) ?: return
                 val type = when (shortcut) {

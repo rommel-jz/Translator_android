@@ -78,7 +78,6 @@ import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
 import com.rommel.translator.archive.SafFileRepository
 import com.rommel.translator.archive.VolumeResolver
-import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.service.ExtractService
 import com.rommel.translator.watch.WatchControl
 import com.rommel.translator.watch.WatchFile
@@ -437,7 +436,7 @@ fun FileBrowserScreen(
                         manualFingerprint = WatchControl.manualFingerprint(target.parts.map {
                             WatchFile(it.docId, it.name, it.size, it.modified)
                         }),
-                        password = PasswordVault.passwordFor(context, target.name),
+                        password = null,
                         outputTreeUri = treeUri,
                         outputFolderName = VolumeResolver.baseName(target.name) + "_extracted",
                         outputParentDocId = current.first

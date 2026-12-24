@@ -14,7 +14,6 @@ import com.rommel.translator.archive.ManualCleanup
 import com.rommel.translator.archive.SafFileRepository
 import com.rommel.translator.archive.VolumeResolver
 import com.rommel.translator.prefs.FolderPrefs
-import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
 import com.rommel.translator.prefs.RecentExtractStore
 import com.rommel.translator.ui.ApkSession
@@ -196,7 +195,7 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
                 archiveName = group.name,
                 format = format,
                 volumeUris = uris,
-                password = PasswordVault.passwordFor(context, group.name),
+                password = null,
                 outputTreeUri = output,
                 outputFolderName = VolumeResolver.baseName(group.name) + "_extracted",
                 outputParentDocId = group.parentDocId.takeUnless { useDefault || it == root },

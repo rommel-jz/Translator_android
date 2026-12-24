@@ -4,6 +4,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RetryTest {
+    @Test fun passwordWaitSurvivesRestartWithoutBlockingTheNextArchive() {
+        val waiting = BatchProgress().waitForPassword()
+        val single = waiting.restoredSingleState("资料.zip")
+        assertEquals("等待输入密码", single.stage)
+        assertFalse(single.done)
+        assertNull(single.error)
+        val mixed = waiting.advance("普通.zip", null).waitForDownload().advance("损坏.zip", "校验失败")
+        val restored = BatchProgress(completed = mixed.completed, retryState = mixed.retryState, failed = mixed.failed)
+        assertEquals(1, restored.passwordCount)
+        assertEquals(1, restored.succeeded)
+        assertEquals(1, restored.failed)
+        assertTrue(restored.summary(4).contains("待输入密码 1"))
+        assertEquals(listOf(3 to false), restored.retryItems { i, password -> i to password })
+        assertFalse(waiting.advance("普通.zip", null).shouldOfferInstall(true, 1))
+    }
+
+    @Test fun onlyDefiniteEncryptionRequestsInput() {
+        assertFalse(java.io.IOException("CRC 校验失败：password.txt").needsArchivePassword())
+        assertFalse(java.io.IOException("缺少分卷或密码错误").needsArchivePassword())
+        assertFalse(org.tukaani.xz.MemoryLimitException(260000, 192000).needsArchivePassword())
+        assertTrue(java.io.IOException(org.apache.commons.compress.PasswordRequiredException("file.7z")).needsArchivePassword())
+    }
+
     @Test fun `下载等待不算完成失败或取消 恢复单包和批量进度时保留原下标`() {
         val waiting = BatchProgress().waitForDownload()
         val single = waiting.restoredSingleState("a.zip")

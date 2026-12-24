@@ -6,12 +6,15 @@ internal data class BatchProgress(
     val failed: Int = 0,
     val partial: Int = 0,
     val details: List<String> = emptyList(),
-    // 按原始队列下标记录失败、取消和等待下载。只有 F/P 允许手动重试。
+    // K 已移交密码待办，W 等待下载。只有 F/P 进入普通失败重试。
     val retryState: String = ""
 ) {
     val cancelled get() = retryState.count { it == 'C' }
     private val waiting get() = retryState.take(completed).count { it == 'W' }
-    val succeeded get() = completed - failed - partial - cancelled - waiting
+    val passwordCount get() = retryState.take(completed).count { it == 'K' }
+    val succeeded get() = completed - failed - partial - cancelled - waiting - passwordCount
+
+    fun waitForPassword() = copy(completed = completed + 1, retryState = retryState.padEnd(completed, '-') + 'K')
 
     fun skip() = copy(completed = completed + 1, retryState = retryState.padEnd(completed, '-') + 'C')
 
@@ -45,6 +48,7 @@ internal data class BatchProgress(
         append("成功 $succeeded")
         if (partial > 0) append(" · 部分完成 $partial")
         if (waiting > 0) append(" · 等待下载 $waiting")
+        if (passwordCount > 0) append(" · 待输入密码 $passwordCount")
         if (cancelled > 0) append(" · 已取消 $cancelled")
         if (failed > 0) append(" · 失败 $failed")
         if (completed < total) append(" · 未处理 ${total - completed}")
@@ -52,7 +56,7 @@ internal data class BatchProgress(
     }
 
     fun shouldOfferInstall(enabled: Boolean, apkCount: Int) =
-        enabled && completed > 0 && failed == 0 && partial == 0 && cancelled == 0 && waiting == 0 && apkCount == 1
+        enabled && completed > 0 && succeeded == completed && apkCount == 1
 }
 
 internal fun pastedPassword(text: String?): String? =

@@ -17,17 +17,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rommel.translator.archive.ExtractState
 import com.rommel.translator.archive.pastedPassword
+import com.rommel.translator.prefs.PasswordRequests
+import com.rommel.translator.prefs.PasswordVault
+import com.rommel.translator.prefs.PendingPassword
 import com.rommel.translator.service.ExtractService
 
 @Composable
 internal fun ArchivePasswordField(value: String, optional: Boolean = false, onValueChange: (String) -> Unit) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+    var choose by remember { mutableStateOf(false) }
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
         label = { Text(if (optional) "密码（可选）" else "解压密码") },
-        placeholder = { Text("留空可尝试密码本") },
+        placeholder = { Text(if (optional) "加密时会提示输入" else "输入或粘贴密码") },
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
         visualTransformation = PasswordVisualTransformation(),
@@ -40,6 +44,74 @@ internal fun ArchivePasswordField(value: String, optional: Boolean = false, onVa
         },
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth()
+    )
+    if (!optional) {
+        val entries = remember { PasswordVault.entries(context) }
+        if (entries.isNotEmpty()) {
+            TextButton(onClick = { choose = true }) { Text("从密码本选择") }
+            if (choose) AlertDialog(
+                onDismissRequest = { choose = false },
+                title = { Text("选择已保存的密码") },
+                text = {
+                    LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                        itemsIndexed(entries) { _, entry ->
+                            TextButton(onClick = {
+                                onValueChange(entry.password)
+                                choose = false
+                            }, modifier = Modifier.fillMaxWidth()) {
+                                Text(entry.archiveKey, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { choose = false }) { Text("返回") } }
+            )
+        }
+    }
+}
+
+@Composable
+internal fun PasswordRequestButton() {
+    val context = LocalContext.current
+    val items by remember { PasswordRequests.pending(context) }.collectAsState()
+    if (items.isNotEmpty()) {
+        FilledTonalButton(
+            onClick = { PasswordRequests.show(context) },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        ) { Text("待输入密码（${items.size}）") }
+    }
+}
+
+@Composable
+internal fun PasswordRequestDialog(item: PendingPassword, running: Boolean) {
+    val context = LocalContext.current
+    var password by remember(item.id) { mutableStateOf("") }
+    fun later() { PasswordRequests.later(context, item.id) }
+    AlertDialog(
+        onDismissRequest = { later() },
+        title = { Text(if (item.retry) "请检查解压密码" else "需要解压密码") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(item.request.archiveName, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                ArchivePasswordField(password) { password = it }
+                Text(
+                    if (running) "其他文件正在解压，完成后可继续。"
+                    else "选「稍后」可回到首页继续。其他压缩包照常处理。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = password.isNotEmpty() && !running,
+                onClick = { ExtractService.answerPassword(context, item, password) }
+            ) { Text("继续解压") }
+        },
+        dismissButton = {
+            TextButton(onClick = { PasswordRequests.remove(context, item.id) }) { Text("跳过") }
+            TextButton(onClick = { later() }) { Text("稍后") }
+        }
     )
 }
 

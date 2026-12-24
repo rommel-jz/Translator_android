@@ -73,7 +73,7 @@ internal fun HomeTaskCard(
                     status.stage, Modifier.weight(1f), color = tint,
                     style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold
                 )
-                if (hasOutput || status.foundPassword != null) {
+                if (hasOutput) {
                     ResultMenu(status, hasOutput, sharing, onShare, onDelete, onDismiss)
                 } else {
                     IconButton(onClick = onDismiss) {
@@ -191,7 +191,6 @@ private fun ResultMenu(
     onDismiss: () -> Unit
 ) {
     var expanded by remember(status.outputUri) { mutableStateOf(false) }
-    var showPassword by remember(status.outputUri) { mutableStateOf(false) }
     val installing by ApkSession.busy.collectAsState()
     val cleaning by ManualCleanup.active.collectAsState()
     val ready = !sharing && !installing && !cleaning
@@ -206,13 +205,6 @@ private fun ResultMenu(
                     leadingIcon = { Icon(Icons.Outlined.Share, null) },
                     enabled = ready,
                     onClick = { expanded = false; onShare() }
-                )
-            }
-            if (status.foundPassword != null) {
-                DropdownMenuItem(
-                    text = { Text("查看本次使用的密码") },
-                    leadingIcon = { Icon(Icons.Outlined.Lock, null) },
-                    onClick = { expanded = false; showPassword = true }
                 )
             }
             if (hasOutput && status.sourceDeletePlan != null) {
@@ -230,13 +222,5 @@ private fun ResultMenu(
                 onClick = { expanded = false; onDismiss() }
             )
         }
-    }
-    if (showPassword) {
-        AlertDialog(
-            onDismissRequest = { showPassword = false },
-            title = { Text("本次解压使用的密码") },
-            text = { Text(status.foundPassword.orEmpty()) },
-            confirmButton = { TextButton(onClick = { showPassword = false }) { Text("关闭") } }
-        )
     }
 }

@@ -10,6 +10,17 @@ internal fun Throwable.isDecoderMemoryLimit(): Boolean = generateSequence(this) 
     it is org.apache.commons.compress.MemoryLimitException || it is org.tukaani.xz.MemoryLimitException
 }
 
+internal class ArchivePasswordRequired(cause: Throwable? = null) :
+    java.io.IOException("压缩包已加密，请输入密码", cause)
+
+/** 由解码器确认加密。文件名、CRC 错误和缺卷提示里的文字都不能触发输入框。 */
+internal fun Throwable.needsArchivePassword(): Boolean = !isDecoderMemoryLimit() &&
+    generateSequence(this) { it.cause }.any {
+        it is ArchivePasswordRequired || it is org.apache.commons.compress.PasswordRequiredException ||
+            it is net.lingala.zip4j.exception.ZipException &&
+            it.type == net.lingala.zip4j.exception.ZipException.Type.WRONG_PASSWORD
+    }
+
 /** 解压引擎实际识别的压缩格式（最终以文件头嗅探为准） */
 enum class ArchiveFormat(val label: String) {
     ZIP("ZIP"),
@@ -82,8 +93,6 @@ data class ExtractState(
     val outputFolderName: String = "",
     val outputTreeUri: Uri? = null,
     val outputUri: Uri? = null,
-    /** 留空密码时自动尝试出的弱口令（仅本次任务显示） */
-    val foundPassword: String? = null,
     val archiveName: String = "",
     /** 仅完整解压且已核对输出时，保留尚未删除的原包快照。 */
     val sourceDeletePlan: SourceDeletePlan? = null,
@@ -109,6 +118,7 @@ data class ExtractedApk(
 internal fun BatchProgress.restoredSingleState(name: String): ExtractState {
     require(completed == 1)
     return when {
+        passwordCount > 0 -> ExtractState(stage = "等待输入密码", archiveName = name)
         waitingAt(0) -> ExtractState(stage = "等待下载完成", archiveName = name,
             batchSummary = "文件稳定后将自动重新检查")
         cancelled > 0 -> ExtractState(stage = "已取消", archiveName = name)

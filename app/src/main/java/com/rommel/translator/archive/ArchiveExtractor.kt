@@ -92,6 +92,10 @@ object ArchiveExtractor {
                 effectiveFormat == ArchiveFormat.SEVEN_Z || effectiveFormat == ArchiveFormat.TAR ||
                 effectiveFormat == ArchiveFormat.RAR
             ) { "格式已变化或不支持选择性解压，请重新预览" }
+            // RAR 解码器有时对缺密码只返回空结果。先读加密标记，ZIP 和 7z 则直接使用解码器的信号。
+            if (effectiveFormat == ArchiveFormat.RAR && password.isNullOrEmpty() &&
+                ArchiveProbe(effectiveFile, effectiveFormat, effectiveVolumeFiles).use { it.isEncrypted() }
+            ) throw ArchivePasswordRequired()
             when (effectiveFormat) {
                 ArchiveFormat.ZIP -> extractZip(effectiveFile, password, destDir, onBytes, onProgress, selection)
                 ArchiveFormat.SEVEN_Z -> extract7z(effectiveFile, password, destDir, onBytes, onProgress, selection)
@@ -106,6 +110,18 @@ object ArchiveExtractor {
                     extractStreamArchive(effectiveFile, displayName, destDir, onBytes, onProgress)
                 ArchiveFormat.UNKNOWN -> throw IllegalStateException("无法识别的压缩格式")
             }
+        } catch (e: Exception) {
+            // 7z 目录或数据解码时输错密码也会报校验失败。只在确认加密后才允许重新输入。
+            val decodeError = when (effectiveFormat) {
+                ArchiveFormat.SEVEN_Z -> e is org.tukaani.xz.CorruptedInputException ||
+                    e is IOException && e.message.orEmpty().contains("checksum", ignoreCase = true)
+                ArchiveFormat.RAR -> e is com.github.junrar.exception.RarException
+                else -> false
+            }
+            if (decodeError && !password.isNullOrEmpty() && !e.isDecoderMemoryLimit() &&
+                ArchiveProbe(effectiveFile, effectiveFormat, effectiveVolumeFiles).use { it.isEncrypted() }
+            ) throw ArchivePasswordRequired(e)
+            throw e
         } finally {
             embeddedTemp?.delete()
         }
@@ -562,11 +578,11 @@ object ArchiveExtractor {
     ): Boolean {
         val zip = ZipFile(archive)
         if (charset != null) zip.setCharset(charset)
-        if (zip.isEncrypted) {
-            if (password.isNullOrEmpty()) throw IllegalStateException("压缩包已加密，请输入密码")
-            zip.setPassword(password.toCharArray())
-        }
+        if (!password.isNullOrEmpty()) zip.setPassword(password.toCharArray())
         val headers = zip.fileHeaders
+        if (selection == null && password.isNullOrEmpty() && headers.any { !it.isDirectory && it.isEncrypted }) {
+            throw ArchivePasswordRequired()
+        }
         if (expectedCount != null && headers.size.toLong() != expectedCount) throw IOException("ZIP 中央目录不完整")
         val total = headers.sumOf { if (it.isDirectory) 0L else it.uncompressedSize }
         val writer = ZipWriter(destDir, selection?.bytes ?: total, onBytes, onProgress, selection)
@@ -574,6 +590,7 @@ object ArchiveExtractor {
             if (header.isDirectory) {
                 writer.directory(header.fileName)
             } else if (writer.include(header.fileName, header.uncompressedSize, header.crc)) {
+                if (header.isEncrypted && password.isNullOrEmpty()) throw ArchivePasswordRequired()
                 // zip4j 维护所有打开过的输入流，逐条释放。AE-2 的 CRC 字段未使用。
                 val crc = if (header.aesExtraDataRecord?.aesVersion == AesVersion.TWO) null else header.crc
                 zip.use {
@@ -674,7 +691,10 @@ object ArchiveExtractor {
         if (manager.missingVolume) throw IOException("RAR 缺少下一分卷，请检查是否已下载全部分卷")
         // RAR4 加密包在密码错误/未提供密码时 junrar 可能不抛异常而是什么都不解，这里显式判定失败
         if (extracted.isEmpty()) {
-            throw IllegalStateException("解压失败：可能密码错误、缺少分卷或压缩包已损坏")
+            if (pwd != null && ArchiveProbe(archive, ArchiveFormat.RAR, parts).use { it.isEncrypted() }) {
+                throw ArchivePasswordRequired()
+            }
+            throw IllegalStateException("未解出任何文件，请检查压缩包和分卷是否完整")
         }
         onProgress(100, "")
         return manager.usedAllVolumes

@@ -73,38 +73,63 @@ internal object PendingExtractStore {
         return checkedSelection(count, entries)
     }
 
+    internal fun decodeRequest(obj: JSONObject, strict: Boolean = true, watchCleanupPolicy: Boolean = true): ExtractRequest {
+        val volumes = obj.getJSONArray("volumes")
+        require(volumes.length() > 0)
+        return ExtractRequest(
+            archiveName = obj.getString("archiveName"),
+            format = ArchiveFormat.valueOf(obj.getString("format")),
+            volumeUris = (0 until volumes.length()).map { Uri.parse(volumes.getString(it)) },
+            password = obj.optString("password").takeIf { it.isNotEmpty() },
+            outputTreeUri = Uri.parse(obj.getString("outputTreeUri")),
+            outputFolderName = obj.getString("outputFolderName"),
+            outputParentDocId = obj.optString("outputParentDocId").takeIf { it.isNotEmpty() },
+            allowAutoInstall = obj.optBoolean("allowAutoInstall", false),
+            watchToken = obj.optString("watchToken").takeIf { it.isNotEmpty() },
+            watchFingerprint = obj.optString("watchFingerprint").takeIf { it.isNotEmpty() },
+            watchParentDocId = obj.optString("watchParentDocId").takeIf { it.isNotEmpty() },
+            watchKeepFiles = obj.optBoolean("watchKeepFiles", false) ||
+                obj.has("watchToken") && !watchCleanupPolicy,
+            manualVolumeKey = obj.optString("manualVolumeKey").takeIf { it.isNotEmpty() },
+            manualFingerprint = if (obj.has("manualFingerprint")) obj.getString("manualFingerprint") else null,
+            selected = obj.readSelection(strict)
+        )
+    }
+
     private fun encode(requests: List<ExtractRequest>): String {
         require(requests.isNotEmpty())
         val array = JSONArray()
         requests.forEach { request ->
             require(request.volumeUris.isNotEmpty())
-            array.put(JSONObject().apply {
-                put("archiveName", request.archiveName)
-                put("format", request.format.name)
-                put("volumes", JSONArray(request.volumeUris.map(Uri::toString)))
-                put("password", request.password)
-                put("outputTreeUri", request.outputTreeUri.toString())
-                put("outputFolderName", request.outputFolderName)
-                put("outputParentDocId", request.outputParentDocId)
-                put("allowAutoInstall", request.allowAutoInstall)
-                put("watchToken", request.watchToken)
-                put("watchFingerprint", request.watchFingerprint)
-                put("watchParentDocId", request.watchParentDocId)
-                put("watchKeepFiles", request.watchKeepFiles)
-                put("manualVolumeKey", request.manualVolumeKey)
-                put("manualFingerprint", request.manualFingerprint)
-                val count = request.selected?.size ?: 0
-                put("selectionCount", count)
-                checkedSelection(count, request.selected)?.let { entries ->
-                    val files = JSONArray()
-                    for (entry in entries) {
-                        files.put(JSONObject(selectionFields(entry)))
-                    }
-                    put("selected", files)
-                }
-            })
+            array.put(encodeRequest(request))
         }
         return array.toString()
+    }
+
+    internal fun encodeRequest(request: ExtractRequest) = JSONObject().apply {
+        put("archiveName", request.archiveName)
+        put("format", request.format.name)
+        put("volumes", JSONArray(request.volumeUris.map(Uri::toString)))
+        put("password", request.password)
+        put("outputTreeUri", request.outputTreeUri.toString())
+        put("outputFolderName", request.outputFolderName)
+        put("outputParentDocId", request.outputParentDocId)
+        put("allowAutoInstall", request.allowAutoInstall)
+        put("watchToken", request.watchToken)
+        put("watchFingerprint", request.watchFingerprint)
+        put("watchParentDocId", request.watchParentDocId)
+        put("watchKeepFiles", request.watchKeepFiles)
+        put("manualVolumeKey", request.manualVolumeKey)
+        put("manualFingerprint", request.manualFingerprint)
+        val count = request.selected?.size ?: 0
+        put("selectionCount", count)
+        checkedSelection(count, request.selected)?.let { entries ->
+            val files = JSONArray()
+            for (entry in entries) {
+                files.put(JSONObject(selectionFields(entry)))
+            }
+            put("selected", files)
+        }
     }
 
     /** SharedPreferences 写盘失败后内存仍可能已更新。停止任务并撤销待办，避免按旧进度重跑。 */
@@ -117,7 +142,10 @@ internal object PendingExtractStore {
     }
 
     @Synchronized
-    fun save(context: Context, requests: List<ExtractRequest>, retry: Boolean = false): String {
+    fun save(
+        context: Context, requests: List<ExtractRequest>, retry: Boolean = false,
+        resumed: PendingPassword? = null
+    ): String {
         check(currentId(context) == null) { "已有未完成的解压队列，请先继续或取消原任务" }
         val id = UUID.randomUUID().toString()
         val pending = encode(requests)
@@ -127,8 +155,8 @@ internal object PendingExtractStore {
                 .putBoolean("selectionCounts", true)
                 .putBoolean("watched", requests.any { it.watchToken != null })
                 .putBoolean("retry", retry)
-                .putBoolean("deleteSources", SourceCleanup.enabled(context))
-                .putBoolean("cleanupAfterInstall", InstallCleanup.enabled(context))
+                .putBoolean("deleteSources", SourceCleanup.enabled(context) && resumed?.deleteSources != false)
+                .putBoolean("cleanupAfterInstall", InstallCleanup.enabled(context) && resumed?.cleanupAfterInstall != false)
                 .commit()
         }) { clear(context, id) }
         return id
@@ -190,28 +218,8 @@ internal object PendingExtractStore {
         val raw = prefs.getString("pending", null) ?: return null
         val strict = prefs.getBoolean("selectionCounts", false)
         val array = if (id == LEGACY && raw.trimStart().startsWith("{")) JSONArray().put(JSONObject(raw)) else JSONArray(raw)
-        val requests = (0 until array.length()).map { index ->
-            val obj = array.getJSONObject(index)
-            val volumes = obj.getJSONArray("volumes")
-            require(volumes.length() > 0)
-            ExtractRequest(
-                archiveName = obj.getString("archiveName"),
-                format = ArchiveFormat.valueOf(obj.getString("format")),
-                volumeUris = (0 until volumes.length()).map { Uri.parse(volumes.getString(it)) },
-                password = obj.optString("password").takeIf { it.isNotEmpty() },
-                outputTreeUri = Uri.parse(obj.getString("outputTreeUri")),
-                outputFolderName = obj.getString("outputFolderName"),
-                outputParentDocId = obj.optString("outputParentDocId").takeIf { it.isNotEmpty() },
-                allowAutoInstall = obj.optBoolean("allowAutoInstall", false),
-                watchToken = obj.optString("watchToken").takeIf { it.isNotEmpty() },
-                watchFingerprint = obj.optString("watchFingerprint").takeIf { it.isNotEmpty() },
-                watchParentDocId = obj.optString("watchParentDocId").takeIf { it.isNotEmpty() },
-                watchKeepFiles = obj.optBoolean("watchKeepFiles", false) ||
-                    obj.has("watchToken") && !prefs.getBoolean("watchCleanupPolicy", false),
-                manualVolumeKey = obj.optString("manualVolumeKey").takeIf { it.isNotEmpty() },
-                manualFingerprint = if (obj.has("manualFingerprint")) obj.getString("manualFingerprint") else null,
-                selected = obj.readSelection(strict)
-            )
+        val requests = List(array.length()) { index ->
+            decodeRequest(array.getJSONObject(index), strict, prefs.getBoolean("watchCleanupPolicy", false))
         }
         val progress = readProgress(context, id)
         return Batch(requests, progress, prefs.getBoolean("deleteSources", false),

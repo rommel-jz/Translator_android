@@ -181,9 +181,7 @@ internal class ArchiveProbe(
             }
             false
         } catch (e: Exception) {
-            val msg = (e.message ?: "").lowercase()
-            msg.contains("password") || msg.contains("encrypt") || msg.contains("cipher") ||
-                e.javaClass.simpleName.contains("Password")
+            e.needsArchivePassword()
         }
     }
 

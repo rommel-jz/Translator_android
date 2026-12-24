@@ -20,6 +20,7 @@ data class UiCommand(
 
 /** 外部入口（通知、桌面快捷方式）使用的 action 与 extra 名称 */
 object IntentExtras {
+    const val ACTION_PASSWORD = "com.rommel.translator.action.ARCHIVE_PASSWORD"
     const val ACTION_SHORTCUT = "com.rommel.translator.action.SHORTCUT"
     const val ACTION_OPEN_RESULT = "com.rommel.translator.action.OPEN_RESULT"
     const val EXTRA_SHORTCUT = "shortcut"

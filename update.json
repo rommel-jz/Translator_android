@@ -1,11 +1,11 @@
 {
-    "versionCode":  59,
-    "versionName":  "0.23.4",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.23.4/Translator_android-v0.23.4-debug.apk",
+    "versionCode":  60,
+    "versionName":  "0.23.5",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.23.5/Translator_android-v0.23.5-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.4/Translator_android-v0.23.4-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.4/Translator_android-v0.23.4-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.5/Translator_android-v0.23.5-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.5/Translator_android-v0.23.5-debug.apk"
                 ],
-    "notes":  "新下载默认跟随「空间与清理」的开关，不用再逐个目录授权。旧任务和补查包不补删。支持夸克将同一套 7z 各卷标上不同副本号，自动处理前核对卷号、长度和头部校验。监听通知显示检查时间，异常后自动重试。vivo 和 iQOO 可从监听页进入后台耗电管理。后台点「确认安装」依次安装。",
-    "apkSha256":  "a79e944e03bd06755d7166ab23699fa958d7f20cb37bf6e2e9962d65c2374293"
+    "notes":  "加密压缩包先提示输入密码，后台可点通知处理。支持手动选择密码本记录或稍后再填，其他包继续解压。改进大字典 7z 分卷解压，在系统允许时使用更大的解码内存。",
+    "apkSha256":  "af8698f690c63a09c19715918fdeaa153a1d2eee497572470c285a7d3e81119e"
 }
