@@ -2,15 +2,20 @@ package com.rommel.translator.watch
 
 import java.util.UUID
 
-/** 可空开关继承全局设置。清理必须由用户明确允许，不能因为新增了授权目录就开启。 */
+/** 默认跟随「空间与清理」的两个独立开关。目录规则仍可单独保留文件。 */
 internal data class WatchRules(
     val useDefault: Boolean? = null,
     val includeSubfolders: Boolean? = null,
     val notifyOnly: Boolean = false,
     val install: Boolean? = null,
-    val allowCleanup: Boolean = false
+    val allowCleanup: Boolean = true
 ) {
     companion object {
+        // 0.23.3 将未选择的目录写成 false + 0。曾允许再关闭的目录留有授权时间。
+        fun legacyDefault(get: (String) -> Any?) = get("allowCleanup") == false &&
+            (get("cleanupSince") == null || get("cleanupSince") == 0 || get("cleanupSince") == 0L) &&
+            get("keepDownloads") == null && get("notifyOnly") == false
+
         fun read(get: (String) -> Any?): WatchRules {
             val notifyOnly = get("notifyOnly") == true
             return WatchRules(
@@ -18,7 +23,11 @@ internal data class WatchRules(
                 includeSubfolders = get("recursive") as? Boolean,
                 notifyOnly = notifyOnly,
                 install = get("install") as? Boolean,
-                allowCleanup = !notifyOnly && get("allowCleanup") == true
+                allowCleanup = when (get("keepDownloads")) {
+                    true -> false
+                    false -> true
+                    else -> !notifyOnly && (get("allowCleanup") == true || legacyDefault(get))
+                }
             )
         }
     }
@@ -67,9 +76,9 @@ internal data class WatchConfig(
         val removed = before.folders.filter { it.uri !in current }.map { it.uri.substringBefore("/tree/") }
         return folders.any { folder ->
             val old = before.folders.find { it.uri == folder.uri }
-            !folder.rules.notifyOnly && folder.rules.allowCleanup &&
-                (old == null || !old.rules.allowCleanup || old.rules.notifyOnly || !before.enabled && enabled ||
-                    recursive(folder) && (!before.recursive(old) || enabled && folder.uri.substringBefore("/tree/") in removed))
+            old != null && !folder.rules.notifyOnly && folder.rules.allowCleanup &&
+                (!old.rules.allowCleanup || recursive(folder) &&
+                    (!before.recursive(old) || enabled && folder.uri.substringBefore("/tree/") in removed))
         }
     }
 

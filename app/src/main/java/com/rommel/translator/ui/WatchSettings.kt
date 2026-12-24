@@ -104,7 +104,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
         ) askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
     fun applyRules(next: WatchConfig) {
-        if (next.needsCleanupConsent(config)) confirm = next else save(next)
+        if ((deleteSource || cleanInstalled) && next.needsCleanupConsent(config)) confirm = next else save(next)
     }
 
     var enableAfterPick by rememberSaveable { mutableStateOf(false) }
@@ -157,6 +157,11 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
                 Text("最近提醒 · $reminder", style = MaterialTheme.typography.bodySmall,
                     maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
+            if (vivoPowerSettings) {
+                Text(vivoPowerHint, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = { openBatterySettings(context) }) { Text("打开后台耗电管理") }
+            }
             if (!notifications) {
                 TextButton(onClick = {
                     val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
@@ -174,7 +179,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
             Text("监听文件夹", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             TextButton(enabled = !adding, onClick = { pick(enable = false) }) { Text("添加文件夹") }
         }
-        Text("同组分卷放在同一目录。点「规则」单独设置处理方式，默认保留原包。",
+        Text("同组分卷放在同一目录。新下载默认按「空间与清理」处理，点「规则」可单独保留文件。",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         for (folder in config.folders) {
             HorizontalDivider(Modifier.padding(top = 8.dp))
@@ -241,7 +246,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("自动清理", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Text("仅在允许清理的目录生效。$cleanupSummary", style = MaterialTheme.typography.bodySmall,
+                Text(cleanupSummary, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -284,7 +289,7 @@ private fun WatchRuleDialog(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 OptionSwitch("仅提醒", "发现压缩包时点通知打开目录，不解压、不安装、不清理。", rules.notifyOnly) {
-                    rules = rules.copy(notifyOnly = it, allowCleanup = false)
+                    rules = rules.copy(notifyOnly = it)
                 }
                 RuleChoice("扫描范围", "仅本层", "含子目录", config.includeSubfolders, rules.includeSubfolders) {
                     rules = rules.copy(includeSubfolders = it)
@@ -297,11 +302,11 @@ private fun WatchRuleDialog(
                     RuleChoice("唯一 APK 安装确认", "关闭", "开启", install, rules.install) {
                         rules = rules.copy(install = it)
                     }
-                    OptionSwitch("按全局设置清理", "关闭后保留原包和解出的文件，包括安装成功后。", rules.allowCleanup) {
-                        rules = rules.copy(allowCleanup = it)
+                    OptionSwitch("此目录始终保留文件", "开启后即使全局自动清理已打开，也保留原包和解出的文件。", !rules.allowCleanup) {
+                        rules = rules.copy(allowCleanup = !it)
                     }
                 }
-                    Text("允许清理后，已经在等待的包会继续解压并保留原件。清理仅对授权后的新下载生效。",
+                Text("调整清理设置仅影响新下载，已有文件不会补删。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },

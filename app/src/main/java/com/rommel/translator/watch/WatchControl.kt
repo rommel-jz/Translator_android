@@ -42,14 +42,22 @@ internal object WatchControl {
         val saved = runCatching {
             val prefs = prefs(context)
             val array = JSONArray(prefs.getString("folders", "[]"))
+            val now = System.currentTimeMillis()
+            var migrated = false
             val folders = (0 until array.length()).map {
                 val f = array.getJSONObject(it)
                 val token = UUID.fromString(f.getString("token")).toString()
                 val rules = WatchRules.read(f::opt)
+                if (WatchRules.legacyDefault(f::opt)) {
+                    // 保留原令牌、扫描范围和排队顺序。已登记或升级前提交的任务不能追溯删除。
+                    f.put("keepDownloads", false).put("allowCleanup", true).put("cleanupSince", now)
+                    migrated = true
+                }
                 WatchFolder(f.getString("uri"), f.getString("name"), token, rules,
                     UUID.fromString(f.optString("ledgerId", token)).toString(),
                     f.optString("epoch", ""), f.optLong("cleanupSince", 0L))
             }.distinctBy(::treeKey)
+            if (migrated) prefs.edit().putString("folders", array.toString()).apply()
             WatchConfig(prefs.getBoolean("enabled", false) && folders.isNotEmpty(), folders,
                 prefs.getBoolean("useDefault", false), prefs.getBoolean("includeSubfolders", false))
         }.getOrDefault(WatchConfig())
@@ -68,7 +76,8 @@ internal object WatchControl {
                 .put("ledgerId", folder.ledgerId).put("epoch", folder.epoch)
                 .put("cleanupSince", folder.cleanupSince).put("useDefault", rules.useDefault)
                 .put("recursive", rules.includeSubfolders).put("notifyOnly", rules.notifyOnly)
-                .put("install", rules.install).put("allowCleanup", rules.allowCleanup))
+                .put("install", rules.install).put("allowCleanup", rules.allowCleanup)
+                .put("keepDownloads", !rules.allowCleanup))
         }
         prefs(context).edit().putString("folders", array.toString()).putBoolean("enabled", enabled)
             .putBoolean("useDefault", config.useDefault)

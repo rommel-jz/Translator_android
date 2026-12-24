@@ -34,7 +34,7 @@ internal fun installKeepReason(
     complete: Boolean, allowed: Boolean, sourceKnown: Boolean, enabled: Boolean, registered: Boolean
 ): String = when {
     !complete -> "本次未完整解压，安装后保留文件"
-    !allowed -> "此监听目录未允许清理，可在「空间与清理」为新下载开启"
+    !allowed -> "此监听目录已设为保留文件，可在「下载后自动解压」的目录规则中修改"
     !sourceKnown -> "原包信息不完整，安装后保留文件"
     !enabled -> "解压时未开启安装后清理，已保留文件"
     !registered -> "未能登记清理清单，安装后保留文件"

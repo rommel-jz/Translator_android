@@ -4,6 +4,7 @@ import com.rommel.translator.archive.ArchiveExtractor
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ArchivePreparer
 import com.rommel.translator.archive.DirectZip
+import com.rommel.translator.archive.VolumeResolver
 import java.io.DataInputStream
 import java.io.FileInputStream
 import java.io.IOException
@@ -27,6 +28,8 @@ internal class WatchVolumes {
         probe(group, open, quick = true) == State.COMPLETE
 
     fun needsMore(group: WatchGroup, open: (Int) -> FileInputStream?): Boolean {
+        if (VolumeResolver.mixedSevenKey(group.parts.map { it.name }) != null)
+            return !complete(group, open)
         if (group.fingerprint in incomplete) return true
         return when (probe(group, open, quick = false)) {
             State.MISSING -> { incomplete.add(group.fingerprint); true }

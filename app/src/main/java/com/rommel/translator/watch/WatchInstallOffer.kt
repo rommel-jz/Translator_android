@@ -31,7 +31,9 @@ internal object WatchInstallOffer {
     private fun decode(obj: JSONObject) = runCatching {
         PendingWatchInstall(obj.getString("archive"), obj.getString("token"), ExtractedApk(
             obj.getString("uri"), obj.getString("name"), obj.getLong("size"), obj.getLong("modified"),
-            obj.getString("folder"), obj.getString("root"), obj.optString("keepReason", "")
+            obj.getString("folder"), obj.getString("root"), obj.optString("keepReason", "").let {
+                if (it.startsWith("此监听目录未允许清理")) "旧版解压时未登记清理，安装后保留文件" else it
+            }
         ))
     }.getOrNull()
 
@@ -95,9 +97,10 @@ internal object WatchInstallOffer {
                 PendingIntent.FLAG_IMMUTABLE)
             val notice = NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_extract)
-                .setContentTitle("${next.items.size} 个应用待安装 · 点此依次确认")
+                .setContentTitle("${next.items.size} 个应用待安装 · 点此打开安装确认")
                 .setContentText("${first.archive} · ${first.apk.name}")
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .addAction(android.R.drawable.ic_menu_view, "确认安装", open)
                 .setOnlyAlertOnce(true).setContentIntent(open).build()
             manager.notify(ID, notice)
         }

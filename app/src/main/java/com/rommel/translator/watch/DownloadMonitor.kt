@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import android.provider.MediaStore
 import com.rommel.translator.ExtractStatus
 import com.rommel.translator.archive.ArchiveFormat
 import com.rommel.translator.archive.ExtractRequest
@@ -36,7 +37,7 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
     private val registered = mutableSetOf<Uri>()
     private val volumes = config.folders.associate { it.ledgerId to WatchVolumes() }
     private val catchUp = config.folders.associate { it.ledgerId to WatchCatchUp() }
-    private val observerLimit = 2 * (config.folders.size +
+    private val observerLimit = 1 + 2 * (config.folders.size +
         config.folders.count(config::recursive) * (WatchPlanner.MAX_DIRECTORIES - 1))
     // 单独监听的子目录不会计入父目录。用授权列表区分范围切换和监听中创建的新目录。
     private val scopes = if (config.folders.any(config::recursive)) {
@@ -56,8 +57,10 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
         }
     }
 
-    suspend fun run(enqueue: suspend (List<ExtractRequest>) -> Boolean) {
+    suspend fun run(report: (String) -> Unit, enqueue: suspend (List<ExtractRequest>) -> Boolean) {
         try {
+            // 部分下载器只通知系统下载集合。仅唤醒扫描，读取范围仍限用户选定的 SAF 目录。
+            if (android.os.Build.VERSION.SDK_INT >= 29) listen(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
             val used = config.folders.mapTo(hashSetOf()) { it.ledgerId }
             WatchControl.directory(context).listFiles()?.forEach {
                 currentCoroutineContext().ensureActive()
@@ -94,8 +97,9 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
                 currentCoroutineContext().ensureActive()
                 val occupied = busy()
                 WatchControl.details.value = round.details()
-                WatchControl.status.value = issue ?: if (accepted) "已提交 ${requests.size} 个新压缩包"
+                val status = issue ?: if (accepted) "已提交 ${requests.size} 个新压缩包"
                     else round.status(occupied, config.folders.size)
+                withContext(Dispatchers.Main.immediate) { report(status) }
                 // 下载器可能每写一个分块就通知一次。合并事件，空闲时不持有唤醒锁。
                 val coalesce = 3_000L
                 delay(coalesce)
@@ -240,7 +244,7 @@ internal suspend fun listWatchFiles(
                 onDirectory?.invoke(id, name)
                 continue
             }
-            if (onlyGroup != null && WatchPlanner.groupKey(name) != onlyGroup) continue
+            if (onlyGroup != null && !WatchPlanner.matchesKey(name, onlyGroup)) continue
             if (files.size >= maxFiles) throw WatchLimitExceeded("文件太多")
             val partial = !it.isNull(5) && it.getInt(5) and Document.FLAG_PARTIAL != 0
             files += WatchFile(id, name, if (partial || it.isNull(3)) 0 else it.getLong(3), if (it.isNull(4)) 0 else it.getLong(4))

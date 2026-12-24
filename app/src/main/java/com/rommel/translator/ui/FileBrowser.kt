@@ -432,7 +432,8 @@ fun FileBrowserScreen(
                         archiveName = target.name,
                         format = target.format,
                         volumeUris = target.parts.map { SafBrowser.docUri(treeUri, it.docId) },
-                        manualVolumeKey = VolumeResolver.retryVolumeKey(target.parts.first().name),
+                        manualVolumeKey = VolumeResolver.mixedSevenKey(target.parts.map { it.name })
+                            ?: VolumeResolver.retryVolumeKey(target.parts.first().name),
                         manualFingerprint = WatchControl.manualFingerprint(target.parts.map {
                             WatchFile(it.docId, it.name, it.size, it.modified)
                         }),

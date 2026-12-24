@@ -101,6 +101,22 @@ object VolumeResolver {
 
     internal fun groupKey(name: String): String = keyOf(logicalName(name)).group
 
+    private fun sevenFamily(key: Key): String? {
+        if (!key.group.startsWith("num:")) return null
+        val base = key.display.replaceFirst(COPY_NUMBERS, "").lowercase()
+        return if (base.endsWith(".7z")) "seven:$base" else null
+    }
+
+    internal fun sevenFamily(name: String): String? = sevenFamily(keyOf(logicalName(name)))
+
+    /** 夸克对已存在的各卷分别编号，例如 .7z(3).001 和 .7z(4).002。 */
+    internal fun mixedSevenKey(names: List<String>): String? {
+        if (names.size < 2) return null
+        val family = sevenFamily(names.first()) ?: return null
+        val first = groupKey(names.first())
+        return family.takeIf { names.any { groupKey(it) != first } && names.all { sevenFamily(it) == family } }
+    }
+
     /** 单独的 .rar 或 .zip 也可能是尚未下齐的旧式分卷。 */
     internal fun retryVolumeKey(firstName: String): String? {
         val key = keyOf(logicalName(firstName)).group
@@ -163,6 +179,19 @@ object VolumeResolver {
         items.forEach { item ->
             val k = keyOf(logicalName(nameOf(item)))
             map.getOrPut(k.group) { mutableListOf() }.add(item to k)
+        }
+        // 仅当同目录同主名下每个卷号都唯一、从 001 连续，且没有已配对的完整候选时合组。
+        // 分卷号、原始 URI 和文件名均保留。监听还会验证 7z 声明的长度和下一头部 CRC。
+        val families = map.values.filter { sevenFamily(it.first().second) != null }
+            .groupBy { sevenFamily(it.first().second) }
+        for (sets in families.values) {
+            if (sets.size < 2) continue
+            val parts = sets.flatten().sortedBy { it.second.order }
+            if (parts.withIndex().any { (index, part) -> part.second.order != index + 1 }) continue
+            if (sets.any { set -> set.size > 1 && set.any { it.second.order == 1 } &&
+                    volumeIssue(set.map { it.second }.sortedBy { it.order }, ArchiveFormat.SEVEN_Z) == null }) continue
+            for (set in sets) map.remove(set.first().second.group)
+            map[parts.first().second.group] = parts.toMutableList()
         }
         return map.values.map { pairs ->
             val sorted = pairs.sortedWith(compareBy({ it.second.order }, { nameOf(it.first).lowercase() }))

@@ -1137,8 +1137,8 @@ fun ExtractScreen() {
                                             archiveName = archive.name,
                                             format = archive.format,
                                             volumeUris = archive.volumes.map { it.uri },
-                                            manualVolumeKey = archive.volumes.firstOrNull()?.name
-                                                ?.let(VolumeResolver::retryVolumeKey),
+                                            manualVolumeKey = VolumeResolver.mixedSevenKey(archive.volumes.map { it.name })
+                                                ?: archive.volumes.firstOrNull()?.name?.let(VolumeResolver::retryVolumeKey),
                                             password = pwd,
                                             outputTreeUri = Uri.parse(uri),
                                             outputFolderName = outFolder
@@ -1165,7 +1165,8 @@ fun ExtractScreen() {
                                                     archive.name, archive.format,
                                                     archive.volumes.map { part -> part.uri }.ifEmpty { listOf(archive.uri) },
                                                     pwd, Uri.parse(uri), outFolder,
-                                                    manualVolumeKey = archive.volumes.firstOrNull()?.name?.let(VolumeResolver::retryVolumeKey)
+                                                    manualVolumeKey = VolumeResolver.mixedSevenKey(archive.volumes.map { part -> part.name })
+                                                        ?: archive.volumes.firstOrNull()?.name?.let(VolumeResolver::retryVolumeKey)
                                                 )
                                                 previewInfo = it
                                             }.onFailure { e ->

@@ -14,7 +14,7 @@ internal class WatchLedger(private val file: File) {
     companion object {
         const val MAX_FILES = 12_000
         const val MAX_HISTORY = 512
-        private const val VERSION = 3
+        private const val VERSION = 4
         // 手动解压、切换监听配置和扫描可能来自不同协程。锁内仅访问小型私有记录。
         private val lock = Any()
     }
@@ -22,7 +22,8 @@ internal class WatchLedger(private val file: File) {
     private class Snapshot(
         val active: MutableMap<String, WatchMark>,
         val history: LinkedHashSet<String>,
-        val scope: String
+        val scope: String,
+        val version: Int
     )
 
     fun initialized(): Boolean = file.isFile
@@ -41,7 +42,7 @@ internal class WatchLedger(private val file: File) {
                 repeat(count) {
                     val id = input.readUTF()
                     if (id.length != 64 || id in result) return null
-                    result[id] = WatchMark(input.readLong(), input.readBoolean())
+                    result[id] = WatchMark(input.readLong(), input.readBoolean(), version >= 4 && input.readBoolean())
                 }
                 val history = linkedSetOf<String>()
                 val historyCount = if (version == 1) 0 else input.readInt()
@@ -51,7 +52,7 @@ internal class WatchLedger(private val file: File) {
                     if (id.length != 64 || id in result || !history.add(id)) return null
                 }
                 val scope = if (version >= 3) input.readUTF() else ""
-                Snapshot(result, history, scope).takeIf { input.read() == -1 }
+                Snapshot(result, history, scope, version).takeIf { input.read() == -1 }
             }
         } catch (_: IOException) {
             null // 丢失或截断时重新登记已有文件，不能当作空目录。
@@ -74,6 +75,7 @@ internal class WatchLedger(private val file: File) {
                 out.writeUTF(id)
                 out.writeLong(mark.firstSeen)
                 out.writeBoolean(mark.handled)
+                out.writeBoolean(mark.keepFiles)
             }
             out.writeInt(history.size)
             history.forEach(out::writeUTF)
@@ -100,8 +102,9 @@ internal class WatchLedger(private val file: File) {
         }
         // 开启子目录监听或移除独立授权时，新增覆盖的旧包只登记，不触发解压和清理。
         val changed = previous?.scope != scope
-        val current = WatchPlanner.observe(previous?.active, groups, now, changed)
-        if (changed || restored || current != previous?.active) {
+        val upgrade = previous != null && previous.version < 4
+        val current = WatchPlanner.observe(previous?.active, groups, now, changed, upgrade)
+        if (upgrade || changed || restored || current != previous?.active) {
             // 只记住处理过的指纹，最近消失的排在最前。未稳定的文件重新出现时重新计时。
             val history = linkedSetOf<String>()
             for ((id, mark) in previous?.active.orEmpty()) {

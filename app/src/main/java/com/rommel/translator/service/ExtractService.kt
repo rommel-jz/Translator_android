@@ -98,6 +98,20 @@ class ExtractService : Service() {
     @Volatile private var cancelled = false
     private var monitor: DownloadMonitor? = null
     private var watchJob: Job? = null
+    private var lastWatchReport = 0L
+    private val watchTick = object : Runnable {
+        override fun run() {
+            val active = monitor ?: return
+            if (!scope.isActive) return
+            if (watchJob?.isActive != true || WatchControl.config(this@ExtractService).value != active.config) {
+                syncWatch()
+            } else {
+                if (SystemClock.elapsedRealtime() - lastWatchReport >= 15_000L) active.refresh()
+                mainHandler.postDelayed(this, 15_000L)
+            }
+            recoverQueue()
+        }
+    }
     private var watchBatch = false
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -145,11 +159,7 @@ class ExtractService : Service() {
             }
             ACTION_WATCH, null -> {
                 syncWatch()
-                // 系统重建常驻服务时，优先恢复中断的队列。
-                if (monitor != null && job == null && !ManualCleanup.active.value) {
-                    val id = PendingExtractStore.currentId(this)
-                    if (id != null && ExtractStatus.reserve(recovering = true)) beginQueue(id)
-                }
+                recoverQueue()
                 return restartMode()
             }
             ACTION_CANCEL -> {
@@ -240,18 +250,27 @@ class ExtractService : Service() {
         stopSelf()
     }
 
+    private fun recoverQueue() {
+        if (monitor == null || job != null || ManualCleanup.active.value) return
+        val id = PendingExtractStore.currentId(this) ?: return
+        if (ExtractStatus.reserve(recovering = true)) beginQueue(id)
+    }
+
     /** 复用同一个前台服务和单任务队列，监听器无需从后台另启解压服务。 */
     private fun syncWatch() {
         val config = WatchControl.config(this).value
         if (!config.enabled || monitor?.config != config || watchJob?.isActive != true) {
             watchJob?.cancel()
+            mainHandler.removeCallbacks(watchTick)
             monitor = null
             if (config.enabled) {
                 val next = DownloadMonitor(applicationContext, config)
                 monitor = next
+                lastWatchReport = SystemClock.elapsedRealtime()
+                mainHandler.postDelayed(watchTick, 15_000L)
                 watchJob = scope.launch {
                     try {
-                        next.run { requests ->
+                        next.run({ reportWatch(next, it) }) { requests ->
                             if (monitor !== next || job != null || !ExtractStatus.reserve()) false
                             else withContext(NonCancellable) {
                                 val id = try {
@@ -268,14 +287,15 @@ class ExtractService : Service() {
                                     false
                                 } else {
                                     beginQueue(id, freshWatch = true)
-                                    true
                                 }
                             }
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        WatchControl.status.value = "监听已中断，请进入设置重新检查"
+                    } catch (e: Exception) {
+                        ensureActive()
+                        android.util.Log.w("YiboxWatch", "Monitor interrupted: ${e.javaClass.simpleName}")
+                        withContext(Dispatchers.Main.immediate) {
+                            reportWatch(next, "监听中断，15 秒内自动重试")
+                        }
                     }
                 }
             } else if (watchBatch) {
@@ -286,44 +306,76 @@ class ExtractService : Service() {
         if (job == null) idleOrStop()
     }
 
-    private fun idleOrStop() {
-        val active = monitor ?: return stopIfIdle()
-        ensureChannel()
+    private fun reportWatch(active: DownloadMonitor, status: String) {
+        if (monitor !== active) return
+        lastWatchReport = SystemClock.elapsedRealtime()
+        WatchControl.status.value = status
+        if (job != null) return
+        val clock = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
+        val summary = status.substringBefore(" · ")
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, watchNotification("$clock · $summary"))
+        }
+    }
+
+    private fun watchNotification(text: String): Notification {
         val stop = PendingIntent.getService(
             this, 3, Intent(this, ExtractService::class.java).setAction(ACTION_WATCH_OFF),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val check = PendingIntent.getForegroundService(
+            this, 4, Intent(this, ExtractService::class.java).setAction(ACTION_WATCH),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_extract)
             .setContentTitle("译盒 · 下载后自动解压")
-            .setContentText("正在监听 ${active.config.folders.size} 个文件夹")
+            .setContentText(text)
             .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
             .setContentIntent(openAppIntent())
+            .addAction(android.R.drawable.ic_popup_sync, "立即检查", check)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止监听", stop)
             .build()
+    }
+
+    private fun idleOrStop() {
+        val active = monitor ?: return stopIfIdle()
+        ensureChannel()
+        val notification = watchNotification("正在检查 ${active.config.folders.size} 个文件夹")
         val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         ServiceCompat.startForeground(this, NOTIF_ID, notification, type)
         active.refresh()
     }
 
-    private fun beginQueue(id: String, freshWatch: Boolean = false) {
+    private fun beginQueue(id: String, freshWatch: Boolean = false): Boolean {
         ExtractStatus.update { ExtractState(running = true, stage = "准备解压") }
         val prefs = getSharedPreferences("extract_prefs", MODE_PRIVATE)
         overlayEnabled = prefs.getBoolean("overlay_enabled", false)
         overlayLevel = prefs.getInt("overlay_level", 1).coerceIn(0, 3)
         overlayDismissedInBackground = false
         paused = false
-        startForegroundCompat("准备解压", 0)
+        try {
+            startForegroundCompat("准备解压", 0)
+        } catch (e: RuntimeException) {
+            // 切换服务类型受限时，保留已落盘的队列并释放占用，稍后由服务重试。
+            android.util.Log.w("YiboxWatch", "Cannot promote extraction: ${e.javaClass.simpleName}")
+            val message = if (monitor != null) "系统限制后台解压，已保留队列，稍后重试" else "无法启动解压，已保留队列"
+            ExtractStatus.update { ExtractState(stage = "等待解压", error = message) }
+            monitor?.let { reportWatch(it, message) } ?: stopIfIdle()
+            return false
+        }
         mainHandler.removeCallbacks(overlaySyncRunnable)
         mainHandler.post(overlaySyncRunnable)
         cancelled = false
         watchBatch = PendingExtractStore.isWatched(this)
         // 先进入 runQueue 的 try/finally，再调度到 IO，立即取消也能清理状态并回到监听。
         job = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { runQueue(id, freshWatch) }
+        return true
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(watchTick)
         job?.cancel()
         scope.cancel()
         releaseWakeLock()

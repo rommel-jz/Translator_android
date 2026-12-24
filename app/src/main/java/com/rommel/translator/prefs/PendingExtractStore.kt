@@ -123,6 +123,7 @@ internal object PendingExtractStore {
         val pending = encode(requests)
         persistOrAbort({
             store(context).edit().putString("pending", pending).putString("id", id)
+                .putBoolean("watchCleanupPolicy", true)
                 .putBoolean("selectionCounts", true)
                 .putBoolean("watched", requests.any { it.watchToken != null })
                 .putBoolean("retry", retry)
@@ -205,7 +206,8 @@ internal object PendingExtractStore {
                 watchToken = obj.optString("watchToken").takeIf { it.isNotEmpty() },
                 watchFingerprint = obj.optString("watchFingerprint").takeIf { it.isNotEmpty() },
                 watchParentDocId = obj.optString("watchParentDocId").takeIf { it.isNotEmpty() },
-                watchKeepFiles = obj.optBoolean("watchKeepFiles", false),
+                watchKeepFiles = obj.optBoolean("watchKeepFiles", false) ||
+                    obj.has("watchToken") && !prefs.getBoolean("watchCleanupPolicy", false),
                 manualVolumeKey = obj.optString("manualVolumeKey").takeIf { it.isNotEmpty() },
                 manualFingerprint = if (obj.has("manualFingerprint")) obj.getString("manualFingerprint") else null,
                 selected = obj.readSelection(strict)

@@ -17,25 +17,35 @@ internal data class WatchGroup(
     val keepFiles: Boolean = false
 )
 
-internal data class WatchMark(val firstSeen: Long, val handled: Boolean)
-internal data class WatchScan(val groups: List<WatchGroup>, val waiting: String?)
+internal data class WatchMark(val firstSeen: Long, val handled: Boolean, val keepFiles: Boolean = false)
+internal data class WatchScan(
+    val groups: List<WatchGroup>, val waiting: String?,
+    val pendingParts: Map<String, List<WatchFile>> = emptyMap()
+)
 internal class WatchLimitExceeded(message: String) : Exception(message)
 internal class WatchDownloadPending : IllegalStateException("等待下载完成")
 
 /** 首次扫描只能看见目录快照。仅在同一层确实还有写入时，补查中途开启监听前一小时的包。 */
 internal class WatchCatchUp {
-    private var last = emptyMap<String, String>()
+    private var last: Map<String, String>? = null
+    private var pending = emptyMap<String, List<WatchFile>>()
     private val active = mutableSetOf<String?>()
 
-    fun observe(groups: List<WatchGroup>): Set<String> {
+    fun observe(scan: WatchScan): Set<String> {
+        val groups = scan.groups
         val current = HashMap<String, String>(groups.size)
         val changed = hashSetOf<String>()
         if (active.isNotEmpty()) active.retainAll(groups.mapTo(hashSetOf()) { it.parentDocId })
+        // 临时文件和缺卷组不参与解压，但它们的变化也是同目录正在下载的证据。
+        if (last != null) for ((parent, parts) in scan.pendingParts) {
+            if (parts != pending[parent]) active.add(parent)
+        }
+        pending = scan.pendingParts
         for (group in groups) {
             val key = group.parts.first().id
-            val previous = last[key]
-            if (previous != null && previous != group.fingerprint) {
-                changed.add(group.fingerprint)
+            val previous = last?.get(key)
+            if (last != null && previous != group.fingerprint) {
+                if (previous != null) changed.add(group.fingerprint)
                 active.add(group.parentDocId)
             }
             current[key] = group.fingerprint
@@ -74,7 +84,7 @@ internal class WatchRound {
     ): List<WatchGroup> {
         if (pending == null) pending = scan.waiting
         val marks = ledger.observe(scan.groups, now, scope)
-        val changed = catchUp?.observe(scan.groups).orEmpty()
+        val changed = catchUp?.observe(scan).orEmpty()
         val candidates = mutableListOf<WatchGroup>()
         for (group in scan.groups) {
             val mark = marks.getValue(group.fingerprint)
@@ -94,8 +104,8 @@ internal class WatchRound {
             if (early || WatchPlanner.ready(mark, now)) {
                 ready++
                 note(group, if (busy) "已稳定，等待当前任务" else if (mark.handled) "补查完成，保留原件" else "可解压")
-                if (!busy) candidates += if (mark.handled || mark.firstSeen <= cleanupSince && cleanupSince > 0)
-                    group.copy(keepFiles = true) else group
+                val existing = mark.handled || mark.keepFiles || cleanupSince > 0 && mark.firstSeen <= cleanupSince
+                if (!busy) candidates += if (existing) group.copy(keepFiles = true) else group
             } else if (!mark.handled || age < 5_000L) {
                 checking++
                 val delay = if (supported && age < 5_000L) 5_000L else WatchPlanner.STABLE_MS
@@ -120,7 +130,7 @@ internal class WatchRound {
     }
 
     fun pollInterval(busy: Boolean): Long =
-        if (recheckSoon) 5_000L else if (busy || pending != null || checking > 0 || ready > 0) 10_000L else 30_000L
+        if (recheckSoon) 5_000L else if (busy || pending != null || checking > 0 || ready > 0) 8_000L else 15_000L
 
     fun status(busy: Boolean, folders: Int): String = when {
         ready > 0 && busy -> "$ready 组已稳定，当前操作结束后处理"
@@ -165,12 +175,15 @@ internal object WatchPlanner {
 
     fun groupKey(name: String): String = VolumeResolver.groupKey(originalName(name, temporary.find(name)))
 
+    fun matchesKey(name: String, key: String): Boolean = if (key.startsWith("seven:"))
+        VolumeResolver.sevenFamily(originalName(name, temporary.find(name))) == key else groupKey(name) == key
+
     /** 单包可以用入队名。数字切片和 partNN.rar 的显示名没有卷号，需要用仍可核对的原卷名。 */
     private fun queuedKey(name: String, sources: List<WatchFile>, volumeCount: Int): String? {
         if (volumeCount == 1) return groupKey(name)
         val group = VolumeResolver.groupNames(sources.map { it.name }).singleOrNull() ?: return null
         if (!group.displayName.equals(name, true)) return null
-        return VolumeResolver.retryVolumeKey(group.names.first())
+        return VolumeResolver.mixedSevenKey(group.names) ?: VolumeResolver.retryVolumeKey(group.names.first())
     }
 
     /** 下载途中来源快照可能为空或过时。只在首次写入前，优先看原目录中同组的下载标记。 */
@@ -181,7 +194,7 @@ internal object WatchPlanner {
         val matches = sources.isNotEmpty() && sources.size == volumeCount && fingerprint(sources) == expected
         val key = when {
             !checkGroup -> null
-            matches -> groupKey(sources.first().name)
+            matches -> VolumeResolver.mixedSevenKey(sources.map { it.name }) ?: groupKey(sources.first().name)
             allowWaiting -> queuedKey(name, sources, volumeCount)
             else -> null
         }
@@ -220,6 +233,7 @@ internal object WatchPlanner {
         val pending = ArrayDeque<Pair<String, Int>>()
         val visited = hashSetOf(root)
         val result = mutableListOf<WatchGroup>()
+        val pendingParts = mutableMapOf<String, List<WatchFile>>()
         var remaining = WatchLedger.MAX_FILES
         var waiting: String? = null
         pending.addLast(root to 0)
@@ -236,9 +250,20 @@ internal object WatchPlanner {
             }
             remaining -= files.size
             if (remaining < 0) throw WatchLimitExceeded("文件太多")
-            result += groups(files, parent) { if (waiting == null) waiting = it }
+            var incomplete = false
+            val groups = groups(files, parent) {
+                incomplete = true
+                if (waiting == null) waiting = it
+            }
+            if (incomplete) {
+                val grouped = groups.flatMapTo(hashSetOf()) { group -> group.parts.map { it.id } }
+                pendingParts[parent] = files.filter { it.id !in grouped &&
+                    (temporary.containsMatchIn(it.name) || VolumeResolver.isArchiveName(it.name) ||
+                        VolumeResolver.isProbeCandidate(it.name)) }.sortedBy { it.id }
+            }
+            result += groups
         }
-        return WatchScan(result, waiting)
+        return WatchScan(result, waiting, pendingParts)
     }
 
     fun groups(
@@ -324,12 +349,16 @@ internal object WatchPlanner {
         previous: Map<String, WatchMark>?,
         groups: List<WatchGroup>,
         now: Long,
-        scopeChanged: Boolean = false
+        scopeChanged: Boolean = false,
+        upgrade: Boolean = false
     ): Map<String, WatchMark> = groups.associate { group ->
         val old = previous?.get(group.fingerprint)
         val mark = when {
-            old == null -> WatchMark(now, handled = previous == null || scopeChanged)
-            !old.handled && now < old.firstSeen -> WatchMark(now, handled = false)
+            // 旧版无法识别错号分卷，首次升级扫描中已有的这类包照常解压，保留原件。
+            // 后续下载可能沿用远端的修改时间，不能据此判定为旧包。
+            old == null -> WatchMark(now, handled = previous == null || scopeChanged,
+                keepFiles = upgrade && VolumeResolver.mixedSevenKey(group.parts.map { it.name }) != null)
+            !old.handled && now < old.firstSeen -> old.copy(firstSeen = now)
             else -> old
         }
         group.fingerprint to mark

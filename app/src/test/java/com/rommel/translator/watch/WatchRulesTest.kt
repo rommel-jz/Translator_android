@@ -9,7 +9,7 @@ class WatchRulesTest {
     private val config = WatchConfig(true, listOf(folder, other), useDefault = true, includeSubfolders = true)
 
     @Test fun `旧配置无覆盖项 保存后显式关闭仍有效 以字符串伪装的清理许可无效`() {
-        assertEquals(WatchRules(), WatchRules.read { null })
+        assertEquals(WatchRules(allowCleanup = false), WatchRules.read { null })
         val stored = mapOf("useDefault" to false, "recursive" to true, "install" to false,
             "notifyOnly" to false, "allowCleanup" to true)
         assertEquals(WatchRules(false, true, install = false, allowCleanup = true), WatchRules.read(stored::get))
@@ -17,12 +17,24 @@ class WatchRulesTest {
         assertFalse(WatchRules.read { true }.allowCleanup)
     }
 
-    @Test fun `未设置规则的旧目录继承扫描和安装设置 但不会自动删除`() {
+    @Test fun `升级时只有旧版未设置的默认值转为跟随 清理例外和仅提醒不变`() {
+        val legacy = mapOf("allowCleanup" to false, "cleanupSince" to 0, "notifyOnly" to false)
+        fun rules(vararg overrides: Pair<String, Any>) = WatchRules.read((legacy + overrides)::get)
+        assertTrue(rules().allowCleanup)
+        assertTrue(WatchRules.read((legacy - "cleanupSince")::get).allowCleanup)
+        assertTrue(rules("cleanupSince" to 0L).allowCleanup)
+        assertFalse(rules("cleanupSince" to 100L).allowCleanup)
+        assertFalse(rules("keepDownloads" to true).allowCleanup)
+        assertFalse(rules("notifyOnly" to true).allowCleanup)
+        assertFalse(rules("cleanupSince" to "0").allowCleanup)
+    }
+
+    @Test fun `新目录继承全局清理 不再要求第二次开启`() {
         assertTrue(config.recursive(folder))
         assertTrue(config.defaultOutput(folder))
         assertTrue(config.allowInstall(folder.token, true))
         assertFalse(config.allowInstall(folder.token, false))
-        assertFalse(config.allowCleanup(folder.token))
+        assertTrue(config.allowCleanup(folder.token))
         assertTrue(config.allowCleanup(null))
         assertFalse(config.allowInstall(null, false))
     }
@@ -57,8 +69,10 @@ class WatchRulesTest {
     }
 
     @Test fun `显式启用清理只影响新文件 关闭后旧安装回执也不能继续清理`() {
+        val protectedBefore = folder.copy(rules = WatchRules(allowCleanup = false))
+        val before = config.copy(folders = listOf(protectedBefore, other))
         val optedIn = folder.copy(rules = WatchRules(install = true, allowCleanup = true))
-        val active = config.copy(folders = listOf(optedIn, other)).prepared(config)
+        val active = before.copy(folders = listOf(optedIn, other)).prepared(before)
         val first = active.folders.first()
         assertEquals(folder.ledgerId, first.ledgerId)
         assertEquals(folder.epoch, first.epoch)
@@ -66,7 +80,7 @@ class WatchRulesTest {
         assertTrue(active.allowInstall(first.token, false))
         assertTrue(active.allowCleanup(first.token))
         assertFalse(active.allowCleanup(folder.token))
-        assertFalse(active.allowCleanup(other.token))
+        assertTrue(active.allowCleanup(other.token))
         assertFalse(active.copy(enabled = false).allowCleanup(first.token))
         val protected = first.copy(rules = first.rules.copy(allowCleanup = false))
         val changed = active.copy(folders = listOf(protected, other)).prepared(active)
@@ -90,7 +104,8 @@ class WatchRulesTest {
         assertTrue(config.allowRegisteredCleanup(null, manualRetry = true))
         assertTrue(config.allowRegisteredCleanup("", manualRetry = false))
         assertFalse(config.allowRegisteredCleanup("revoked", manualRetry = true))
-        assertFalse(config.allowRegisteredCleanup(folder.token, manualRetry = false))
+        assertTrue(config.allowRegisteredCleanup(folder.token, manualRetry = false))
+        assertFalse(config.copy(enabled = false).allowRegisteredCleanup(folder.token, manualRetry = false))
     }
 
     @Test fun `撤销子目录的单独保护前提示父目录自动清理可能生效`() {

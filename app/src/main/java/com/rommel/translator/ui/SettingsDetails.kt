@@ -3,6 +3,7 @@ package com.rommel.translator.ui
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.layout.*
@@ -24,7 +25,6 @@ import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.SavedPassword
 import com.rommel.translator.service.ExtractService
 import com.rommel.translator.watch.WatchControl
-import com.rommel.translator.watch.WatchFolder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
@@ -40,7 +40,6 @@ internal fun CleanupSettings(onOpenOutput: (Uri, String, String) -> Unit) {
     var deleteSources by remember { mutableStateOf(SourceCleanup.enabled(context)) }
     var confirmDeleteSources by rememberSaveable { mutableStateOf(false) }
     val watch by WatchControl.config(context).collectAsState()
-    var allowFolder by remember(watch) { mutableStateOf<WatchFolder?>(null) }
 
     Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -74,59 +73,22 @@ internal fun CleanupSettings(onOpenOutput: (Uri, String, String) -> Unit) {
                 }
             }
             if (cleanupEnabled) RetryInstallCleanupButton()
-            val folders = watch.folders.filterNot { it.rules.notifyOnly }
-            if (watch.enabled && folders.isNotEmpty()) {
-                val allowed = folders.count { watch.allowCleanup(it.token) }
-                val hint = when {
-                    allowed == 0 -> "监听目录尚未允许清理，安装成功也会保留原包和解出的文件。"
-                    allowed == folders.size -> "自动解压的目录均已允许按全局设置清理。"
-                    else -> "$allowed 个监听目录已允许清理，其余 ${folders.size - allowed} 个保留原件。"
-                }
+            if (watch.enabled && (cleanupEnabled || deleteSources)) {
+                val kept = watch.folders.filter { !it.rules.notifyOnly && !it.rules.allowCleanup }
                 HorizontalDivider()
-                Text(hint,
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 10.dp))
-                if (cleanupEnabled || deleteSources) {
-                    folders.filterNot { it.rules.allowCleanup }.forEach { folder ->
-                        TextButton(onClick = { allowFolder = folder }) {
-                            Text("允许清理「${folder.name}」的新下载")
-                        }
-                    }
-                }
+                val hint = if (kept.isEmpty()) "监听目录的新下载也按以上设置自动清理，无需单独开启。"
+                    else "以下目录单独设为保留文件，可在「下载后自动解压」的目录规则中修改。\n" +
+                        kept.joinToString("、") { it.name }
+                Text(hint, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 10.dp))
             }
         }
-    }
-    allowFolder?.let { folder ->
-        val scopeName = folder.name + if (watch.recursive(folder)) "（含子目录）" else ""
-        val action = when {
-            deleteSources && cleanupEnabled -> "完整解压后立即删除原包和分卷，安装成功后再删除解出的文件"
-            deleteSources -> "完整解压后立即删除原包和分卷"
-            else -> "安装成功后删除原包、分卷和解出的文件"
-        }
-        AlertDialog(
-            onDismissRequest = { allowFolder = null },
-            title = { Text("允许此目录自动清理？") },
-            text = {
-                Text("「$scopeName」将跟随当前和以后的全局设置。按当前设置，$action。原包包括用作压缩包的图片、视频和文档。删除无法撤销。\n\n仅对新下载生效，目录中已有的文件不会补删。")
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    allowFolder = null
-                    if (WatchControl.config(context).value == watch) {
-                        WatchControl.save(context, watch.copy(folders = watch.folders.map {
-                            if (it == folder) it.copy(rules = it.rules.copy(allowCleanup = true)) else it
-                        }))
-                    }
-                }) { Text("允许清理") }
-            },
-            dismissButton = { TextButton(onClick = { allowFolder = null }) { Text("取消") } }
-        )
     }
     if (confirmDeleteSources) {
         AlertDialog(
             onDismissRequest = { confirmDeleteSources = false },
             title = { Text("解压后立即删除原包？") },
-            text = { Text("完整解压成功后立即删除原包和分卷，包括作为压缩包使用的图片、视频或文档。外部分享和允许清理的监听目录也适用。勾选提取会保留原包。删除无法撤销。") },
+            text = { Text("完整解压成功后立即删除原包和分卷，包括作为压缩包使用的图片、视频或文档。外部分享和监听目录的新下载也适用，单独设为保留的目录除外。勾选提取会保留原包。删除无法撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     SourceCleanup.setEnabled(context, true)
@@ -141,8 +103,8 @@ internal fun CleanupSettings(onOpenOutput: (Uri, String, String) -> Unit) {
         AlertDialog(
             onDismissRequest = { confirmCleanup = false },
             title = { Text("开启安装后自动清理？") },
-            text = { Text(if (deleteSources) "安装成功后还会删除本次解出的 APK、说明等文件。只对完整解压和允许清理的监听目录生效。删除无法撤销。"
-                else "安装成功后删除本次完整解出的文件、原包和全部分卷，包括用作压缩包的图片、视频或文档。勾选提取不自动清理。监听目录需单独允许清理。删除无法撤销。") },
+            text = { Text(if (deleteSources) "安装成功后还会删除本次解出的 APK、说明等文件。只对完整解压生效，含监听目录的新下载，单独设为保留的目录除外。删除无法撤销。"
+                else "安装成功后删除本次完整解出的文件、原包和全部分卷，包括用作压缩包的图片、视频或文档。勾选提取不自动清理。含监听目录的新下载，单独设为保留的目录除外。删除无法撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     InstallCleanup.setEnabled(context, true)
@@ -290,7 +252,8 @@ internal fun BackgroundSettings(overlayEnabled: Boolean, onChange: (Boolean) -> 
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                "切到后台或锁屏会继续解压；小米/澎湃建议把省电策略设为「无限制」并允许自启动。",
+                if (vivoPowerSettings) vivoPowerHint
+                else "如果常驻通知的检查时间长时间不更新，请在系统电池设置中允许译盒在后台运行。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -299,7 +262,7 @@ internal fun BackgroundSettings(overlayEnabled: Boolean, onChange: (Boolean) -> 
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth().height(44.dp)
             ) {
-                Text("关闭电池优化")
+                Text(if (vivoPowerSettings) "打开后台耗电管理" else "关闭电池优化")
             }
             OutlinedButton(
                 onClick = {
@@ -334,7 +297,19 @@ internal fun BackgroundSettings(overlayEnabled: Boolean, onChange: (Boolean) -> 
     }
 }
 
-private fun openBatterySettings(context: Context) {
+internal val vivoPowerSettings: Boolean
+    get() = listOf(Build.BRAND, Build.MANUFACTURER).any {
+        it.equals("vivo", true) || it.equals("iQOO", true)
+    }
+internal const val vivoPowerHint = "如果切到网盘后通知里的检查时间停止更新，请在「后台耗电管理」中找到译盒，选择「允许后台高耗电」。这可能增加耗电。"
+
+internal fun openBatterySettings(context: Context) {
+    if (vivoPowerSettings) {
+        val intent = Intent("com.vivo.abe.highpower.search.powermanageractivity")
+            .setPackage("com.iqoo.powersaving")
+        if (runCatching { context.startActivity(intent) }.isSuccess) return
+        Toast.makeText(context, "请在系统设置的「电池 → 后台耗电管理」中找到译盒", Toast.LENGTH_LONG).show()
+    }
     val pkgUri = Uri.parse("package:${context.packageName}")
     val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
