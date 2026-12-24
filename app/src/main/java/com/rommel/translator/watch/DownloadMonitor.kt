@@ -66,6 +66,9 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
             while (true) {
                 currentCoroutineContext().ensureActive()
                 if (WatchControl.config(context).value != config) return
+                if (!ExtractStatus.state.value.running && ApkSession.hasReceipts(context)) {
+                    ApkSession.processConfirmed(context)
+                }
                 val round = WatchRound()
                 var issue: String? = null
                 val requests = mutableListOf<ExtractRequest>()
@@ -102,7 +105,7 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
     }
 
     private fun busy() = ExtractStatus.state.value.running || ManualCleanup.active.value ||
-        ApkSession.busy.value || PendingExtractStore.currentId(context) != null
+        ApkSession.hasReceipts(context) || PendingExtractStore.currentId(context) != null
 
     /** 另行授权的子树单独维护基线，不能再由父目录提交。SAF 文档 ID 只在本提供方内有效。 */
     private fun exclusions(): Map<String?, Set<String>> {

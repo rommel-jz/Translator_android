@@ -70,7 +70,10 @@ import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.PendingExtractStore
 import com.rommel.translator.prefs.RecentExtract
 import com.rommel.translator.prefs.RecentExtractStore
+import com.rommel.translator.ui.ApkSession
 import com.rommel.translator.watch.DownloadMonitor
+import com.rommel.translator.watch.PendingWatchInstall
+import com.rommel.translator.watch.installKeepReason
 import com.rommel.translator.watch.WatchControl
 import com.rommel.translator.watch.WatchDownloadPending
 import com.rommel.translator.watch.WatchInstallOffer
@@ -315,7 +318,6 @@ class ExtractService : Service() {
         mainHandler.removeCallbacks(overlaySyncRunnable)
         mainHandler.post(overlaySyncRunnable)
         cancelled = false
-        WatchInstallOffer.clear(this)
         watchBatch = PendingExtractStore.isWatched(this)
         // 先进入 runQueue 的 try/finally，再调度到 IO，立即取消也能清理状态并回到监听。
         job = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { runQueue(id, freshWatch) }
@@ -342,6 +344,7 @@ class ExtractService : Service() {
         }.orEmpty()
         val apps = mutableListOf<ExtractedApk>()
         var appCount = 0
+        var offered = 0
         try {
             kotlinx.coroutines.yield()
             var batch = PendingExtractStore.load(this, id) ?: error("未找到解压队列")
@@ -355,11 +358,13 @@ class ExtractService : Service() {
             fun canInstall() = batch.requests.all {
                 it.allowAutoInstall && WatchControl.allowInstall(this, it.watchToken)
             }
-            val autoInstall = stats.completed == 0 && canInstall()
+            // 手动批次沿用整批唯一 APK 的约定。监听任务以每个完整压缩包为单位。
+            val autoInstall = !watchBatch && stats.completed == 0 && canInstall()
             while (stats.completed < total) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val index = stats.completed
                 val req = batch.requests[index]
+                var offer: PendingWatchInstall? = null
                 unfinishedFolder = null
                 val outcome = try {
                     TaskQueue.checkCancellation()
@@ -371,6 +376,9 @@ class ExtractService : Service() {
                     end = item.state
                     appCount += item.appCount
                     apps.addAll(item.apps.take(MAX_APKS - apps.size))
+                    if (watchBatch) offer = PendingWatchInstall.from(
+                        req.archiveName, req.watchToken, req.allowAutoInstall, item.complete, item.appCount, item.apps
+                    )
                     stats = stats.advance(req.archiveName, null, !item.complete)
                     end.stage
                 } catch (e: Exception) {
@@ -394,11 +402,20 @@ class ExtractService : Service() {
                     }
                 }
                 PendingExtractStore.checkpoint(this, id, stats)
+                if (offer != null && WatchInstallOffer.add(this, offer)) offered++
                 // 先保存游标。若此处进程中断，恢复队列时也会解除相同指纹的处理标记。
                 if (stats.waitingAt(index)) WatchControl.noteQueued(this, batch.requests, stats)
                 val updated = TaskQueue.advance(id, outcome)
                 batch = batch.copy(requests = updated)
                 total = updated.size
+                if (watchBatch && stats.completed < total) {
+                    // 当前包的所有流已关闭，下一包尚未打开。先兑现已成功安装的回执。
+                    ApkSession.processConfirmed(this) { root ->
+                        val before = apps.size
+                        apps.removeAll { it.rootUri == root }
+                        appCount -= before - apps.size
+                    }
+                }
             }
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val summary = if (total > 1) stats.summary(total) else end.batchSummary
@@ -432,9 +449,9 @@ class ExtractService : Service() {
                     withContext(Dispatchers.IO) { PendingExtractStore.clear(this@ExtractService, id) }
                     val result = end
                     val target = result.outputUri?.takeIf { total == 1 }
-                    val installOffer = id.takeIf { watchBatch && result.autoInstallPending && target != null }
-                    if (installOffer != null) WatchInstallOffer.save(this@ExtractService, installOffer, result)
-                    runCatching {
+                    // 单独的安装通知已经覆盖整批时，避免重复发完成通知。其他结果仍保留查看入口。
+                    val allOffered = offered > 0 && offered == total && result.error == null && !cancelled
+                    if (!allOffered) runCatching {
                         postFinalNotification(
                             if (result.autoInstallPending) "解压完成 · 点此确认安装" else result.stage,
                             if (result.autoInstallPending) result.apks.single().name
@@ -443,13 +460,16 @@ class ExtractService : Service() {
                                 result.error ?: if (target == null) result.archiveName else "已解压到：${result.outputFolderName}（点击查看）"
                             },
                             result.outputTreeUri?.toString(), target?.let(DocumentsContract::getDocumentId),
-                            result.outputFolderName, installOffer
+                            result.outputFolderName
                         )
                     }
                 }
                 job = null
                 watchBatch = false
                 ExtractStatus.update { end }
+                if (ApkSession.hasReceipts(this@ExtractService)) {
+                    withContext(Dispatchers.IO) { ApkSession.processConfirmed(this@ExtractService) }
+                }
                 if (scope.isActive) idleOrStop()
             }
         }
@@ -656,6 +676,7 @@ class ExtractService : Service() {
             val deleteAfterExtract: Boolean
             var stage: String
             var outputVerified = true
+            var keepReason = ""
             val outputParent = req.outputParentDocId?.takeIf { it.isNotBlank() }
                 ?: DocumentsContract.getTreeDocumentId(req.outputTreeUri)
             val recorder = InstallCleanup.Recorder(this@ExtractService, workDir, outputParent, access.generation) {
@@ -744,10 +765,17 @@ class ExtractService : Service() {
                 }
                 val trackForInstall = complete && cleanupEnabled && InstallCleanup.enabled(this@ExtractService) && appCount > 0
                 val deferred = SourceCleanup.sourcesForInstall(sources, deleteAfterExtract || !whole)
-                if (complete && outputVerified && !log.register(output, deferred, if (deleteAfterExtract || !whole) 0 else req.volumeUris.size,
-                        trackForInstall, watchToken = req.watchToken)) {
+                val registered = complete && outputVerified && log.register(
+                    output, deferred, if (deleteAfterExtract || !whole) 0 else req.volumeUris.size,
+                    trackForInstall, watchToken = req.watchToken
+                )
+                if (complete && outputVerified && !registered) {
                     stage += if (trackForInstall) "，无法登记安装后清理" else "，未登记清理清单"
                 }
+                if (appCount > 0) keepReason = installKeepReason(
+                    whole && complete, WatchControl.allowCleanup(this@ExtractService, req.watchToken),
+                    req.manualFingerprint != "", trackForInstall, registered
+                )
                 output
             }
             // 到这里所有目标流都已关闭。清理失败单独报告，不重跑已经成功的解压任务。
@@ -789,7 +817,7 @@ class ExtractService : Service() {
                 )
             }
             val shortcuts = apps.map {
-                ExtractedApk(it.uri, it.name, it.size, it.modified, published.title, outUri.toString())
+                ExtractedApk(it.uri, it.name, it.size, it.modified, published.title, outUri.toString(), keepReason)
             }
             PublishedItem(result, complete && outputVerified, shortcuts, appCount)
         } finally {
@@ -1119,8 +1147,7 @@ class ExtractService : Service() {
         text: String,
         openResultTree: String? = null,
         openResultDoc: String? = null,
-        openResultTitle: String? = null,
-        installOffer: String? = null
+        openResultTitle: String? = null
     ) {
         ensureChannel()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -1131,7 +1158,6 @@ class ExtractService : Service() {
                 putExtra(IntentExtras.EXTRA_RESULT_TREE, openResultTree)
                 putExtra(IntentExtras.EXTRA_RESULT_DOC, openResultDoc)
                 putExtra(IntentExtras.EXTRA_RESULT_TITLE, openResultTitle ?: "解压结果")
-                if (installOffer != null) putExtra(WatchInstallOffer.EXTRA, installOffer)
             }
             PendingIntent.getActivity(
                 this, 2, resultIntent,

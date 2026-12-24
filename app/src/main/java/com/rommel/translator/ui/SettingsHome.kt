@@ -46,7 +46,7 @@ internal fun SettingsHome(
                 var enabled by remember(key) { mutableStateOf(ExtractionOptions.enabled(context, key)) }
                 OptionSwitch(
                     if (install) "解压后打开安装确认" else "继续解压内层压缩包",
-                    if (install) "只有一个 APK 时打开，仍需你确认" else "最多再解两层，保留内层原包",
+                    if (install) "监听时每包只有一个 APK 就排队，逐个确认安装" else "最多再解两层，保留内层原包",
                     enabled
                 ) {
                     ExtractionOptions.set(context, key, it)

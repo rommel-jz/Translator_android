@@ -62,7 +62,7 @@ internal object WatchControl {
             .putBoolean("useDefault", config.useDefault)
             .putBoolean("includeSubfolders", config.includeSubfolders).apply()
         current!!.value = next
-        if (!enabled) WatchInstallOffer.clear(context)
+        if (next != before) WatchInstallOffer.refresh(context)
         if (next != before) WatchReminder.clearChanged(context, before, next)
         if (enabled || before.enabled) {
             status.value = if (enabled) "正在检查下载目录…" else ""

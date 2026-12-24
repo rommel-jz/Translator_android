@@ -26,24 +26,31 @@ private suspend fun ExtractedApk.matches(context: Context) = withContext(Dispatc
     CleanupDocuments.snapshot(context, Uri.parse(uri)) == TrackedFile(uri, name, size, modified)
 }
 
-/** 只在前台消费一次，同一个结果从授权页或安装器返回时不会重复弹窗。 */
+/** 监听队首不依赖解压进度。后续包的每次进度刷新都不应打断文件核对。 */
 @Composable
-internal fun OfferInstallation(status: ExtractState, resumeTick: Int, onInstall: (Uri) -> Unit) {
-    if (!status.autoInstallPending) return
+internal fun OfferInstallation(status: ExtractState, resumeTick: Int, blocked: Boolean, onInstall: (ExtractedApk) -> Unit) {
     val context = LocalContext.current
+    val queue by remember(context) { WatchInstallOffer.pending(context) }.collectAsState()
+    val offer = queue.head
+    val manual = status.takeIf { it.autoInstallPending }
+    if (offer == null && manual == null) return
     val busy by ApkSession.busy.collectAsState()
     val cleaning by ManualCleanup.active.collectAsState()
-    LaunchedEffect(status, resumeTick, busy, cleaning) {
-        if (!AppForegroundState.isForeground || busy || cleaning) return@LaunchedEffect
-        val apk = status.apks.singleOrNull()
+    LaunchedEffect(offer, manual, resumeTick, blocked, busy, cleaning) {
+        if (!AppForegroundState.isForeground || blocked || busy || cleaning) return@LaunchedEffect
+        val apk = offer?.apk ?: manual?.apks?.singleOrNull()
         val ready = apk != null && apk.modified > 0 && apk.matches(context)
-        if (ExtractStatus.state.value !== status || !AppForegroundState.isForeground ||
+        if (!AppForegroundState.isForeground ||
             ApkSession.busy.value || ManualCleanup.active.value) return@LaunchedEffect
-        WatchInstallOffer.clear(context)
-        ExtractStatus.update { it.copy(autoInstallPending = false) }
-        if (ready && WatchControl.allowInstall(context, status.watchToken)) {
-            onInstall(Uri.parse(apk.uri))
+        if (offer != null) {
+            if (!WatchInstallOffer.consume(context, offer)) return@LaunchedEffect
+        } else {
+            if (ExtractStatus.state.value !== manual) return@LaunchedEffect
+            ExtractStatus.update { it.copy(autoInstallPending = false) }
+            if (!WatchControl.allowInstall(context, manual?.watchToken)) return@LaunchedEffect
         }
+        if (ready) onInstall(apk)
+        else Toast.makeText(context, "安装包已变化或无法读取，已跳过", Toast.LENGTH_LONG).show()
     }
 }
 

@@ -178,7 +178,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
                         if (folder.rules.notifyOnly) add("仅提醒") else {
                             add(if (config.defaultOutput(folder)) "解压到默认目录" else "原地解压")
                             if (folder.rules.install ?: install) add("安装确认")
-                            add(if (folder.rules.allowCleanup) "跟随全局清理" else "保留原包")
+                            add(if (folder.rules.allowCleanup) "跟随全局清理" else "安装后也保留文件")
                         }
                     }
                     Text(summary.joinToString(" · "), style = MaterialTheme.typography.bodySmall,
@@ -223,7 +223,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
             } else save(config.copy(useDefault = enabled))
         }
         HorizontalDivider()
-        OptionSwitch("解压后打开安装确认", "与设置首页共用。只解出一个 APK 时生效，后台完成后点通知继续。", install) {
+        OptionSwitch("解压后打开安装确认", "每个压缩包单独判断。只解出一个 APK 就排队，其他包继续解压。后台点通知依次确认。", install) {
             ExtractionOptions.set(context, ExtractionOptions.INSTALL, it)
             install = it
         }

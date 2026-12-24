@@ -96,6 +96,7 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
     val pm = context.packageManager
     val scope = rememberCoroutineScope()
     var pending by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var pendingReason by rememberSaveable { mutableStateOf("") }
     var preparing by remember { mutableStateOf<Job?>(null) }
     var progress by remember { mutableStateOf(0) }
     var fallback by rememberSaveable { mutableStateOf<Uri?>(null) }
@@ -138,7 +139,10 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
         ApkSession.busy.value = false
     }
 
-    fun install(uri: Uri, fromSettings: Boolean = false, direct: Boolean = false) {
+    fun install(
+        uri: Uri, fromSettings: Boolean = false, direct: Boolean = false,
+        keepReason: String = extraction.apks.firstOrNull { it.uri == uri.toString() }?.keepReason.orEmpty()
+    ) {
         // 从授权页恢复时进程可能已重建，需恢复此前的占用标记。
         if (fromSettings) ApkSession.busy.value = true
         else if (!ApkSession.busy.compareAndSet(false, true)) return
@@ -153,15 +157,19 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
                     ApkSession.busy.value = false
                     error = "未允许译盒安装未知应用，已取消本次安装。"
                 }
-                else pending = uri
+                else {
+                    pendingReason = keepReason
+                    pending = uri
+                }
                 return
             }
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
                 clipData = ClipData.newRawUri("APK", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                putExtra(Intent.EXTRA_RETURN_RESULT, true)
             }
-            val registered = if (direct) null else InstallCleanup.registeredApk(context, uri)
+            val registered = if (direct || keepReason.isNotBlank()) null else InstallCleanup.registeredApk(context, uri)
             val id = registered?.let { InstallCleanup.batchId(context, it) }
             if (registered != null && id != null) {
                 progress = 0
@@ -184,7 +192,11 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
                 return
             }
             if (!direct && InstallCleanup.enabled(context) && uri.authority != context.packageName + ".fileprovider") {
-                Toast.makeText(context, "没有找到这个 APK 的解压记录，本次安装后不会自动清理", Toast.LENGTH_LONG).show()
+                val message = keepReason.ifBlank {
+                    if (InstallCleanup.batchId(context, uri) != null) "此清单已失效或待重试，本次安装将保留文件"
+                    else "此 APK 没有可用的自动清理清单，安装后保留文件"
+                }
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
             }
             val installer = systemInstaller(intent)
             if (installer == null) {
@@ -205,7 +217,7 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
         pending = null
         waitingForSettings = false
         // 设置页没有统一的 resultCode，返回后以实际授权状态为准。
-        if (uri != null) install(uri, fromSettings = true) else ApkSession.busy.value = false
+        if (uri != null) install(uri, fromSettings = true, keepReason = pendingReason) else ApkSession.busy.value = false
     }
     if (pending != null && !waitingForSettings) {
         AlertDialog(
@@ -258,5 +270,7 @@ internal fun rememberApkInstaller(onCleaned: () -> Unit): (Uri) -> Unit {
             }
         )
     }
-    return { uri -> if (pending == null && preparing == null) install(uri) }
+    val blocked = pending != null || preparing != null || error != null
+    OfferInstallation(extraction, resumeTick, blocked) { install(Uri.parse(it.uri), keepReason = it.keepReason) }
+    return { uri -> if (!blocked) install(uri) }
 }

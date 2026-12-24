@@ -112,21 +112,25 @@ internal object ApkSession {
     private fun receipts(context: Context) =
         context.getSharedPreferences("confirmed_apk_installs", Context.MODE_PRIVATE)
 
+    fun hasReceipts(context: Context) = receipts(context).all.isNotEmpty()
+
     fun confirmed(context: Context, source: String, batch: String) {
         receipts(context).edit().putString(source, batch).apply()
-        CoroutineScope(Dispatchers.IO).launch { processConfirmed(context) }
     }
 
-    /** 成功回执先落盘，后台进程被回收或有解压任务时可在回到应用后继续。 */
+    /** 成功回执先落盘。只有解压服务在两次 runExtract 之间能同步移除已清理的结果。 */
     @Synchronized
-    fun processConfirmed(context: Context) {
+    fun processConfirmed(context: Context, betweenItems: ((String) -> Unit)? = null) {
+        fun writing() = betweenItems == null && ExtractStatus.state.value.running
         val store = receipts(context)
         for ((source, batch) in store.all) {
-            if (ExtractStatus.state.value.running) return
+            if (writing()) return
             val apk = Uri.parse(source)
             if (batch is String && InstallCleanup.batchId(context, apk) == batch) {
-                val outcome = runCatching { InstallCleanup.finish(context, apk, batch, confirmed = true) }.getOrNull()
-                if (outcome == CleanupResult.Keep && ExtractStatus.state.value.running) return
+                val outcome = runCatching {
+                    InstallCleanup.finish(context, apk, batch, confirmed = true, betweenItems = betweenItems)
+                }.getOrNull()
+                if (outcome == CleanupResult.Keep && writing()) return
                 notice.value = when (outcome) {
                     null -> Notice("自动清理中断，请检查剩余文件")
                     CleanupResult.Keep -> Notice("安装成功，但无法核对清单或文件已变化，已保留文件")
@@ -156,7 +160,6 @@ class InstallStatusReceiver : BroadcastReceiver() {
             intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1),
             intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         )
-        if (action == InstallAction.KEEP || action == InstallAction.CLEAN) ApkSession.endSession(id)
         when (action) {
             InstallAction.IGNORE -> return
             InstallAction.CONFIRM -> {
@@ -167,12 +170,25 @@ class InstallStatusReceiver : BroadcastReceiver() {
                     ApkSession.notice.value = ApkSession.Notice("系统未提供安装确认界面，文件已保留")
                 }
             }
-            InstallAction.KEEP -> ApkSession.notice.value = ApkSession.Notice("安装取消或失败，没有清理解压结果")
-            InstallAction.CLEAN -> ApkSession.confirmed(
-                context.applicationContext,
-                intent.getStringExtra(ApkSession.SOURCE) ?: return,
-                intent.getStringExtra(ApkSession.BATCH) ?: return
-            )
+            InstallAction.KEEP -> {
+                ApkSession.endSession(id)
+                ApkSession.notice.value = ApkSession.Notice("安装取消或失败，没有清理解压结果")
+            }
+            InstallAction.CLEAN -> {
+                val source = intent.getStringExtra(ApkSession.SOURCE) ?: return ApkSession.endSession(id)
+                val batch = intent.getStringExtra(ApkSession.BATCH) ?: return ApkSession.endSession(id)
+                val app = context.applicationContext
+                ApkSession.confirmed(app, source, batch)
+                val receipt = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        ApkSession.processConfirmed(app)
+                    } finally {
+                        ApkSession.endSession(id)
+                        receipt.finish()
+                    }
+                }
+            }
         }
     }
 }

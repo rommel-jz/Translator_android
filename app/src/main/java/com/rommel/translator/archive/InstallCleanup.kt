@@ -110,16 +110,21 @@ internal object InstallCleanup {
         records(context).listFiles()?.filter { it.isFile && it.name !in used }?.forEach { it.delete() }
     }
 
-    fun finish(context: Context, apk: Uri, id: String, confirmed: Boolean): CleanupResult {
+    fun finish(
+        context: Context, apk: Uri, id: String, confirmed: Boolean,
+        betweenItems: ((String) -> Unit)? = null
+    ): CleanupResult {
         if (!confirmed) return CleanupResult.Keep
-        return clean(context, id, apk)
+        return clean(context, id, apk, betweenItems)
     }
 
     /** 手动重试仅能使用上次已确认全部 APK 安装成功的回执。 */
     fun retry(context: Context, id: String): CleanupResult = clean(context, id, null)
 
     @Synchronized
-    private fun clean(context: Context, id: String, receipt: Uri?): CleanupResult {
+    private fun clean(
+        context: Context, id: String, receipt: Uri?, betweenItems: ((String) -> Unit)? = null
+    ): CleanupResult {
         val store = prefs(context)
         val key = "installed:$id"
         val retryKey = RETRY + id
@@ -127,7 +132,9 @@ internal object InstallCleanup {
         val retryState = store.getString(retryKey, null)
         val origin = store.getString(ORIGIN + id, null)
         fun allowed() = WatchControl.config(context).value.allowRegisteredCleanup(origin, receipt == null)
-        if (!enabled(context) || ExtractStatus.state.value.running) return CleanupResult.Keep
+        // 仅解压服务自身能在两项之间同步清理，回执线程和手动重试仍须等解压停写。
+        fun safe() = betweenItems != null || !ExtractStatus.state.value.running
+        if (!enabled(context) || !safe()) return CleanupResult.Keep
         // 系统重复回执不可重放失败任务，手动重试也不能启动未收到完整回执的任务。
         if ((receipt == null) != (retryState != null)) return CleanupResult.Keep
         val installed = store.getStringSet(key, emptySet()).orEmpty()
@@ -138,13 +145,15 @@ internal object InstallCleanup {
             file.inputStream().buffered().use { InstallCleanupPlan.readFrom(it, visit = visit) }
         val plan = runCatching { read() }.getOrNull() ?: return CleanupResult.Keep
         if (plan.directories.isEmpty() || plan.apks.any { store.getString(it.uri, null) != id }) return CleanupResult.Keep
-        fun active() = batchId(context, apk) == id && !ExtractStatus.state.value.running && allowed()
+        fun active() = batchId(context, apk) == id && safe() && allowed()
         // 上次在删除中途退出时，旧位图可能仍允许删除已经放回的同名文件。停用这批清单。
         val result = if (!allowed() || store.getBoolean(runningKey, false)) CleanupResult.Keep else plan.afterInstall(
             apk.toString(), enabled(context), true, installed,
             snapshot = { CleanupDocuments.snapshot(context, Uri.parse(it)) },
             forEachOutput = { visit -> read(visit) },
-            deleteFile = { active() && delete(context, Uri.parse(it)) },
+            deleteFile = { path ->
+                runCatching { active() && CleanupDocuments.delete(context, Uri.parse(path)) }.getOrDefault(false)
+            },
             deleteIfEmpty = { child ->
                 if (active()) deleteEmptyDirectory(context, Uri.parse(child), plan.directories.first()) { active() }
                 else null
@@ -177,15 +186,11 @@ internal object InstallCleanup {
         if (result is CleanupResult.Done) {
             val root = Uri.parse(plan.directories.first())
             if (result.rootRemoved) RecentExtractStore.removeOutput(context, root)
-            ExtractStatus.update { it.afterOutputCleanup(root.toString()) }
+            if (betweenItems != null) betweenItems(root.toString())
+            else ExtractStatus.update { it.afterOutputCleanup(root.toString()) }
         }
         return result
     }
-
-    private fun delete(context: Context, uri: Uri): Boolean = runCatching {
-        enabled(context) && !ExtractStatus.state.value.running &&
-            CleanupDocuments.delete(context, uri)
-    }.getOrDefault(false)
 
     /** 仅删除空目录。权限或存储服务临时异常时返回 null，保留手动重试机会。 */
     internal fun deleteEmptyDirectory(

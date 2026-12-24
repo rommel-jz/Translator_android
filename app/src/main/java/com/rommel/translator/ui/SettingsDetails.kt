@@ -24,6 +24,7 @@ import com.rommel.translator.prefs.PasswordVault
 import com.rommel.translator.prefs.SavedPassword
 import com.rommel.translator.service.ExtractService
 import com.rommel.translator.watch.WatchControl
+import com.rommel.translator.watch.WatchFolder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
@@ -39,6 +40,7 @@ internal fun CleanupSettings(onOpenOutput: (Uri, String, String) -> Unit) {
     var deleteSources by remember { mutableStateOf(SourceCleanup.enabled(context)) }
     var confirmDeleteSources by rememberSaveable { mutableStateOf(false) }
     val watch by WatchControl.config(context).collectAsState()
+    var allowFolder by remember(watch) { mutableStateOf<WatchFolder?>(null) }
 
     Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -76,16 +78,49 @@ internal fun CleanupSettings(onOpenOutput: (Uri, String, String) -> Unit) {
             if (watch.enabled && folders.isNotEmpty()) {
                 val allowed = folders.count { watch.allowCleanup(it.token) }
                 val hint = when {
-                    allowed == 0 -> "监听目录均保留原件。"
+                    allowed == 0 -> "监听目录尚未允许清理，安装成功也会保留原包和解出的文件。"
                     allowed == folders.size -> "自动解压的目录均已允许按全局设置清理。"
                     else -> "$allowed 个监听目录已允许清理，其余 ${folders.size - allowed} 个保留原件。"
                 }
                 HorizontalDivider()
-                Text(hint + if (allowed < folders.size) "如需自动清理，请在「下载后自动解压 → 规则」开启「按全局设置清理」。" else "",
+                Text(hint,
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 10.dp))
+                if (cleanupEnabled || deleteSources) {
+                    folders.filterNot { it.rules.allowCleanup }.forEach { folder ->
+                        TextButton(onClick = { allowFolder = folder }) {
+                            Text("允许清理「${folder.name}」的新下载")
+                        }
+                    }
+                }
             }
         }
+    }
+    allowFolder?.let { folder ->
+        val scopeName = folder.name + if (watch.recursive(folder)) "（含子目录）" else ""
+        val action = when {
+            deleteSources && cleanupEnabled -> "完整解压后立即删除原包和分卷，安装成功后再删除解出的文件"
+            deleteSources -> "完整解压后立即删除原包和分卷"
+            else -> "安装成功后删除原包、分卷和解出的文件"
+        }
+        AlertDialog(
+            onDismissRequest = { allowFolder = null },
+            title = { Text("允许此目录自动清理？") },
+            text = {
+                Text("「$scopeName」将跟随当前和以后的全局设置。按当前设置，$action。原包包括用作压缩包的图片、视频和文档。删除无法撤销。\n\n仅对新下载生效，目录中已有的文件不会补删。")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    allowFolder = null
+                    if (WatchControl.config(context).value == watch) {
+                        WatchControl.save(context, watch.copy(folders = watch.folders.map {
+                            if (it == folder) it.copy(rules = it.rules.copy(allowCleanup = true)) else it
+                        }))
+                    }
+                }) { Text("允许清理") }
+            },
+            dismissButton = { TextButton(onClick = { allowFolder = null }) { Text("取消") } }
+        )
     }
     if (confirmDeleteSources) {
         AlertDialog(

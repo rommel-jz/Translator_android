@@ -12,7 +12,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import com.rommel.translator.service.ExtractService
 import com.rommel.translator.watch.WatchControl
-import com.rommel.translator.watch.WatchInstallOffer
 import com.rommel.translator.ui.ExtractScreen
 import com.rommel.translator.ui.TranslatorTheme
 
@@ -115,7 +114,6 @@ class MainActivity : ComponentActivity() {
                 UiCommandBus.post(UiCommand(type))
             }
             IntentExtras.ACTION_OPEN_RESULT -> {
-                intent.getStringExtra(WatchInstallOffer.EXTRA)?.let { WatchInstallOffer.restore(this, it) }
                 val tree = intent.getStringExtra(IntentExtras.EXTRA_RESULT_TREE) ?: return
                 val doc = intent.getStringExtra(IntentExtras.EXTRA_RESULT_DOC) ?: return
                 UiCommandBus.post(

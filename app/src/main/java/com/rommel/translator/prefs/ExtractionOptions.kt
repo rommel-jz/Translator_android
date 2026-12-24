@@ -1,6 +1,7 @@
 package com.rommel.translator.prefs
 
 import android.content.Context
+import com.rommel.translator.watch.WatchInstallOffer
 
 /** 自动操作仅在用户主动开启后生效。 */
 internal object ExtractionOptions {
@@ -13,5 +14,6 @@ internal object ExtractionOptions {
 
     fun set(context: Context, key: String, value: Boolean) {
         context.getSharedPreferences("extract_prefs", Context.MODE_PRIVATE).edit().putBoolean(key, value).apply()
+        if (key == INSTALL) WatchInstallOffer.refresh(context)
     }
 }

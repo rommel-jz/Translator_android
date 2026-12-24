@@ -100,7 +100,7 @@ data class ExtractState(
 
 data class ExtractedApk(
     val uri: String, val name: String, val size: Long, val modified: Long,
-    val folder: String, val rootUri: String
+    val folder: String, val rootUri: String, val keepReason: String = ""
 )
 
 /** 进度已落盘、通知发出前进程退出。只还原状态，不能重放安装或清理。 */

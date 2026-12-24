@@ -178,8 +178,6 @@ fun ExtractScreen() {
         refreshKey++
     }
 
-    OfferInstallation(status, resumeTick, installApk)
-
     fun installUpdate(file: File) {
         try {
             installApk(FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file))

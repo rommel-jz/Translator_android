@@ -1,53 +1,105 @@
 package com.rommel.translator.watch
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
-import android.net.Uri
-import com.rommel.translator.ExtractStatus
-import com.rommel.translator.archive.ExtractState
+import android.content.Intent
+import androidx.core.app.NotificationCompat
+import com.rommel.translator.MainActivity
+import com.rommel.translator.R
 import com.rommel.translator.archive.ExtractedApk
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 
-/** 后台解压结束后进程可能被回收。通知只携带随机队列 ID，安装文档始终取自本应用的记录。 */
+/** 通知只负责打开应用。队列独立于解压进度，文件地址只能来自本应用发布并核对过的结果。 */
 internal object WatchInstallOffer {
-    const val EXTRA = "watch_offer"
+    private const val CHANNEL = "watch_install"
+    private const val ID = 1003
+    private val queue = MutableStateFlow(WatchInstallQueue())
+    private var loaded = false
     private fun store(context: Context) = context.getSharedPreferences("watch_offer", Context.MODE_PRIVATE)
 
-    fun save(context: Context, id: String, state: ExtractState) {
-        val token = state.watchToken ?: return
-        if (!WatchControl.allowInstall(context, token)) return
-        val apk = state.apks.single()
-        store(context).edit().clear()
-            .putString("id", id).putString("token", token).putString("uri", apk.uri).putString("name", apk.name)
-            .putLong("size", apk.size).putLong("modified", apk.modified)
-            .putString("root", apk.rootUri).putString("folder", apk.folder)
-            .putString("tree", state.outputTreeUri?.toString())
-            .putString("archive", state.archiveName).putString("stage", state.stage)
-            .apply()
+    private fun encode(item: PendingWatchInstall) = with(item.apk) {
+        JSONObject().put("token", item.token).put("archive", item.archive)
+            .put("uri", uri).put("name", name).put("size", size).put("modified", modified)
+            .put("folder", folder).put("root", rootUri).put("keepReason", keepReason)
     }
 
-    fun clear(context: Context) {
-        val prefs = store(context)
-        if (prefs.contains("id")) prefs.edit().clear().apply()
+    private fun decode(obj: JSONObject) = runCatching {
+        PendingWatchInstall(obj.getString("archive"), obj.getString("token"), ExtractedApk(
+            obj.getString("uri"), obj.getString("name"), obj.getLong("size"), obj.getLong("modified"),
+            obj.getString("folder"), obj.getString("root"), obj.optString("keepReason", "")
+        ))
+    }.getOrNull()
+
+    @Synchronized
+    fun pending(context: Context): StateFlow<WatchInstallQueue> {
+        if (!loaded) {
+            val prefs = store(context)
+            val saved = runCatching {
+                if (prefs.contains("id")) listOfNotNull(decode(JSONObject(prefs.all)))
+                else {
+                    val array = JSONArray(prefs.getString("queue", "[]"))
+                    (0 until array.length()).mapNotNull { array.optJSONObject(it)?.let(::decode) }
+                }
+            }.getOrDefault(emptyList())
+            loaded = true
+            if (saved.isNotEmpty() || prefs.contains("id")) {
+                publish(context, WatchInstallQueue(saved).allowed { WatchControl.allowInstall(context, it) })
+            }
+        }
+        return queue
     }
 
-    fun restore(context: Context, id: String) {
-        val prefs = store(context)
-        val token = prefs.getString("token", null) ?: return
-        if (prefs.getString("id", null) != id || !WatchControl.allowInstall(context, token)) return
-        val apk = ExtractedApk(
-            prefs.getString("uri", null) ?: return, prefs.getString("name", null) ?: return,
-            prefs.getLong("size", 0), prefs.getLong("modified", 0),
-            prefs.getString("folder", null) ?: return, prefs.getString("root", null) ?: return
-        )
-        val tree = prefs.getString("tree", null) ?: return
-        // 已有进程内任务时不覆盖。OfferInstallation 会在前台再核对 APK 元数据并消费一次。
-        ExtractStatus.update { current ->
-            if (current != ExtractState()) current else ExtractState(
-                done = true, percent = 100, stage = prefs.getString("stage", null) ?: "解压完成",
-                archiveName = prefs.getString("archive", null).orEmpty(),
-                outputUri = Uri.parse(apk.rootUri), outputTreeUri = Uri.parse(tree),
-                outputFolderName = apk.folder, apks = listOf(apk), apkCount = 1, autoInstallPending = true,
-                watchToken = token
-            )
+    @Synchronized
+    fun refresh(context: Context) {
+        val current = pending(context).value
+        val next = current.allowed { WatchControl.allowInstall(context, it) }
+        if (next != current) publish(context, next)
+    }
+
+    @Synchronized
+    fun add(context: Context, offer: PendingWatchInstall): Boolean {
+        if (!WatchControl.allowInstall(context, offer.token)) return false
+        val current = pending(context).value
+        val next = current.append(offer)
+        if (next != current) publish(context, next)
+        return true
+    }
+
+    /** 核对文件期间可能追加了新任务、撤销了规则或已在别处安装。只能消费原来的队首。 */
+    @Synchronized
+    fun consume(context: Context, expected: PendingWatchInstall): Boolean {
+        val current = pending(context).value
+        val next = current.consume(expected)
+        if (current === next) return false
+        publish(context, next)
+        return WatchControl.allowInstall(context, expected.token)
+    }
+
+    private fun publish(context: Context, next: WatchInstallQueue) {
+        val array = JSONArray()
+        next.items.forEach { array.put(encode(it)) }
+        store(context).edit().clear().putString("queue", array.toString()).apply()
+        queue.value = next
+        runCatching {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            val first = next.head ?: return manager.cancel(ID)
+            if (!manager.areNotificationsEnabled()) return
+            manager.createNotificationChannel(NotificationChannel(CHANNEL, "待安装应用", NotificationManager.IMPORTANCE_DEFAULT))
+            val open = PendingIntent.getActivity(context, ID,
+                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE)
+            val notice = NotificationCompat.Builder(context, CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat_extract)
+                .setContentTitle("${next.items.size} 个应用待安装 · 点此依次确认")
+                .setContentText("${first.archive} · ${first.apk.name}")
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setOnlyAlertOnce(true).setContentIntent(open).build()
+            manager.notify(ID, notice)
         }
     }
 }
