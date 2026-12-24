@@ -1,11 +1,11 @@
 {
-    "versionCode":  56,
-    "versionName":  "0.23.1",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.23.1/Translator_android-v0.23.1-debug.apk",
+    "versionCode":  57,
+    "versionName":  "0.23.2",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.23.2/Translator_android-v0.23.2-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.1/Translator_android-v0.23.1-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.1/Translator_android-v0.23.1-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.2/Translator_android-v0.23.2-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.2/Translator_android-v0.23.2-debug.apk"
                 ],
-    "notes":  "连续下载时，每个压缩包或分卷组独立计时，稳定 30 秒后依次解压。解压期间继续监听，改进 7z 和 ZIP 缺卷判断。空间与清理页面区分自动与手动清理，显示监听目录的清理授权，自动清理无需逐个勾选。",
-    "apkSha256":  "556ea1725468b6174d9c6d394839d24091c3ffcd41c749cdc0c38a29e416c7ba"
+    "notes":  "开启安装确认后，监听目录中每个完整解压且只有一个 APK 的压缩包都会单独排队。点通知即可依次确认安装，其他包继续解压。可在「空间与清理」直接授权监听目录，安装成功后按包自动清理。无法自动清理时会提示原因。",
+    "apkSha256":  "e9e8ccc819c6860ebda509f248e17833c2081d35aecf09d9583595e5dfc8a488"
 }
