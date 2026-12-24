@@ -49,10 +49,10 @@ class WatchRulesTest {
         assertNull(next.extractionFolder(first.token))
         assertFalse(next.allowInstall(first.token, true))
         assertFalse(next.allowCleanup(first.token))
-        assertNotEquals(folder.ledgerId, first.ledgerId)
+        assertNotEquals(folder.epoch, first.epoch)
         assertEquals(other, next.folders.last())
         val resumed = next.copy(folders = listOf(first.copy(rules = WatchRules()), other)).prepared(next)
-        assertNotEquals(first.ledgerId, resumed.folders.first().ledgerId)
+        assertNotEquals(first.token, resumed.folders.first().token)
         assertNull(resumed.extractionFolder(first.token))
     }
 
@@ -60,7 +60,9 @@ class WatchRulesTest {
         val optedIn = folder.copy(rules = WatchRules(install = true, allowCleanup = true))
         val active = config.copy(folders = listOf(optedIn, other)).prepared(config)
         val first = active.folders.first()
-        assertNotEquals(folder.ledgerId, first.ledgerId)
+        assertEquals(folder.ledgerId, first.ledgerId)
+        assertEquals(folder.epoch, first.epoch)
+        assertTrue(first.cleanupSince > 0)
         assertTrue(active.allowInstall(first.token, false))
         assertTrue(active.allowCleanup(first.token))
         assertFalse(active.allowCleanup(folder.token))
@@ -75,7 +77,8 @@ class WatchRulesTest {
 
     @Test fun `重新启用全部重新登记 新增独立子树令原递归队列失效但沿用旧记录`() {
         val resumed = config.prepared(config.copy(enabled = false))
-        assertTrue(resumed.folders.none { it.ledgerId in setOf(folder.ledgerId, other.ledgerId) })
+        assertTrue(resumed.folders.all { it.epoch.isNotEmpty() })
+        assertEquals(folder.ledgerId, resumed.folders.first().ledgerId)
         val child = WatchFolder("tree/A/child", "child", "child")
         val nested = config.copy(folders = config.folders + child).prepared(config)
         assertNull(nested.extractionFolder(folder.token))

@@ -35,6 +35,7 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
     }
     private val registered = mutableSetOf<Uri>()
     private val volumes = config.folders.associate { it.ledgerId to WatchVolumes() }
+    private val catchUp = config.folders.associate { it.ledgerId to WatchCatchUp() }
     private val observerLimit = 2 * (config.folders.size +
         config.folders.count(config::recursive) * (WatchPlanner.MAX_DIRECTORIES - 1))
     // 单独监听的子目录不会计入父目录。用授权列表区分范围切换和监听中创建的新目录。
@@ -92,6 +93,7 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
                 }
                 currentCoroutineContext().ensureActive()
                 val occupied = busy()
+                WatchControl.details.value = round.details()
                 WatchControl.status.value = issue ?: if (accepted) "已提交 ${requests.size} 个新压缩包"
                     else round.status(occupied, config.folders.size)
                 // 下载器可能每写一个分块就通知一次。合并事件，空闲时不持有唤醒锁。
@@ -140,23 +142,34 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
         if (WatchControl.config(context).value != config) return
         // 每批只使用一个目录的安装和清理策略。仅提醒目录不读取密码，也不需要输出目录。
         val notifyOnly = folder.rules.notifyOnly
-        val scope = if (recursive) scopes[tree.authority].orEmpty() else ""
+        val roots = if (recursive) scopes[tree.authority].orEmpty() else ""
+        val scope = if (folder.epoch.isEmpty()) roots else "${folder.epoch}:$roots"
+        fun openPart(part: WatchFile): ParcelFileDescriptor.AutoCloseInputStream? {
+            val uri = DocumentsContract.buildDocumentUriUsingTree(tree, part.id)
+            return resolver.openFileDescriptor(uri, "r")?.let { ParcelFileDescriptor.AutoCloseInputStream(it) }
+        }
+        var checks = 0
         val candidates = round.candidates(scan.copy(groups = groups), ledger, scope, System.currentTimeMillis(),
-            busy = busy() || (!notifyOnly && requests.isNotEmpty()))
+            busy = busy() || (!notifyOnly && requests.isNotEmpty()),
+            catchUp = if (notifyOnly) null else catchUp.getValue(folder.ledgerId),
+            cleanupSince = folder.cleanupSince,
+            checkRecent = WatchControl.recentRequested(),
+            verified = { group ->
+                checks++ < 64 && volumeCheck.complete(group) { index -> openPart(group.parts[index]) }
+            })
         if (candidates.isEmpty()) return
         val useDefault = !notifyOnly && config.defaultOutput(folder)
         val output = if (useDefault) Uri.parse(requireNotNull(FolderPrefs.defaultFolder(context))) else tree
         val ignored = mutableListOf<String>()
         val reminders = mutableListOf<WatchGroup>()
         var probed = 0
-        for (group in candidates) {
+        // 已齐的标准包优先交给解压器，避免先等大视频的内容探测或复制。
+        for (group in candidates.sortedBy { it.format == ArchiveFormat.UNKNOWN }) {
             currentCoroutineContext().ensureActive()
             if ((!notifyOnly && requests.size >= 32) || busy()) break
-            if (group.parts.size == 1 && group.format == ArchiveFormat.UNKNOWN && probed >= 32) continue
+            if (group.format == ArchiveFormat.UNKNOWN && (requests.isNotEmpty() || probed >= 32)) continue
             val uris = group.parts.map { DocumentsContract.buildDocumentUriUsingTree(tree, it.id) }
-            val missing = volumeCheck.needsMore(group) { index ->
-                resolver.openFileDescriptor(uris[index], "r")?.let { ParcelFileDescriptor.AutoCloseInputStream(it) }
-            }
+            val missing = volumeCheck.needsMore(group) { index -> openPart(group.parts[index]) }
             if (missing) {
                 round.waitForVolumes(group)
                 continue
@@ -186,6 +199,7 @@ internal class DownloadMonitor(private val context: Context, val config: WatchCo
                 allowAutoInstall = WatchControl.allowInstall(context, folder.token),
                 watchParentDocId = group.parentDocId,
                 watchToken = folder.token,
+                watchKeepFiles = group.keepFiles,
                 watchFingerprint = group.fingerprint
             )
         }

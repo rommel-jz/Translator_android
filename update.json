@@ -1,11 +1,11 @@
 {
-    "versionCode":  57,
-    "versionName":  "0.23.2",
-    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.23.2/Translator_android-v0.23.2-debug.apk",
+    "versionCode":  58,
+    "versionName":  "0.23.3",
+    "apkUrl":  "https://github.com/rommel-jz/Translator_android/releases/download/v0.23.3/Translator_android-v0.23.3-debug.apk",
     "mirrors":  [
-                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.2/Translator_android-v0.23.2-debug.apk",
-                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.2/Translator_android-v0.23.2-debug.apk"
+                    "https://ghproxy.net/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.3/Translator_android-v0.23.3-debug.apk",
+                    "https://gh-proxy.com/https://github.com/rommel-jz/Translator_android/releases/download/v0.23.3/Translator_android-v0.23.3-debug.apk"
                 ],
-    "notes":  "开启安装确认后，监听目录中每个完整解压且只有一个 APK 的压缩包都会单独排队。点通知即可依次确认安装，其他包继续解压。可在「空间与清理」直接授权监听目录，安装成功后按包自动清理。无法自动清理时会提示原因。",
-    "apkSha256":  "e9e8ccc819c6860ebda509f248e17833c2081d35aecf09d9583595e5dfc8a488"
+    "notes":  "修复下载中开启清理导致待解压任务被跳过的问题。中途开启监听时，同目录还有文件持续写入会自动补查近期 ZIP 和 7z，保留原件。结构可核对的 ZIP、7z 稳定 5 秒后可提前解压。监听页可查看各包等待原因，也可点「补查近期下载」。",
+    "apkSha256":  "ac8b4186ad19d2383fc7b48f6b425b71bf783cb811ed687cb99d481ebe0bc7f5"
 }

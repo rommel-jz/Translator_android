@@ -13,7 +13,8 @@ internal data class WatchGroup(
     val format: ArchiveFormat,
     val parts: List<WatchFile>,
     val fingerprint: String,
-    val parentDocId: String? = null
+    val parentDocId: String? = null,
+    val keepFiles: Boolean = false
 )
 
 internal data class WatchMark(val firstSeen: Long, val handled: Boolean)
@@ -21,25 +22,87 @@ internal data class WatchScan(val groups: List<WatchGroup>, val waiting: String?
 internal class WatchLimitExceeded(message: String) : Exception(message)
 internal class WatchDownloadPending : IllegalStateException("等待下载完成")
 
+/** 首次扫描只能看见目录快照。仅在同一层确实还有写入时，补查中途开启监听前一小时的包。 */
+internal class WatchCatchUp {
+    private var last = emptyMap<String, String>()
+    private val active = mutableSetOf<String?>()
+
+    fun observe(groups: List<WatchGroup>): Set<String> {
+        val current = HashMap<String, String>(groups.size)
+        val changed = hashSetOf<String>()
+        if (active.isNotEmpty()) active.retainAll(groups.mapTo(hashSetOf()) { it.parentDocId })
+        for (group in groups) {
+            val key = group.parts.first().id
+            val previous = last[key]
+            if (previous != null && previous != group.fingerprint) {
+                changed.add(group.fingerprint)
+                active.add(group.parentDocId)
+            }
+            current[key] = group.fingerprint
+        }
+        last = current
+        return changed
+    }
+
+    fun recent(group: WatchGroup, mark: WatchMark, now: Long): Boolean {
+        // 已经排过队或从历史恢复的记录 firstSeen 为 0，不能再次解压。
+        if (!mark.handled || mark.firstSeen <= 0 || now - mark.firstSeen !in 0L..3_600_000L) return false
+        val modified = group.parts.maxOf { it.modified }
+        return modified > 0 && mark.firstSeen - modified in 0L..3_600_000L
+    }
+
+    fun downloading(group: WatchGroup) = group.parentDocId in active
+}
+
 /** 每轮只汇总进度。各包的稳定时间由所在目录的清单独立保存，队列占用只阻止提交。 */
 internal class WatchRound {
     private var pending: String? = null
     private var checking = 0
     private var ready = 0
+    private var recheckSoon = false
+    private val reasons = linkedMapOf<String, String>()
+    fun details() = listOfNotNull(pending) + reasons.values
+    private fun note(group: WatchGroup, reason: String) {
+        if (reasons.size < 12 || group.fingerprint in reasons)
+            reasons[group.fingerprint] = "${group.name} · $reason"
+    }
 
     fun candidates(
-        scan: WatchScan, ledger: WatchLedger, scope: String, now: Long, busy: Boolean
+        scan: WatchScan, ledger: WatchLedger, scope: String, now: Long, busy: Boolean,
+        catchUp: WatchCatchUp? = null, cleanupSince: Long = 0, checkRecent: Boolean = false,
+        verified: (WatchGroup) -> Boolean = { false }
     ): List<WatchGroup> {
         if (pending == null) pending = scan.waiting
         val marks = ledger.observe(scan.groups, now, scope)
+        val changed = catchUp?.observe(scan.groups).orEmpty()
         val candidates = mutableListOf<WatchGroup>()
         for (group in scan.groups) {
             val mark = marks.getValue(group.fingerprint)
-            if (mark.handled) continue
-            if (WatchPlanner.ready(mark, now)) {
+            val age = now - mark.firstSeen
+            val supported = group.format == ArchiveFormat.ZIP || group.format == ArchiveFormat.SEVEN_Z
+            if (mark.handled) {
+                if (!supported || catchUp == null || !catchUp.recent(group, mark, now)) continue
+                if (age < 5_000L) recheckSoon = true
+                if (!checkRecent && !catchUp.downloading(group)) {
+                    note(group, "开启监听时已存在")
+                    continue
+                }
+            }
+            // 先独立观察两次，再核对 ZIP 中央目录或 7z 下一头部。无法确认的格式保留常规等待。
+            val early = supported && age >= 5_000L && !busy && candidates.size < 32 &&
+                (mark.handled || !WatchPlanner.ready(mark, now)) && verified(group)
+            if (early || WatchPlanner.ready(mark, now)) {
                 ready++
-                if (!busy) candidates += group
-            } else checking++
+                note(group, if (busy) "已稳定，等待当前任务" else if (mark.handled) "补查完成，保留原件" else "可解压")
+                if (!busy) candidates += if (mark.handled || mark.firstSeen <= cleanupSince && cleanupSince > 0)
+                    group.copy(keepFiles = true) else group
+            } else if (!mark.handled || age < 5_000L) {
+                checking++
+                val delay = if (supported && age < 5_000L) 5_000L else WatchPlanner.STABLE_MS
+                if (delay == 5_000L) recheckSoon = true
+                note(group, if (group.fingerprint in changed) "文件仍在变化"
+                    else "约 ${((delay - age + 999) / 1000).coerceAtLeast(1)} 秒后复核")
+            } else note(group, "补查未确认完整，已保留")
         }
         // 每批有数量上限，持续下载时新到的同目录文件不能凭名称反复排到旧包前面。
         return candidates.sortedBy { marks.getValue(it.fingerprint).firstSeen }
@@ -48,17 +111,21 @@ internal class WatchRound {
     fun handled(count: Int) { ready -= count }
 
     fun waitForVolumes(group: WatchGroup) {
-        if (pending == null) pending = "等待其他分卷 · ${group.name}"
+        val reason = if (group.parts.size == 1) "等待文件写完或补卷" else "等待其他分卷或写入完成"
+        if (pending == null) {
+            pending = "$reason · ${group.name}"
+            reasons.remove(group.fingerprint)
+        } else note(group, reason)
         ready--
     }
 
     fun pollInterval(busy: Boolean): Long =
-        if (busy || pending != null || checking > 0 || ready > 0) 10_000L else 30_000L
+        if (recheckSoon) 5_000L else if (busy || pending != null || checking > 0 || ready > 0) 10_000L else 30_000L
 
     fun status(busy: Boolean, folders: Int): String = when {
         ready > 0 && busy -> "$ready 组已稳定，当前操作结束后处理"
         ready > 0 -> "$ready 组已稳定，等待处理"
-        checking > 0 -> "正在分别核对 $checking 组下载，稳定后依次处理"
+        checking > 0 -> "正在核对 $checking 组下载 · 各包单独处理"
         else -> pending ?: "监听 $folders 个文件夹 · 等待新下载"
     }
 }
@@ -83,7 +150,7 @@ internal object ManualZipOutputs {
 
 /** 只比较元数据，等候期间不打开文件，也不保留上轮的文件列表。 */
 internal object WatchPlanner {
-    private const val STABLE_MS = 30_000L
+    const val STABLE_MS = 30_000L
     private const val HEX = "0123456789abcdef"
     const val MAX_DEPTH = 3
     const val MAX_DIRECTORIES = 128

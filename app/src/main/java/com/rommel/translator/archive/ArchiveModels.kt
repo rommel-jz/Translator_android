@@ -62,7 +62,9 @@ data class ExtractRequest(
     /** 非空表示按预览目录提取，禁止自动删除源卷。 */
     val selected: List<PreviewEntry>? = null,
     /** 文件页入队快照。空串表示元数据不足，只能解压，不能自动清理。旧任务没有此字段。 */
-    val manualFingerprint: String? = null
+    val manualFingerprint: String? = null,
+    /** 中途开启监听或放宽清理权限时已经存在的包只解压，不能追溯自动删除。 */
+    val watchKeepFiles: Boolean = false
 )
 
 data class FailedExtraction(val request: ExtractRequest, val needsPassword: Boolean)

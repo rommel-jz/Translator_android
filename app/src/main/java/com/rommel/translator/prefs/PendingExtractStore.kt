@@ -90,6 +90,7 @@ internal object PendingExtractStore {
                 put("watchToken", request.watchToken)
                 put("watchFingerprint", request.watchFingerprint)
                 put("watchParentDocId", request.watchParentDocId)
+                put("watchKeepFiles", request.watchKeepFiles)
                 put("manualVolumeKey", request.manualVolumeKey)
                 put("manualFingerprint", request.manualFingerprint)
                 val count = request.selected?.size ?: 0
@@ -204,6 +205,7 @@ internal object PendingExtractStore {
                 watchToken = obj.optString("watchToken").takeIf { it.isNotEmpty() },
                 watchFingerprint = obj.optString("watchFingerprint").takeIf { it.isNotEmpty() },
                 watchParentDocId = obj.optString("watchParentDocId").takeIf { it.isNotEmpty() },
+                watchKeepFiles = obj.optBoolean("watchKeepFiles", false),
                 manualVolumeKey = obj.optString("manualVolumeKey").takeIf { it.isNotEmpty() },
                 manualFingerprint = if (obj.has("manualFingerprint")) obj.getString("manualFingerprint") else null,
                 selected = obj.readSelection(strict)

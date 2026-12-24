@@ -62,11 +62,17 @@ class WatchDownloadTest {
         val parts = listOf(WatchFile("1", "stream.7z.001", 32, 10), WatchFile("2", "stream.7z.002", 32, 20))
         val short = WatchPlanner.groups(parts).single()
         val complete = WatchPlanner.groups(parts + WatchFile("3", "stream.7z.003", source.length() - 64, 30)).single()
+        // 核对下一头部时会按卷内偏移读取。每个文件描述符应只包含对应的切片。
+        val bytes = source.readBytes()
+        val volumes = complete.parts.mapIndexed { index, part ->
+            val start = index * 32
+            temp.newFile(part.name).apply { writeBytes(bytes.copyOfRange(start, start + part.size.toInt())) }
+        }
         val folder = WatchVolumes()
-        assertTrue(folder.needsMore(short) { source.inputStream() })
+        assertTrue(folder.needsMore(short) { volumes[it].inputStream() })
         assertTrue(folder.needsMore(short) { error("同一指纹不应反复打开") })
         assertFalse(WatchVolumes().needsMore(short) { null })
-        assertFalse(folder.needsMore(complete) { source.inputStream() })
+        assertFalse(folder.needsMore(complete) { volumes[it].inputStream() })
         folder.retain(listOf(complete))
         assertFalse(folder.needsMore(short) { null })
     }

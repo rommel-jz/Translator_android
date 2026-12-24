@@ -18,6 +18,16 @@ import java.util.UUID
 internal object WatchControl {
     private var current: MutableStateFlow<WatchConfig>? = null
     val status = MutableStateFlow("")
+    val details = MutableStateFlow<List<String>>(emptyList())
+    @Volatile private var requestedUntil = 0L
+
+    /** 仅监听页的按钮能主动补查，前后台切换不会重复触发。 */
+    fun checkRecent(context: Context) {
+        requestedUntil = android.os.SystemClock.elapsedRealtime() + 30_000L
+        checkNow(context)
+    }
+
+    fun recentRequested() = android.os.SystemClock.elapsedRealtime() < requestedUntil
 
     private fun prefs(context: Context) = context.getSharedPreferences("download_watch", Context.MODE_PRIVATE)
 
@@ -37,7 +47,8 @@ internal object WatchControl {
                 val token = UUID.fromString(f.getString("token")).toString()
                 val rules = WatchRules.read(f::opt)
                 WatchFolder(f.getString("uri"), f.getString("name"), token, rules,
-                    UUID.fromString(f.optString("ledgerId", token)).toString())
+                    UUID.fromString(f.optString("ledgerId", token)).toString(),
+                    f.optString("epoch", ""), f.optLong("cleanupSince", 0L))
             }.distinctBy(::treeKey)
             WatchConfig(prefs.getBoolean("enabled", false) && folders.isNotEmpty(), folders,
                 prefs.getBoolean("useDefault", false), prefs.getBoolean("includeSubfolders", false))
@@ -45,7 +56,7 @@ internal object WatchControl {
         return MutableStateFlow(saved).also { current = it }
     }
 
-    /** 在前台由用户开启。重新启用时更换记录，关闭期间下载的文件不会自动处理。 */
+    /** 在前台由用户开启。重新启用时更新扫描范围，保留已处理包的去重记录。 */
     fun save(context: Context, config: WatchConfig, dispatch: Boolean = true) {
         val before = this.config(context).value
         val enabled = config.enabled && config.folders.isNotEmpty()
@@ -54,7 +65,8 @@ internal object WatchControl {
         for (folder in next.folders) {
             val rules = folder.rules
             array.put(JSONObject().put("uri", folder.uri).put("name", folder.name).put("token", folder.token)
-                .put("ledgerId", folder.ledgerId).put("useDefault", rules.useDefault)
+                .put("ledgerId", folder.ledgerId).put("epoch", folder.epoch)
+                .put("cleanupSince", folder.cleanupSince).put("useDefault", rules.useDefault)
                 .put("recursive", rules.includeSubfolders).put("notifyOnly", rules.notifyOnly)
                 .put("install", rules.install).put("allowCleanup", rules.allowCleanup))
         }
@@ -62,6 +74,10 @@ internal object WatchControl {
             .putBoolean("useDefault", config.useDefault)
             .putBoolean("includeSubfolders", config.includeSubfolders).apply()
         current!!.value = next
+        if (next != before) {
+            requestedUntil = 0L
+            details.value = emptyList()
+        }
         if (next != before) WatchInstallOffer.refresh(context)
         if (next != before) WatchReminder.clearChanged(context, before, next)
         if (enabled || before.enabled) {

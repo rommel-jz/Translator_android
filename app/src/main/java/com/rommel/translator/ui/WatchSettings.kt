@@ -75,6 +75,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
     val scope = rememberCoroutineScope()
     val config by WatchControl.config(context).collectAsState()
     val status by WatchControl.status.collectAsState()
+    val details by WatchControl.details.collectAsState()
     val resume by AppEvents.resumeTick.collectAsState()
     var notifications by remember(resume) {
         mutableStateOf(NotificationManagerCompat.from(context).areNotificationsEnabled())
@@ -134,7 +135,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
     }
 
     WatchSection {
-        OptionSwitch("监听新下载", "每个新包或分卷组单独计时，稳定 30 秒后依次处理。其他文件可以继续下载。后台监听会显示常驻通知。", config.enabled) {
+        OptionSwitch("监听新下载", "每个包独立核对。ZIP、7z 可在稳定 5 秒且结构核对通过后解压，其余通常等待 30 秒。中途开启时，同目录仍有下载会补查近一小时的 ZIP 和 7z，保留原件。", config.enabled) {
             if (it && config.folders.isEmpty()) pick(enable = true)
             else applyRules(config.copy(enabled = it))
         }
@@ -142,7 +143,15 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
             HorizontalDivider()
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(status.ifBlank { "正在启动监听" }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { WatchControl.checkNow(context) }) { Text("立即检查") }
+                TextButton(onClick = { WatchControl.checkRecent(context) }) { Text("补查近期下载") }
+            }
+            if (details.isNotEmpty()) {
+                Column(Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
+                    details.forEach { line ->
+                        Text(line, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 3.dp))
+                    }
+                }
             }
             if (reminder.isNotBlank()) {
                 Text("最近提醒 · $reminder", style = MaterialTheme.typography.bodySmall,
@@ -205,7 +214,7 @@ internal fun WatchSettings(currentTree: String?, openCleanup: () -> Unit) {
             modifier = Modifier.padding(top = 6.dp))
         OptionSwitch(
             "包含子文件夹",
-            "最多向下检查 ${WatchPlanner.MAX_DEPTH} 层，跳过隐藏目录和解压结果。首次开启会跳过已有文件。",
+            "最多向下检查 ${WatchPlanner.MAX_DEPTH} 层，跳过隐藏目录和解压结果。",
             config.includeSubfolders
         ) { enabled ->
             val next = config.copy(includeSubfolders = enabled)
@@ -292,7 +301,7 @@ private fun WatchRuleDialog(
                         rules = rules.copy(allowCleanup = it)
                     }
                 }
-                Text("切换仅提醒或首次允许清理时，已有文件只登记，不会自动处理。",
+                    Text("允许清理后，已经在等待的包会继续解压并保留原件。清理仅对授权后的新下载生效。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },

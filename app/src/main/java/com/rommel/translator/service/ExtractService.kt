@@ -620,7 +620,7 @@ class ExtractService : Service() {
             updateOverlay("准备压缩包", 0, req.archiveName)
 
             val whole = req.selected == null
-            fun canClean() = whole && req.manualFingerprint != "" &&
+            fun canClean() = whole && !req.watchKeepFiles && req.manualFingerprint != "" &&
                 WatchControl.allowCleanup(this@ExtractService, req.watchToken)
             val cleanupEnabled = canClean() && batch.cleanupAfterInstall && InstallCleanup.enabled(this@ExtractService)
             val deleteRequested = canClean() && batch.deleteSources && SourceCleanup.enabled(this@ExtractService)
@@ -772,7 +772,8 @@ class ExtractService : Service() {
                 if (complete && outputVerified && !registered) {
                     stage += if (trackForInstall) "，无法登记安装后清理" else "，未登记清理清单"
                 }
-                if (appCount > 0) keepReason = installKeepReason(
+                if (appCount > 0) keepReason = if (req.watchKeepFiles) "此包在开启监听或授权清理前已存在，安装后保留文件"
+                else installKeepReason(
                     whole && complete, WatchControl.allowCleanup(this@ExtractService, req.watchToken),
                     req.manualFingerprint != "", trackForInstall, registered
                 )

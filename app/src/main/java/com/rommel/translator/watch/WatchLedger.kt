@@ -130,7 +130,8 @@ internal class WatchLedger(private val file: File) {
                 if (marks.remove(id) != null || snapshot.history.remove(id)) changed = true
                 continue
             }
-            if (marks[id]?.handled == true || id in snapshot.history) continue
+            // 首次登记时保留观察时间，真正入队（含手动解压）才写入 0，避免补查重复提交。
+            if (marks[id] == WatchMark(0, true) || id in snapshot.history) continue
             if (id !in marks && marks.size >= MAX_FILES) continue
             marks[id] = WatchMark(0, true)
             changed = true

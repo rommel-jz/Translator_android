@@ -29,7 +29,9 @@ internal data class WatchFolder(
     val name: String,
     val token: String = UUID.randomUUID().toString(),
     val rules: WatchRules = WatchRules(),
-    val ledgerId: String = token
+    val ledgerId: String = token,
+    val epoch: String = "",
+    val cleanupSince: Long = 0
 )
 
 internal data class WatchConfig(
@@ -71,25 +73,23 @@ internal data class WatchConfig(
         }
     }
 
-    /** 队列令牌与基线分开。调整扫描范围保留已在等待的下载，切换动作不追溯已有文件。 */
+    /** 换令牌撤销旧授权。保留处理记录和待解压项，只有重开监听或切换提醒时才重新登记范围。 */
     fun prepared(before: WatchConfig): WatchConfig {
         val previous = before.folders.associateBy { it.uri }
         val rootsChanged = previous.keys != folders.mapTo(hashSetOf()) { it.uri }
         return copy(folders = folders.map { folder ->
             val old = previous[folder.uri]
             val rules = folder.rules
-            when {
-                enabled && !before.enabled ||
-                    old != null && (old.rules.notifyOnly != rules.notifyOnly ||
-                        !old.rules.allowCleanup && rules.allowCleanup) -> {
-                    val id = UUID.randomUUID().toString()
-                    folder.copy(token = id, ledgerId = id)
-                }
+            val granting = rules.allowCleanup && old?.rules?.allowCleanup != true
+            val prepared = when {
+                enabled && !before.enabled || old != null && old.rules.notifyOnly != rules.notifyOnly ->
+                    folder.copy(token = UUID.randomUUID().toString(), epoch = UUID.randomUUID().toString())
                 old != null && (old.rules != rules || before.defaultOutput(old) != defaultOutput(folder) ||
                     before.recursive(old) != recursive(folder) || rootsChanged && recursive(folder)) ->
                     folder.copy(token = UUID.randomUUID().toString())
                 else -> folder
             }
+            if (granting) prepared.copy(cleanupSince = System.currentTimeMillis()) else prepared
         })
     }
 }
